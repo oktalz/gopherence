@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/oktalz/slides/model"
@@ -75,44 +74,25 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	paper := resolvePaper(r.URL.Query().Get("paper"), deck.Canvas)
+	// Strategy: do NOT pre-pick a paper size. Modern Chrome ignores `@page size`
+	// when a real printer is selected and uses the printer's currently-chosen
+	// paper. So instead emit `@page { size: auto; margin: 0 }` and let CSS
+	// viewport units (1vw / 1vh of the actual page) drive the canvas scale.
+	// This way the slide always fills exactly one printer sheet, whatever its
+	// physical size or orientation.
+
 	fit := strings.ToLower(r.URL.Query().Get("fit"))
 	if fit != "contain" && fit != "cover" {
-		// Default: contain when aspects differ (so nothing is cropped),
-		// cover when they match (so identical-aspect prints are full-bleed
-		// with no thin white border from float rounding).
-		canvasAspect := float64(deck.Canvas.Width) / float64(deck.Canvas.Height)
-		paperAspect := paper.WidthMM / paper.HeightMM
-		if approxEq(canvasAspect, paperAspect, 0.02) {
-			fit = "cover"
-		} else {
-			fit = "contain"
-		}
+		fit = "contain" // safe default: never crop
 	}
-	scaleX := paper.WidthMM / mmFromPx(deck.Canvas.Width)
-	scaleY := paper.HeightMM / mmFromPx(deck.Canvas.Height)
-	var scale float64
+
+	// preserveAspectRatio chooses fit. xMidYMid meet = contain (centered,
+	// letterboxed). xMidYMid slice = cover (centered, may crop).
+	preserve := "xMidYMid meet"
 	if fit == "cover" {
-		// Fill paper; any overshoot on the longer axis is clipped by overflow:hidden.
-		if scaleX > scaleY {
-			scale = scaleX
-		} else {
-			scale = scaleY
-		}
-	} else {
-		// Fit inside paper; any shortage is left as white margin (letterbox).
-		if scaleX < scaleY {
-			scale = scaleX
-		} else {
-			scale = scaleY
-		}
+		preserve = "xMidYMid slice"
 	}
-	// Centering offsets so cover-mode crops symmetrically and contain-mode
-	// letterboxes symmetrically.
-	scaledWmm := mmFromPx(deck.Canvas.Width) * scale
-	scaledHmm := mmFromPx(deck.Canvas.Height) * scale
-	offsetXmm := (paper.WidthMM - scaledWmm) / 2
-	offsetYmm := (paper.HeightMM - scaledHmm) / 2
+	cw, ch := deck.Canvas.Width, deck.Canvas.Height
 
 	var body strings.Builder
 	total := len(deck.Slides)
@@ -123,9 +103,15 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		body.WriteString(`<section class="page">`)
-		body.WriteString(`<div class="page-canvas">`)
+		fmt.Fprintf(&body,
+			`<svg class="page-svg" xmlns="http://www.w3.org/2000/svg" `+
+				`viewBox="0 0 %d %d" preserveAspectRatio="%s">`,
+			cw, ch, preserve)
+		fmt.Fprintf(&body, `<foreignObject x="0" y="0" width="%d" height="%d">`, cw, ch)
+		body.WriteString(`<div xmlns="http://www.w3.org/1999/xhtml" style="width:100%;height:100%;">`)
 		body.WriteString(render.Slide(deck, sl))
 		body.WriteString(`</div>`)
+		body.WriteString(`</foreignObject></svg>`)
 		if deck.ShowSlideNumbers {
 			fmt.Fprintf(&body, `<div class="page-num">%d / %d</div>`, i+1, total)
 		}
@@ -142,102 +128,9 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		prismTheme = "prism-tomorrow"
 	}
 	page = strings.ReplaceAll(page, "<!--PRISM_THEME-->", htmlEscape(prismTheme))
-
-	page = strings.ReplaceAll(page, "<!--PAPER-W-->", trimFloat(paper.WidthMM))
-	page = strings.ReplaceAll(page, "<!--PAPER-H-->", trimFloat(paper.HeightMM))
-	page = strings.ReplaceAll(page, "<!--SCALE-->", trimFloat(scale))
-	page = strings.ReplaceAll(page, "<!--OFFSET-X-->", trimFloat(offsetXmm))
-	page = strings.ReplaceAll(page, "<!--OFFSET-Y-->", trimFloat(offsetYmm))
 	page = strings.ReplaceAll(page, "<!--FIT-->", fit)
-	page = strings.ReplaceAll(page, "<!--PAPER-LABEL-->", htmlEscape(paper.Label))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, page)
-}
-
-// paperSize is the printable area in mm.
-type paperSize struct {
-	WidthMM  float64
-	HeightMM float64
-	Label    string
-}
-
-// mmFromPx maps the 96-CSS-DPI px convention to mm so the canvas's aspect
-// ratio is honored consistently in computations even though the canvas
-// itself is rendered at 1920×1080 px.
-func mmFromPx(px int) float64 { return float64(px) * 25.4 / 96.0 }
-
-// approxEq reports whether |a-b| / max(|a|,|b|) ≤ tol — i.e. relative tolerance.
-func approxEq(a, b, tol float64) bool {
-	d := a - b
-	if d < 0 {
-		d = -d
-	}
-	m := a
-	if b > m {
-		m = b
-	}
-	if m == 0 {
-		return d == 0
-	}
-	return d/m <= tol
-}
-
-// resolvePaper interprets the ?paper= query. Empty / "auto" picks a paper
-// matching the canvas aspect ratio at a sensible default size.
-func resolvePaper(spec string, canvas model.Canvas) paperSize {
-	switch strings.ToLower(spec) {
-	case "a4-landscape":
-		return paperSize{WidthMM: 297, HeightMM: 210, Label: "A4 landscape"}
-	case "a4-portrait":
-		return paperSize{WidthMM: 210, HeightMM: 297, Label: "A4 portrait"}
-	case "letter-landscape":
-		return paperSize{WidthMM: 279.4, HeightMM: 215.9, Label: "Letter landscape"}
-	case "letter-portrait":
-		return paperSize{WidthMM: 215.9, HeightMM: 279.4, Label: "Letter portrait"}
-	case "16x9-181x102":
-		return paperSize{WidthMM: 181, HeightMM: 102, Label: "16:9 181×102 mm"}
-	case "16x9-102x181":
-		return paperSize{WidthMM: 102, HeightMM: 181, Label: "16:9 102×181 mm"}
-	case "4x6":
-		return paperSize{WidthMM: 152.4, HeightMM: 101.6, Label: "4×6 in"}
-	case "":
-	case "auto":
-	default:
-		// custom:WxH where W and H are mm.
-		if strings.HasPrefix(spec, "custom:") {
-			rest := strings.TrimPrefix(spec, "custom:")
-			parts := strings.SplitN(strings.ToLower(rest), "x", 2)
-			if len(parts) == 2 {
-				w, errW := strconv.ParseFloat(parts[0], 64)
-				h, errH := strconv.ParseFloat(parts[1], 64)
-				if errW == nil && errH == nil && w > 5 && h > 5 && w < 2000 && h < 2000 {
-					return paperSize{WidthMM: w, HeightMM: h, Label: fmt.Sprintf("Custom %g×%g mm", w, h)}
-				}
-			}
-		}
-	}
-	// auto: match canvas aspect, fit within A4 landscape width.
-	aspect := float64(canvas.Width) / float64(canvas.Height)
-	if aspect <= 0 {
-		aspect = 16.0 / 9.0
-	}
-	const defaultW = 297.0
-	return paperSize{
-		WidthMM:  defaultW,
-		HeightMM: defaultW / aspect,
-		Label:    fmt.Sprintf("Auto (%g×%g mm)", defaultW, round1(defaultW/aspect)),
-	}
-}
-
-func round1(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
-
-func trimFloat(v float64) string {
-	s := fmt.Sprintf("%.4f", v)
-	// strip trailing zeros after the decimal point, then a trailing dot.
-	for strings.Contains(s, ".") && (strings.HasSuffix(s, "0") || strings.HasSuffix(s, ".")) {
-		s = s[:len(s)-1]
-	}
-	return s
 }
 
 func (d *deps) serveAsset(w http.ResponseWriter, r *http.Request) {

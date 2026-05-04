@@ -93,12 +93,13 @@ type Align struct {
 }
 
 type TextContent struct {
-	Markdown   string `json:"markdown"`
-	FontSize   string `json:"fontSize,omitempty"`
-	Color      string `json:"color,omitempty"`
-	FontFamily string `json:"fontFamily,omitempty"`
-	Bold       bool   `json:"bold,omitempty"`
-	Italic     bool   `json:"italic,omitempty"`
+	Markdown    string `json:"markdown"`
+	FontSize    string `json:"fontSize,omitempty"`
+	Color       string `json:"color,omitempty"`
+	FontFamily  string `json:"fontFamily,omitempty"`
+	Bold        bool   `json:"bold,omitempty"`
+	Italic      bool   `json:"italic,omitempty"`
+	IsPlaintext bool   `json:"isPlaintext,omitempty"`
 }
 
 type ImageContent struct {
@@ -129,4 +130,14 @@ type CodeContent struct {
 
 type EmbedContent struct {
 	HTML string `json:"html"`
+}
+
+type URLContent struct {
+	Text       string `json:"text"`
+	URL        string `json:"url"`
+	FontSize   string `json:"fontSize,omitempty"`
+	Color      string `json:"color,omitempty"`
+	FontFamily string `json:"fontFamily,omitempty"`
+	Bold       bool   `json:"bold,omitempty"`
+	Italic     bool   `json:"italic,omitempty"`
 }

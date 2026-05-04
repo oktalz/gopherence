@@ -9,13 +9,17 @@
 <script src="/static/prism/loader.js"></script>
 <style>
   /*
-   * Each printed page is sized in mm (physical paper units), independent of
-   * the slide canvas pixel dimensions. The canvas itself stays at its
-   * authored 1920×1080 px (or whatever the deck specifies) so element
-   * positions don't reflow; CSS transform scales it down to fit the paper.
+   * Strategy: the printer's selected paper wins. We tell the browser to use
+   * whatever paper the printer reports (`@page { size: auto }`) and make
+   * each slide's `.page` fill exactly one printer sheet via 100vw/100vh.
+   *
+   * The slide canvas is wrapped in an SVG with viewBox="0 0 CW CH". SVG
+   * preserveAspectRatio handles fit math correctly across any paper size
+   * without server-side calculation, so the slide always sits centered and
+   * scaled, regardless of paper dimensions or orientation.
    */
   @page {
-    size: <!--PAPER-W-->mm <!--PAPER-H-->mm;
+    size: auto;
     margin: 0;
   }
   html, body {
@@ -23,9 +27,10 @@
     padding: 0;
     background: #555;
   }
+  /* On screen: show paper-shaped previews. */
   .page {
-    width: <!--PAPER-W-->mm;
-    height: <!--PAPER-H-->mm;
+    width: <!--CW-->px;
+    height: <!--CH-->px;
     background: #fff;
     color: #111;
     margin: 16px auto;
@@ -36,20 +41,12 @@
   }
   .page:last-child { page-break-after: auto; }
 
-  .page-canvas {
-    /*
-     * The slide canvas in its native px units, scaled to fit the paper.
-     * `top`/`left` in mm center the canvas on the paper after scaling, so
-     * `contain` produces a symmetric letterbox and `cover` crops symmetrically.
-     */
-    position: absolute;
-    width: <!--CW-->px;
-    height: <!--CH-->px;
-    top: <!--OFFSET-Y-->mm;
-    left: <!--OFFSET-X-->mm;
-    transform-origin: top left;
-    transform: scale(<!--SCALE-->);
+  .page svg.page-svg {
+    width: 100%;
+    height: 100%;
+    display: block;
   }
+
   .slide-canvas { position: relative; }
 
   .toolbar {
@@ -66,15 +63,14 @@
     flex-direction: column;
     gap: 6px;
     align-items: stretch;
-    min-width: 220px;
+    min-width: 240px;
+    max-width: 280px;
   }
   .toolbar label { font-size: 11px; color: #aaa; text-transform: uppercase; letter-spacing: 0.5px; }
-  .toolbar select, .toolbar input[type=text] {
+  .toolbar select {
     background: #1e1e1e; color: #fff; border: 1px solid #444;
     padding: 4px 6px; border-radius: 3px; font: inherit;
   }
-  .toolbar .row { display: flex; gap: 6px; }
-  .toolbar .row > * { flex: 1; }
   .toolbar button {
     background: #444;
     color: #fff;
@@ -86,13 +82,7 @@
   }
   .toolbar button.primary { background: #007acc; }
   .toolbar button:hover { filter: brightness(1.15); }
-  .toolbar .label-current { color: #aaa; font-size: 11px; }
 
-  @media print {
-    body { background: #fff; }
-    .page { margin: 0; box-shadow: none; }
-    .toolbar { display: none; }
-  }
   .el {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
@@ -109,84 +99,67 @@
   }
   .page-num {
     position: absolute;
-    right: 4mm;
-    bottom: 3mm;
+    right: 1.5%;
+    bottom: 1.5%;
     color: rgba(0,0,0,0.55);
-    font-size: 9pt;
+    font-size: 1.2vmin;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    z-index: 100;
+  }
+
+  /* Print rules go LAST so they override the screen `.toolbar { display: flex }`
+   * via source-order tie-break. */
+  @media print {
+    body { background: #fff; }
+    html, body { width: 100%; height: 100%; }
+    .page {
+      width: 100vw;
+      height: 100vh;
+      margin: 0;
+      box-shadow: none;
+      overflow: hidden;
+    }
+    .toolbar { display: none !important; }
   }
 </style>
 </head>
 <body>
 <div class="toolbar">
-  <div class="label-current">Paper: <!--PAPER-LABEL--> · Fit: <!--FIT--></div>
-  <label>Paper size</label>
-  <select id="paper-select">
-    <option value="auto">Auto (match canvas aspect)</option>
-    <option value="a4-landscape">A4 landscape (297×210 mm)</option>
-    <option value="a4-portrait">A4 portrait (210×297 mm)</option>
-    <option value="letter-landscape">Letter landscape (11×8.5 in)</option>
-    <option value="letter-portrait">Letter portrait (8.5×11 in)</option>
-    <option value="16x9-181x102">~16:9 photo 181×102 mm</option>
-    <option value="16x9-102x181">~16:9 photo 102×181 mm</option>
-    <option value="4x6">4×6 in (152.4×101.6 mm)</option>
-    <option value="custom">Custom…</option>
-  </select>
-  <div id="custom-row" class="row" style="display:none">
-    <input type="text" id="custom-w" placeholder="W mm">
-    <input type="text" id="custom-h" placeholder="H mm">
+  <div style="font-size:11px;color:#aaa;line-height:1.4">
+    The slide is scaled to fit whatever paper your printer is set to.
+    Choose the paper size in the system print dialog.
   </div>
   <label>Fit mode</label>
   <select id="fit-select">
-    <option value="">Auto (cover when aspects match, else contain)</option>
-    <option value="cover">Cover (fill paper, may crop)</option>
     <option value="contain">Contain (letterbox, no crop)</option>
+    <option value="cover">Cover (fill paper, may crop)</option>
   </select>
   <button id="apply">Apply</button>
   <button class="primary" onclick="window.print()">Print</button>
   <div style="font-size:11px;color:#aaa;line-height:1.4">
-    Tip: in the system print dialog set <b>Margins → None</b> and <b>Scale → 100%</b>.
-    Most printers also have a 3–6 mm hardware un-printable margin.
+    In the system print dialog set <b>Margins → None</b> and
+    <b>Scale → Default</b>. Most printers also have a 3–6 mm hardware
+    un-printable margin near the paper edges.
   </div>
 </div>
+
+<!--
+  Slide content. Each .page contains an SVG with viewBox=0 0 CW CH.
+  preserveAspectRatio handles fit. Slide HTML lives in <foreignObject>
+  at native pixel coordinates — no transform math, no DPI assumptions.
+-->
 <!--SLIDES-->
+
 <script>
 (function () {
-  const sel = document.getElementById('paper-select');
   const fitSel = document.getElementById('fit-select');
-  const customRow = document.getElementById('custom-row');
-  const cw = document.getElementById('custom-w');
-  const ch = document.getElementById('custom-h');
   const applyBtn = document.getElementById('apply');
-
   const params = new URLSearchParams(location.search);
-  const cur = params.get('paper') || 'auto';
-  const curFit = params.get('fit') || '';
-  if (cur.startsWith('custom:')) {
-    sel.value = 'custom';
-    customRow.style.display = 'flex';
-    const [w, h] = cur.slice('custom:'.length).split('x');
-    cw.value = w || '';
-    ch.value = h || '';
-  } else if ([...sel.options].some(o => o.value === cur)) {
-    sel.value = cur;
-  }
+  const curFit = params.get('fit') || 'contain';
   if ([...fitSel.options].some(o => o.value === curFit)) fitSel.value = curFit;
-
-  sel.onchange = () => {
-    customRow.style.display = sel.value === 'custom' ? 'flex' : 'none';
-  };
   applyBtn.onclick = () => {
-    let val = sel.value;
-    if (val === 'custom') {
-      const w = parseFloat(cw.value), h = parseFloat(ch.value);
-      if (!(w > 0 && h > 0)) { alert('Enter both width and height in mm.'); return; }
-      val = 'custom:' + w + 'x' + h;
-    }
     const u = new URL(location.href);
-    u.searchParams.set('paper', val);
-    if (fitSel.value) u.searchParams.set('fit', fitSel.value);
-    else u.searchParams.delete('fit');
+    u.searchParams.set('fit', fitSel.value);
     location.href = u.toString();
   };
 })();

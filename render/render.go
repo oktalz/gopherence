@@ -80,6 +80,10 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.EmbedContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderEmbed(b, el, style, c)
+	case "url":
+		var c model.URLContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderURL(b, el, style, c)
 	default:
 		fmt.Fprintf(b, `<div class="el el-unknown" style="%s">[unknown:%s]</div>`,
 			style, html.EscapeString(el.Type))
@@ -147,8 +151,13 @@ func renderText(b *strings.Builder, el model.Element, style string, c model.Text
 	}
 	fmt.Fprintf(b, `<div class="el el-text" style="%sjustify-content:%s;">`,
 		style, vJustify(el.Align.V))
-	fmt.Fprintf(b, `<div class="el-text-inner" style="%s">%s</div>`,
-		inner.String(), renderInline(c.Markdown))
+	if c.IsPlaintext {
+		fmt.Fprintf(b, `<div class="el-text-inner" style="%s">%s</div>`,
+			inner.String(), strings.ReplaceAll(html.EscapeString(c.Markdown), "\n", "<br>"))
+	} else {
+		fmt.Fprintf(b, `<div class="el-text-inner" style="%s">%s</div>`,
+			inner.String(), renderMarkdown(c.Markdown))
+	}
 	b.WriteString(`</div>`)
 }
 
@@ -238,36 +247,29 @@ func renderEmbed(b *strings.Builder, _ model.Element, style string, c model.Embe
 		style, html.EscapeString(c.HTML))
 }
 
-// renderInline does the smallest possible markdown subset:
-// **bold**, *italic*, `code`, and \n -> <br>. Anything else is escaped.
-func renderInline(s string) string {
-	out := html.EscapeString(s)
-	out = applyToken(out, "**", "<strong>", "</strong>")
-	out = applyToken(out, "*", "<em>", "</em>")
-	out = applyToken(out, "`", "<code>", "</code>")
-	out = strings.ReplaceAll(out, "\n", "<br>")
-	return out
-}
-
-func applyToken(s, tok, open, close string) string {
-	var b strings.Builder
-	open2 := false
-	i := 0
-	for i < len(s) {
-		if strings.HasPrefix(s[i:], tok) {
-			if open2 {
-				b.WriteString(close)
-			} else {
-				b.WriteString(open)
-			}
-			open2 = !open2
-			i += len(tok)
-			continue
-		}
-		b.WriteByte(s[i])
-		i++
+func renderURL(b *strings.Builder, el model.Element, style string, c model.URLContent) {
+	inner := strings.Builder{}
+	if c.FontSize != "" {
+		fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(c.FontSize))
 	}
-	return b.String()
+	if c.Color != "" {
+		fmt.Fprintf(&inner, "color:%s;", html.EscapeString(c.Color))
+	}
+	if c.FontFamily != "" {
+		fmt.Fprintf(&inner, "font-family:%s;", html.EscapeString(c.FontFamily))
+	}
+	if c.Bold {
+		inner.WriteString("font-weight:700;")
+	}
+	if c.Italic {
+		inner.WriteString("font-style:italic;")
+	}
+	inner.WriteString("text-decoration:underline;")
+	fmt.Fprintf(b, `<div class="el el-url" style="%sjustify-content:%s;">`,
+		style, vJustify(el.Align.V))
+	fmt.Fprintf(b, `<a href="%s" target="_blank" class="el-text-inner" style="%s">%s</a>`,
+		html.EscapeString(c.URL), inner.String(), renderInlineMarkdown(c.Text))
+	b.WriteString(`</div>`)
 }
 
 func orDef(s, def string) string {

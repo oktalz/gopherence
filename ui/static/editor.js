@@ -499,6 +499,7 @@ function buildElementNode(el) {
     case 'shape':  fillShape(node, el);  break;
     case 'code':   fillCode(node, el);   break;
     case 'embed':  fillEmbed(node, el);  break;
+    case 'url':    fillURL(node, el);    break;
     default:       node.textContent = '[unknown:' + el.type + ']';
   }
   node.addEventListener('mousedown', e => onElementMouseDown(e, el));
@@ -553,7 +554,13 @@ function fillText(node, el) {
   if (c.fontFamily) inner.style.fontFamily = c.fontFamily;
   if (c.bold) inner.style.fontWeight = '700';
   if (c.italic) inner.style.fontStyle = 'italic';
-  inner.innerHTML = inlineMd(c.markdown || '');
+
+  if (c.isPlaintext) {
+    inner.innerHTML = escHTML(c.markdown || '').replace(/\n/g, '<br>');
+  } else {
+    inner.innerHTML = inlineMd(c.markdown || '');
+  }
+
   node.appendChild(inner);
 }
 
@@ -669,24 +676,183 @@ function fillEmbed(node, el) {
   node.appendChild(f);
 }
 
+function fillURL(node, el) {
+  const c = el.content || {};
+  const inner = document.createElement('a');
+  inner.className = 'el-text-inner';
+  inner.style.width = '100%';
+  inner.style.wordWrap = 'break-word';
+  inner.style.whiteSpace = 'pre-wrap';
+  inner.style.textDecoration = 'underline';
+  inner.href = c.url || '#';
+  inner.target = '_blank';
+  inner.onclick = e => {
+    // Only open the link if we hold Ctrl/Cmd to avoid accidental navigation while editing
+    if (!e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+    }
+  };
+
+  if (c.fontSize) inner.style.fontSize = c.fontSize;
+  if (c.color) inner.style.color = c.color;
+  if (c.fontFamily) inner.style.fontFamily = c.fontFamily;
+  if (c.bold) inner.style.fontWeight = '700';
+  if (c.italic) inner.style.fontStyle = 'italic';
+  inner.innerHTML = inlineMd(c.text || 'Link');
+  node.appendChild(inner);
+}
+
 // Tiny inline-markdown subset matching server.
 function inlineMd(s) {
-  let out = String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  out = pairToken(out, '**', '<strong>', '</strong>');
-  out = pairToken(out, '*', '<em>', '</em>');
-  out = pairToken(out, '`', '<code>', '</code>');
-  return out.replace(/\n/g, '<br>');
-}
-function pairToken(s, tok, open, close) {
-  let out = '', i = 0, on = false;
-  while (i < s.length) {
-    if (s.substr(i, tok.length) === tok) {
-      out += on ? close : open;
-      on = !on;
-      i += tok.length;
-    } else { out += s[i++]; }
+  const lines = String(s).split('\n');
+  let htmlOut = '';
+
+  let inUl = false, inOl = false, inTable = false, inBlockquote = false;
+
+  const closeBlocks = () => {
+    if (inUl) { htmlOut += '</ul>'; inUl = false; }
+    if (inOl) { htmlOut += '</ol>'; inOl = false; }
+    if (inTable) { htmlOut += '</tbody></table>'; inTable = false; }
+    if (inBlockquote) { htmlOut += '</blockquote>'; inBlockquote = false; }
+  };
+
+  const reHR = /^(\-{3,}|\*{3,}|_{3,})\s*$/;
+  const reHeading = /^(#{1,6})\s+(.*)$/;
+  const reBlockquote = /^>\s?(.*)$/;
+  const reTaskUl = /^(\s*)([-*+])\s+\[([ xX])\]\s+(.*)$/;
+  const reUl = /^(\s*)([-*+])\s+(.*)$/;
+  const reOl = /^(\s*)\d+\.\s+(.*)$/;
+  const reTableSep = /^\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    if (reHR.test(line)) {
+      closeBlocks(); htmlOut += '<hr style="margin: 8px 0;" />'; continue;
+    }
+
+    let m = line.match(reHeading);
+    if (m) {
+      closeBlocks();
+      const level = m[1].length;
+      htmlOut += `<h${level} style="margin:0;">${renderInlineJS(m[2])}</h${level}>`;
+      continue;
+    }
+
+    m = line.match(reBlockquote);
+    if (m) {
+      if (!inBlockquote) { closeBlocks(); htmlOut += '<blockquote style="margin:0; padding-left:12px; border-left:4px solid #ccc;">'; inBlockquote = true; }
+      htmlOut += renderInlineJS(m[1]) + '<br>';
+      continue;
+    }
+
+    if (line.includes('|')) {
+      if (i + 1 < lines.length && reTableSep.test(lines[i+1])) {
+        closeBlocks();
+        htmlOut += '<table style="border-collapse:collapse; margin:0;"><thead><tr>';
+        const cols = line.replace(/(^\||\|$)/g, '').split('|');
+        for (const col of cols) {
+          htmlOut += `<th style="border:1px solid #ccc; padding:4px 8px;">${renderInlineJS(col.trim())}</th>`;
+        }
+        htmlOut += '</tr></thead><tbody>';
+        inTable = true;
+        i++;
+        continue;
+      } else if (inTable) {
+        htmlOut += '<tr>';
+        const cols = line.replace(/(^\||\|$)/g, '').split('|');
+        for (const col of cols) {
+          htmlOut += `<td style="border:1px solid #ccc; padding:4px 8px;">${renderInlineJS(col.trim())}</td>`;
+        }
+        htmlOut += '</tr>';
+        continue;
+      }
+    }
+
+    m = line.match(reTaskUl);
+    if (m) {
+      if (!inUl) { closeBlocks(); htmlOut += '<ul style="margin:0; padding:0;">'; inUl = true; }
+      const spaces = m[1].length;
+      let padStr = '24px';
+      if (spaces >= 4) { padStr = '72px'; }
+      else if (spaces >= 2) { padStr = '48px'; }
+      const checked = (m[3].toLowerCase() === 'x') ? ' checked="checked"' : '';
+      htmlOut += `<li style="margin-left:${padStr}; list-style-type:none;"><input type="checkbox" disabled${checked}> ${renderInlineJS(m[4])}</li>`;
+      continue;
+    }
+
+    m = line.match(reUl);
+    if (m) {
+      if (!inUl) { closeBlocks(); htmlOut += '<ul style="margin:0; padding:0;">'; inUl = true; }
+      const spaces = m[1].length;
+      let padStr = '24px';
+      let style = 'disc';
+      if (spaces >= 4) { padStr = '72px'; style = 'square'; }
+      else if (spaces >= 2) { padStr = '48px'; style = 'circle'; }
+      htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:inside;">${renderInlineJS(m[3])}</li>`;
+      continue;
+    }
+
+    m = line.match(reOl);
+    if (m) {
+      if (!inOl) { closeBlocks(); htmlOut += '<ol style="margin:0; padding:0;">'; inOl = true; }
+      const spaces = m[1].length;
+      let padStr = '24px';
+      let style = 'decimal';
+      if (spaces >= 4) { padStr = '72px'; style = 'lower-roman'; }
+      else if (spaces >= 2) { padStr = '48px'; style = 'lower-alpha'; }
+      htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:inside;">${renderInlineJS(m[2])}</li>`;
+      continue;
+    }
+
+    closeBlocks();
+    if (line.trim() === '') {
+      if (i < lines.length - 1) {
+        htmlOut += '<br>';
+      }
+    } else {
+      htmlOut += renderInlineJS(line);
+      if (i < lines.length - 1) {
+        htmlOut += '<br>';
+      }
+    }
   }
-  return out;
+  closeBlocks();
+  return htmlOut;
+}
+
+function renderInlineJS(s) {
+  let counter = 0;
+  const escapedTokens = {};
+  s = s.replace(/\\([\\`*_{}\[\]()#+\-.!|~])/g, (_, p1) => {
+    counter++;
+    const key = `@@ESC${counter}@@`;
+    escapedTokens[key] = p1;
+    return key;
+  });
+
+  s = String(s).replace(/[&<>"]/g, c => ({ '&': '&', '<': '<', '>': '>', '"': '"' }[c]));
+
+  s = s.replace(/`(.*?)`/g, '<code>$1</code>');
+  s = s.replace(/!\[(.*?)\]\((.*?)\)/g, '<img alt="$1" src="$2" />');
+  s = s.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank">$1</a>');
+  s = s.replace(/<(https?:\/\/.*?)>/g, '<a href="$1" target="_blank">$1</a>');
+
+  s = s.replace(/\*\*\*(.*?)\*\*\*/g, '<strong><em>$1</em></strong>');
+  s = s.replace(/___(.*?)___/g, '<strong><em>$1</em></strong>');
+  s = s.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/__(.*?)__/g, '<strong>$1</strong>');
+  s = s.replace(/\*(.*?)\*/g, '<em>$1</em>');
+  s = s.replace(/_(.*?)_/g, '<em>$1</em>');
+  s = s.replace(/~~(.*?)~~/g, '<del>$1</del>');
+
+  for (const [k, v] of Object.entries(escapedTokens)) {
+    const escK = String(k).replace(/[&<>"]/g, c => ({ '&': '&', '<': '<', '>': '>', '"': '"' }[c]));
+    const escV = String(v).replace(/[&<>"]/g, c => ({ '&': '&', '<': '<', '>': '>', '"': '"' }[c]));
+    s = s.split(escK).join(escV);
+    s = s.split(k).join(escV);
+  }
+  return s;
 }
 
 // ---------- Snap guides ----------
@@ -915,13 +1081,12 @@ function startDrag(ev, el) {
     const primaryOrig = originals.find(o => o.id === el.id);
     let nx = Math.round(primaryOrig.x + dx);
     let ny = Math.round(primaryOrig.y + dy);
+    let guidesToDraw = [];
     if (!e.altKey) {
       const snapped = snapPosition(el, nx, ny);
       nx = snapped.x;
       ny = snapped.y;
-      drawGuides(snapped.guides);
-    } else {
-      drawGuides([]);
+      guidesToDraw = snapped.guides;
     }
     const shiftX = nx - primaryOrig.x;
     const shiftY = ny - primaryOrig.y;
@@ -931,6 +1096,7 @@ function startDrag(ev, el) {
       g.position.y = o.y + shiftY;
     }
     renderCanvas(true);
+    drawGuides(guidesToDraw);
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -1138,7 +1304,7 @@ function slideInspectorHTML(sl) {
     </div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Theme font family</label>
-      <input type="text" id="d-theme-ff" value="${escAttr(d.theme?.fontFamily || '')}">
+      ${fontFamilyPickerHTML('d-theme-ff', d.theme?.fontFamily)}
     </div></div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Code Theme (Syntax)</label>
@@ -1198,9 +1364,9 @@ function wireSlideInspector(sl) {
   $('d-theme-col').oninput = () => {
     d.theme = d.theme || {}; d.theme.color = $('d-theme-col').value; markDirty();
   };
-  $('d-theme-ff').oninput = () => {
-    d.theme = d.theme || {}; d.theme.fontFamily = $('d-theme-ff').value; markDirty();
-  };
+  wireFontFamilyPicker('d-theme-ff', val => {
+    d.theme = d.theme || {}; d.theme.fontFamily = val; markDirty(); renderCanvas();
+  });
   $('d-theme-code').onchange = () => {
     d.theme = d.theme || {}; d.theme.codeTheme = $('d-theme-code').value;
     const themeLink = document.getElementById('prism-theme-link');
@@ -1273,14 +1439,23 @@ function contentEditorHTML(el) {
   const c = el.content || {};
   switch (el.type) {
     case 'text': return `
-      <label>Text (markdown)</label>
-      <textarea id="c-md">${escHTML(c.markdown || '')}</textarea>
+      <label style="display:flex; justify-content:space-between; align-items:center;">
+        Text
+        <label style="font-weight:normal; display:flex; align-items:center; gap:4px; margin:0;">
+          <input type="checkbox" id="c-plain" ${c.isPlaintext ? 'checked' : ''} style="margin:0;">
+          Plaintext
+        </label>
+      </label>
+      <textarea id="c-md" style="margin-top:4px;">${escHTML(c.markdown || '')}</textarea>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 64px"></div>
         <div><label>Color</label><input type="color" id="c-col" value="${c.color || '#222222'}"></div>
       </div>
+      <div style="margin-top:6px">
+        <label>Font family</label>
+        ${fontFamilyPickerHTML('c-ff', c.fontFamily)}
+      </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font family</label><input type="text" id="c-ff" list="font-options" value="${escAttr(c.fontFamily || '')}"></div>
         <div><label>Style</label>
           <div class="btn-group">
             <button id="c-b" ${c.bold ? 'class=active' : ''}>B</button>
@@ -1326,7 +1501,7 @@ function contentEditorHTML(el) {
       </div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 16px"></div>
-        <div><label>Font family</label><input type="text" id="c-ff" list="font-options" value="${escAttr(c.fontFamily || '')}"></div>
+        <div style="grid-column: 1 / -1"><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
       </div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-dyn" ${c.dynamic ? 'checked' : ''}> Dynamic source (load from file)</label>
@@ -1350,6 +1525,28 @@ function contentEditorHTML(el) {
     case 'embed': return `
       <label>HTML (sandboxed)</label>
       <textarea id="c-html" style="min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.html || '')}</textarea>
+    `;
+    case 'url': return `
+      <label>URL / Link Address</label>
+      <input type="text" id="c-url" value="${escAttr(c.url || '')}" placeholder="https://...">
+      <label style="margin-top:6px">Link Text (markdown)</label>
+      <input type="text" id="c-text" value="${escAttr(c.text || '')}">
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 64px"></div>
+        <div><label>Color</label><input type="color" id="c-col" value="${c.color || '#222222'}"></div>
+      </div>
+      <div style="margin-top:6px">
+        <label>Font family</label>
+        ${fontFamilyPickerHTML('c-ff', c.fontFamily)}
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Style</label>
+          <div class="btn-group">
+            <button id="c-b" ${c.bold ? 'class=active' : ''}>B</button>
+            <button id="c-i" ${c.italic ? 'class=active' : ''}>I</button>
+          </div>
+        </div>
+      </div>
     `;
     default: return '<div class="empty-msg">Unknown type.</div>';
   }
@@ -1400,9 +1597,10 @@ function wireElementInspector(el) {
   switch (el.type) {
     case 'text':
       $('c-md').oninput = () => { el.content.markdown = $('c-md').value; markDirty(); renderCanvas(); };
+      $('c-plain').onchange = () => { el.content.isPlaintext = $('c-plain').checked; markDirty(); renderCanvas(); };
       $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
       $('c-col').oninput = () => { el.content.color = $('c-col').value; markDirty(); renderCanvas(); };
-      $('c-ff').oninput = () => { el.content.fontFamily = $('c-ff').value; markDirty(); renderCanvas(); };
+      wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
       break;
@@ -1442,7 +1640,7 @@ function wireElementInspector(el) {
       $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderCanvas(); };
       $('c-bg').oninput = () => { el.content.background = $('c-bg').value; markDirty(); renderCanvas(); };
       $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
-      $('c-ff').oninput = () => { el.content.fontFamily = $('c-ff').value; markDirty(); renderCanvas(); };
+      wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
       $('c-dyn').onchange = () => {
         el.content.dynamic = $('c-dyn').checked;
@@ -1464,6 +1662,15 @@ function wireElementInspector(el) {
       break;
     case 'embed':
       $('c-html').oninput = () => { el.content.html = $('c-html').value; markDirty(); renderCanvas(); };
+      break;
+    case 'url':
+      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvas(); };
+      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvas(); };
+      $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
+      $('c-col').oninput = () => { el.content.color = $('c-col').value; markDirty(); renderCanvas(); };
+      wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
+      $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
+      $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
       break;
   }
 }
@@ -1502,6 +1709,7 @@ function defaultContent(type) {
     case 'shape': return { shape: 'rect', fill: '#3366ff', radius: 16 };
     case 'code':  return { language: 'go', source: 'fmt.Println("hello")' };
     case 'embed': return { html: '<h1 style="font-family:sans-serif">Embed</h1>' };
+    case 'url':   return { url: 'https://', text: 'Click here', fontSize: '64px', color: '#0066cc' };
   }
   return {};
 }
@@ -2259,3 +2467,51 @@ function toggleTheme() {
 function escAttr(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 function escHTML(s) { return String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
 function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
+
+function fontFamilyPickerHTML(id, val) {
+  const isPreset = !val || [
+    "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    "ui-monospace, SFMono-Regular, Menlo, monospace",
+    "Georgia, 'Times New Roman', Times, serif",
+    "Arial, Helvetica, sans-serif",
+    "'Courier New', Courier, monospace",
+    "'Comic Sans MS', 'Comic Sans', cursive",
+    "Impact, fantasy",
+    "'Open Sans', Arial, sans-serif"
+  ].includes(val);
+
+  return `
+    <select id="${id}-sel" style="width:100%">
+      <option value="" ${!val ? 'selected' : ''}>Default</option>
+      <option value="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" ${val === "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" ? 'selected' : ''}>System Sans-serif</option>
+      <option value="'Open Sans', Arial, sans-serif" ${val === "'Open Sans', Arial, sans-serif" ? 'selected' : ''}>Open Sans</option>
+      <option value="Arial, Helvetica, sans-serif" ${val === "Arial, Helvetica, sans-serif" ? 'selected' : ''}>Arial</option>
+      <option value="Georgia, 'Times New Roman', Times, serif" ${val === "Georgia, 'Times New Roman', Times, serif" ? 'selected' : ''}>System Serif</option>
+      <option value="ui-monospace, SFMono-Regular, Menlo, monospace" ${val === "ui-monospace, SFMono-Regular, Menlo, monospace" ? 'selected' : ''}>System Monospace</option>
+      <option value="'Courier New', Courier, monospace" ${val === "'Courier New', Courier, monospace" ? 'selected' : ''}>Courier New</option>
+      <option value="'Comic Sans MS', 'Comic Sans', cursive" ${val === "'Comic Sans MS', 'Comic Sans', cursive" ? 'selected' : ''}>Comic Sans</option>
+      <option value="Impact, fantasy" ${val === "Impact, fantasy" ? 'selected' : ''}>Impact</option>
+      <option value="custom" ${!isPreset ? 'selected' : ''}>Custom…</option>
+    </select>
+    <input type="text" id="${id}" value="${escAttr(val || '')}" placeholder="Type font name..." style="display:${!isPreset ? 'block' : 'none'}; margin-top:4px; width:100%">
+  `;
+}
+
+function wireFontFamilyPicker(id, onChange) {
+  const sel = document.getElementById(id + '-sel');
+  const inp = document.getElementById(id);
+  if (!sel || !inp) return;
+  sel.onchange = () => {
+    if (sel.value === 'custom') {
+      inp.style.display = 'block';
+      inp.focus();
+    } else {
+      inp.style.display = 'none';
+      inp.value = sel.value;
+      onChange(sel.value);
+    }
+  };
+  inp.oninput = () => {
+    onChange(inp.value);
+  };
+}
