@@ -1,0 +1,28 @@
+package ui
+
+import (
+	"embed"
+	"io/fs"
+	"net/http"
+)
+
+//go:embed viewer.html
+var Viewer []byte
+
+//go:embed print.html
+var Print []byte
+
+//go:embed editor.html
+var Editor []byte
+
+//go:embed static
+var staticFS embed.FS
+
+func ServeStatic(w http.ResponseWriter, r *http.Request) {
+	sub, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.StripPrefix("/static/", http.FileServer(http.FS(sub))).ServeHTTP(w, r)
+}

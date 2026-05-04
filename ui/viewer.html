@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>slides</title>
+<link rel="stylesheet" href="/static/viewer.css">
+<link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism-tomorrow.min.css">
+<script src="/static/prism/prism-core.min.js"></script>
+<script src="/static/prism/prism-autoloader.min.js"></script>
+<script src="/static/prism/loader.js"></script>
+<style>
+  .slide-num {
+    position: fixed;
+    bottom: 8px;
+    right: 12px;
+    color: rgba(255,255,255,0.55);
+    font-size: 12px;
+    z-index: 50;
+    user-select: none;
+  }
+  .notes-panel {
+    position: fixed;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: 360px;
+    background: #1a1a1a;
+    color: #ddd;
+    border-left: 1px solid #333;
+    padding: 16px;
+    box-sizing: border-box;
+    overflow-y: auto;
+    font-size: 14px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    z-index: 60;
+  }
+  .notes-panel h2 {
+    margin: 0 0 8px;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #888;
+  }
+  body.notes-mode .stage { right: 360px; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div id="scaler" class="scaler"></div>
+</div>
+<div id="slide-num" class="slide-num" hidden></div>
+<div id="notes-panel" class="notes-panel" hidden>
+  <h2>Presenter notes</h2>
+  <div id="notes-body"></div>
+</div>
+<div id="controls" class="controls" style="display: none;">
+  <button id="prev">←</button>
+  <span id="counter">0 / 0</span>
+  <button id="next">→</button>
+  <a href="/print" target="_blank">Print all</a>
+  <a id="notes-link" href="?notes">Notes</a>
+</div>
+<div id="empty" class="empty" style="display: none;">No slides yet — POST /api/slide to create one.</div>
+
+<script>
+const scaler = document.getElementById('scaler');
+const counter = document.getElementById('counter');
+const empty = document.getElementById('empty');
+const slideNum = document.getElementById('slide-num');
+const notesPanel = document.getElementById('notes-panel');
+const notesBody = document.getElementById('notes-body');
+const notesMode = new URLSearchParams(location.search).has('notes');
+let deck = null;
+let slideIDs = [];
+let cur = 0;
+
+if (notesMode) {
+  document.body.classList.add('notes-mode');
+  notesPanel.hidden = false;
+  document.getElementById('notes-link').textContent = 'Hide notes';
+  document.getElementById('notes-link').href = location.pathname;
+}
+
+function fitScale() {
+  if (!deck) return;
+  const cw = deck.canvas.width, ch = deck.canvas.height;
+  scaler.style.width = cw + 'px';
+  scaler.style.height = ch + 'px';
+  const stageEl = document.querySelector('.stage');
+  const vw = stageEl.clientWidth || window.innerWidth;
+  const vh = stageEl.clientHeight || window.innerHeight;
+  const marginFactor = deck.showSlideNumbers ? 0.95 : 1.0;
+  const s = Math.min(vw / cw, vh / ch) * marginFactor;
+  scaler.style.transform = `scale(${s})`;
+  const sw = cw * s, sh = ch * s;
+  scaler.style.position = 'absolute';
+  scaler.style.left = ((vw - sw) / 2) + 'px';
+  scaler.style.top = ((vh - sh) / 2) + 'px';
+}
+
+async function loadDeck() {
+  deck = await fetch('/api/deck').then(r => r.json());
+  slideIDs = deck.slides || [];
+
+  const themeLink = document.getElementById('prism-theme-link');
+  if (themeLink) {
+    const codeTheme = deck.theme?.codeTheme || 'prism-tomorrow';
+    themeLink.href = '/static/prism/' + codeTheme + '.min.css';
+  }
+
+  if (slideIDs.length === 0) {
+    empty.style.display = 'flex';
+    counter.textContent = '0 / 0';
+    return;
+  }
+  empty.style.display = 'none';
+  if (deck.showSlideNumbers) {
+    document.getElementById('controls').style.display = 'flex';
+  } else {
+    document.getElementById('controls').style.display = 'none';
+  }
+  cur = clamp(parseHashIndex(), 0, slideIDs.length - 1);
+  fitScale();
+  await showCurrent();
+}
+
+function parseHashIndex() {
+  const m = /^#(\d+)$/.exec(location.hash);
+  return m ? parseInt(m[1], 10) - 1 : 0;
+}
+
+function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+
+async function showCurrent() {
+  if (slideIDs.length === 0) return;
+  const id = slideIDs[cur];
+  const html = await fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text());
+  scaler.innerHTML = html;
+  if (window.Prism) Prism.highlightAllUnder(scaler);
+  counter.textContent = (cur + 1) + ' / ' + slideIDs.length;
+  if (deck.showSlideNumbers) {
+    slideNum.hidden = false;
+    slideNum.textContent = (cur + 1) + ' / ' + slideIDs.length;
+  }
+  if (notesMode) {
+    const slide = await fetch('/api/slide?id=' + encodeURIComponent(id)).then(r => r.json());
+    notesBody.textContent = slide.notes || '(no notes)';
+  }
+  history.replaceState(null, '', '#' + (cur + 1) + (notesMode ? '?notes' : ''));
+}
+
+function go(delta) {
+  if (slideIDs.length === 0) return;
+  cur = clamp(cur + delta, 0, slideIDs.length - 1);
+  showCurrent();
+}
+
+document.getElementById('prev').onclick = () => go(-1);
+document.getElementById('next').onclick = () => go(1);
+
+let wheelAcc = 0;
+let lastWheelTime = 0;
+window.addEventListener('wheel', e => {
+  let t = e.target;
+  while (t && t !== document.body) {
+    if (t.scrollHeight > t.clientHeight) {
+      const o = window.getComputedStyle(t).overflowY;
+      if (o === 'auto' || o === 'scroll') return;
+    }
+    if (t.scrollWidth > t.clientWidth) {
+      const o = window.getComputedStyle(t).overflowX;
+      if (o === 'auto' || o === 'scroll') return;
+    }
+    t = t.parentNode;
+  }
+
+  const now = Date.now();
+  if (now < lastWheelTime) return;
+
+  if (now - lastWheelTime > 400) {
+    wheelAcc = 0;
+  }
+
+  lastWheelTime = now;
+  wheelAcc += e.deltaY;
+
+  if (wheelAcc > 80) {
+    go(1);
+    wheelAcc = 0;
+    lastWheelTime = now + 10;
+  } else if (wheelAcc < -80) {
+    go(-1);
+    wheelAcc = 0;
+    lastWheelTime = now + 10;
+  }
+});
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') go(1);
+  else if (e.key === 'ArrowLeft' || e.key === 'PageUp') go(-1);
+  else if (e.key === 'Home') { cur = 0; showCurrent(); }
+  else if (e.key === 'End') { cur = slideIDs.length - 1; showCurrent(); }
+});
+window.addEventListener('resize', fitScale);
+loadDeck();
+</script>
+</body>
+</html>

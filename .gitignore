@@ -1,0 +1,5 @@
+.local
+.vscode
+# Per-deck non-authoritative caches (persisted terminal-run output, etc.)
+.cache/
+dist/

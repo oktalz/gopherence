@@ -1,0 +1,285 @@
+package render
+
+import (
+	"encoding/json"
+	"fmt"
+	"html"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/oktalz/slides/model"
+)
+
+// Slide renders one slide as an HTML fragment positioned inside a 1920x1080 canvas root.
+// The returned string is a <div class="slide-canvas"> ... </div> with absolutely-positioned
+// element children. Caller is responsible for the outer scaling wrapper.
+func Slide(d model.Deck, sl model.Slide) string {
+	var b strings.Builder
+	bg := slideBackground(d, sl)
+	fmt.Fprintf(&b, `<div class="slide-canvas" data-slide-id="%s" style="width:%dpx;height:%dpx;%s">`,
+		html.EscapeString(sl.ID), d.Canvas.Width, d.Canvas.Height, bg)
+	for _, el := range sl.Elements {
+		renderElement(&b, d, el)
+	}
+	b.WriteString(`</div>`)
+	return b.String()
+}
+
+func slideBackground(d model.Deck, sl model.Slide) string {
+	color := ""
+	image := ""
+	if d.Theme.Background != "" {
+		color = d.Theme.Background
+	}
+	if sl.Background != nil {
+		if sl.Background.Color != "" {
+			color = sl.Background.Color
+		}
+		if sl.Background.Image != "" {
+			image = sl.Background.Image
+		}
+	}
+	var s strings.Builder
+	if color != "" {
+		fmt.Fprintf(&s, "background-color:%s;", html.EscapeString(color))
+	}
+	if image != "" {
+		fmt.Fprintf(&s, "background-image:url('%s');background-size:cover;background-position:center;",
+			html.EscapeString(image))
+	}
+	if d.Theme.FontFamily != "" {
+		fmt.Fprintf(&s, "font-family:%s;", html.EscapeString(d.Theme.FontFamily))
+	}
+	if d.Theme.Color != "" {
+		fmt.Fprintf(&s, "color:%s;", html.EscapeString(d.Theme.Color))
+	}
+	return s.String()
+}
+
+func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
+	style := elementStyle(el)
+	switch el.Type {
+	case "text":
+		var c model.TextContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderText(b, el, style, c)
+	case "image":
+		var c model.ImageContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderImage(b, el, style, c)
+	case "shape":
+		var c model.ShapeContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderShape(b, el, style, c)
+	case "code":
+		var c model.CodeContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderCode(b, d, el, style, c)
+	case "embed":
+		var c model.EmbedContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderEmbed(b, el, style, c)
+	default:
+		fmt.Fprintf(b, `<div class="el el-unknown" style="%s">[unknown:%s]</div>`,
+			style, html.EscapeString(el.Type))
+	}
+}
+
+func elementStyle(el model.Element) string {
+	var s strings.Builder
+	fmt.Fprintf(&s, "position:absolute;left:%dpx;top:%dpx;width:%dpx;height:%dpx;z-index:%d;",
+		el.Position.X, el.Position.Y, el.Size.W, el.Size.H, el.Z)
+
+	sx, sy := el.Transform.Scale.X, el.Transform.Scale.Y
+	if sx == 0 {
+		sx = 1
+	}
+	if sy == 0 {
+		sy = 1
+	}
+	tf := fmt.Sprintf("rotate(%ddeg) scale(%g,%g) skew(%ddeg,%ddeg)",
+		el.Transform.Rotate, sx, sy, el.Transform.Skew.X, el.Transform.Skew.Y)
+	fmt.Fprintf(&s, "transform:%s;transform-origin:center center;", tf)
+
+	s.WriteString("display:flex;flex-direction:column;box-sizing:border-box;overflow:hidden;")
+	if el.Opacity != nil {
+		fmt.Fprintf(&s, "opacity:%g;", *el.Opacity)
+	}
+	switch el.Align.H {
+	case "center":
+		s.WriteString("text-align:center;align-items:center;")
+	case "right":
+		s.WriteString("text-align:right;align-items:flex-end;")
+	default:
+		s.WriteString("text-align:left;align-items:flex-start;")
+	}
+	return s.String()
+}
+
+func vJustify(align string) string {
+	switch align {
+	case "middle":
+		return "center"
+	case "bottom":
+		return "flex-end"
+	default:
+		return "flex-start"
+	}
+}
+
+func renderText(b *strings.Builder, el model.Element, style string, c model.TextContent) {
+	inner := strings.Builder{}
+	if c.FontSize != "" {
+		fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(c.FontSize))
+	}
+	if c.Color != "" {
+		fmt.Fprintf(&inner, "color:%s;", html.EscapeString(c.Color))
+	}
+	if c.FontFamily != "" {
+		fmt.Fprintf(&inner, "font-family:%s;", html.EscapeString(c.FontFamily))
+	}
+	if c.Bold {
+		inner.WriteString("font-weight:700;")
+	}
+	if c.Italic {
+		inner.WriteString("font-style:italic;")
+	}
+	fmt.Fprintf(b, `<div class="el el-text" style="%sjustify-content:%s;">`,
+		style, vJustify(el.Align.V))
+	fmt.Fprintf(b, `<div class="el-text-inner" style="%s">%s</div>`,
+		inner.String(), renderInline(c.Markdown))
+	b.WriteString(`</div>`)
+}
+
+func renderImage(b *strings.Builder, _ model.Element, style string, c model.ImageContent) {
+	fit := c.Fit
+	if fit == "" {
+		fit = "contain"
+	}
+	fmt.Fprintf(b, `<div class="el el-image" style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
+		style, html.EscapeString(c.Src), html.EscapeString(fit))
+}
+
+func renderShape(b *strings.Builder, _ model.Element, style string, c model.ShapeContent) {
+	fmt.Fprintf(b, `<div class="el el-shape" style="%s">`, style)
+	switch c.Shape {
+	case "ellipse":
+		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><ellipse cx="50%%" cy="50%%" rx="50%%" ry="50%%" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+			html.EscapeString(orDef(c.Fill, "#cccccc")), html.EscapeString(orDef(c.Stroke, "none")), c.StrokeWidth)
+	case "line":
+		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><line x1="0" y1="50%%" x2="100%%" y2="50%%" stroke="%s" stroke-width="%d"/></svg>`,
+			html.EscapeString(orDef(c.Stroke, "#000")), orInt(c.StrokeWidth, 2))
+	default:
+		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><rect x="0" y="0" width="100%%" height="100%%" rx="%d" ry="%d" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+			c.Radius, c.Radius, html.EscapeString(orDef(c.Fill, "#cccccc")), html.EscapeString(orDef(c.Stroke, "none")), c.StrokeWidth)
+	}
+	b.WriteString(`</div>`)
+}
+
+func renderCode(b *strings.Builder, d model.Deck, _ model.Element, style string, c model.CodeContent) {
+	lang := c.Language
+	if lang == "" {
+		lang = "plaintext"
+	}
+
+	source := c.Source
+	if c.Dynamic && c.File != "" {
+		cleanPath := filepath.Clean(filepath.ToSlash(c.File))
+		fullPath := filepath.Join(d.Root, cleanPath)
+		content, err := os.ReadFile(fullPath)
+		if err == nil {
+			lines := strings.Split(string(content), "\n")
+			start := c.StartLine - 1
+			if start < 0 {
+				start = 0
+			}
+			if start < len(lines) {
+				end := len(lines)
+				if c.Lines > 0 && start+c.Lines < end {
+					end = start + c.Lines
+				}
+				source = strings.Join(lines[start:end], "\n")
+			} else {
+				source = ""
+			}
+		} else {
+			source = fmt.Sprintf("Error reading file %s: %v", c.File, err)
+		}
+	}
+
+	var preStyle strings.Builder
+	bg := c.Background
+	if bg != "" {
+		fmt.Fprintf(&preStyle, "background:%s;", html.EscapeString(bg))
+		if bg == "#f8f9fa" || bg == "#ffffff" || bg == "transparent" {
+			preStyle.WriteString("color:#24292e;")
+		} else {
+			preStyle.WriteString("color:#f0f0f0;")
+		}
+	}
+
+	if c.FontSize != "" {
+		fmt.Fprintf(&preStyle, "font-size:%s;", html.EscapeString(c.FontSize))
+	}
+	if c.FontFamily != "" {
+		fmt.Fprintf(&preStyle, "font-family:%s;", html.EscapeString(c.FontFamily))
+	}
+
+	// Add structural inline styles to prevent Prism CSS from overriding and causing scrollbars
+	preStyle.WriteString("margin:0;width:100%;height:100%;padding:16px;box-sizing:border-box;overflow:auto;")
+
+	fmt.Fprintf(b, `<div class="el el-code" style="%s"><pre style="%s"><code class="language-%s">%s</code></pre></div>`,
+		style, preStyle.String(), html.EscapeString(lang), html.EscapeString(source))
+}
+
+func renderEmbed(b *strings.Builder, _ model.Element, style string, c model.EmbedContent) {
+	fmt.Fprintf(b, `<div class="el el-embed" style="%s"><iframe sandbox srcdoc="%s" style="width:100%%;height:100%%;border:0;"></iframe></div>`,
+		style, html.EscapeString(c.HTML))
+}
+
+// renderInline does the smallest possible markdown subset:
+// **bold**, *italic*, `code`, and \n -> <br>. Anything else is escaped.
+func renderInline(s string) string {
+	out := html.EscapeString(s)
+	out = applyToken(out, "**", "<strong>", "</strong>")
+	out = applyToken(out, "*", "<em>", "</em>")
+	out = applyToken(out, "`", "<code>", "</code>")
+	out = strings.ReplaceAll(out, "\n", "<br>")
+	return out
+}
+
+func applyToken(s, tok, open, close string) string {
+	var b strings.Builder
+	open2 := false
+	i := 0
+	for i < len(s) {
+		if strings.HasPrefix(s[i:], tok) {
+			if open2 {
+				b.WriteString(close)
+			} else {
+				b.WriteString(open)
+			}
+			open2 = !open2
+			i += len(tok)
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func orDef(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+func orInt(n, def int) int {
+	if n == 0 {
+		return def
+	}
+	return n
+}

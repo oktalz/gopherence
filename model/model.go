@@ -1,0 +1,132 @@
+package model
+
+import "encoding/json"
+
+const (
+	CanvasWidth  = 1920
+	CanvasHeight = 1080
+)
+
+type Deck struct {
+	Title            string   `json:"title"`
+	Author           string   `json:"author,omitempty"`
+	Canvas           Canvas   `json:"canvas"`
+	Slides           []string `json:"slides"`
+	Theme            Theme    `json:"theme,omitempty"`
+	ShowSlideNumbers bool     `json:"showSlideNumbers,omitempty"`
+
+	// Root is the local filesystem path to the deck directory. It is populated
+	// at runtime and never persisted to JSON.
+	Root string `json:"-"`
+}
+
+type Canvas struct {
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+func DefaultCanvas() Canvas {
+	return Canvas{Width: CanvasWidth, Height: CanvasHeight}
+}
+
+type Theme struct {
+	Background string `json:"background,omitempty"`
+	FontFamily string `json:"fontFamily,omitempty"`
+	Color      string `json:"color,omitempty"`
+	CodeTheme  string `json:"codeTheme,omitempty"`
+}
+
+type Slide struct {
+	ID         string      `json:"id"`
+	Title      string      `json:"title,omitempty"`
+	Background *Background `json:"background,omitempty"`
+	Elements   []Element   `json:"elements"`
+	Notes      string      `json:"notes,omitempty"`
+}
+
+type Background struct {
+	Color string `json:"color,omitempty"`
+	Image string `json:"image,omitempty"`
+}
+
+type Element struct {
+	ID        string          `json:"id"`
+	Type      string          `json:"type"`
+	Position  Position        `json:"position"`
+	Size      Size            `json:"size"`
+	Transform Transform       `json:"transform"`
+	Align     Align           `json:"align"`
+	Z         int             `json:"z"`
+	Opacity   *float64        `json:"opacity,omitempty"`
+	Content   json.RawMessage `json:"content"`
+}
+
+type Position struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+type Size struct {
+	W int `json:"w"`
+	H int `json:"h"`
+}
+
+type Transform struct {
+	Scale  Scale `json:"scale"`
+	Rotate int   `json:"rotate"`
+	Skew   Skew  `json:"skew"`
+}
+
+type Scale struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+type Skew struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
+type Align struct {
+	H string `json:"h"`
+	V string `json:"v"`
+}
+
+type TextContent struct {
+	Markdown   string `json:"markdown"`
+	FontSize   string `json:"fontSize,omitempty"`
+	Color      string `json:"color,omitempty"`
+	FontFamily string `json:"fontFamily,omitempty"`
+	Bold       bool   `json:"bold,omitempty"`
+	Italic     bool   `json:"italic,omitempty"`
+}
+
+type ImageContent struct {
+	Src string `json:"src"`
+	Fit string `json:"fit,omitempty"`
+}
+
+type ShapeContent struct {
+	Shape       string `json:"shape"`
+	Fill        string `json:"fill,omitempty"`
+	Stroke      string `json:"stroke,omitempty"`
+	StrokeWidth int    `json:"strokeWidth,omitempty"`
+	Radius      int    `json:"radius,omitempty"`
+}
+
+type CodeContent struct {
+	Language   string `json:"language,omitempty"`
+	Source     string `json:"source"`
+	Theme      string `json:"theme,omitempty"`
+	FontSize   string `json:"fontSize,omitempty"`
+	FontFamily string `json:"fontFamily,omitempty"`
+	Background string `json:"background,omitempty"`
+	Dynamic    bool   `json:"dynamic,omitempty"`
+	File       string `json:"file,omitempty"`
+	StartLine  int    `json:"startLine,omitempty"`
+	Lines      int    `json:"lines,omitempty"`
+}
+
+type EmbedContent struct {
+	HTML string `json:"html"`
+}
