@@ -88,6 +88,10 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.TerminalContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderTerminal(b, el, style, c)
+	case "mermaid":
+		var c model.MermaidContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderMermaid(b, el, style, c)
 	default:
 		fmt.Fprintf(b, `<div class="el el-unknown" style="%s">[unknown:%s]</div>`,
 			style, html.EscapeString(el.Type))
@@ -281,6 +285,23 @@ func renderCode(b *strings.Builder, d model.Deck, _ model.Element, style string,
 func renderEmbed(b *strings.Builder, _ model.Element, style string, c model.EmbedContent) {
 	fmt.Fprintf(b, `<div class="el el-embed" style="%s"><iframe sandbox srcdoc="%s" style="width:100%%;height:100%%;border:0;"></iframe></div>`,
 		style, html.EscapeString(c.HTML))
+}
+
+func renderMermaid(b *strings.Builder, _ model.Element, style string, c model.MermaidContent) {
+	bg := ""
+	if c.Background != "" {
+		bg = "background:" + html.EscapeString(c.Background) + ";"
+	}
+	theme := c.Theme
+	if theme == "" {
+		theme = "default"
+	}
+	fmt.Fprintf(b,
+		`<div class="el el-mermaid" data-mermaid-theme="%s" style="%s%s">`+
+			`<div class="el-mermaid-source" style="display:none">%s</div>`+
+			`<div class="el-mermaid-render" style="width:100%%;height:100%%;display:flex;align-items:center;justify-content:center;overflow:hidden;"></div>`+
+			`</div>`,
+		html.EscapeString(theme), style, bg, html.EscapeString(c.Source))
 }
 
 func renderURL(b *strings.Builder, el model.Element, style string, c model.URLContent) {

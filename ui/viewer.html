@@ -8,6 +8,8 @@
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
+<script src="/static/mermaid/mermaid.min.js"></script>
+<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'loose' });</script>
 <script src="/static/auth.js"></script>
 <style>
   .slide-num {
@@ -337,6 +339,41 @@ function findCodeByName(name) {
   };
 }
 
+let mermaidViewerSeq = 0;
+function wireMermaids(root) {
+  if (!window.mermaid) return;
+  const nodes = root.querySelectorAll('.el-mermaid');
+  nodes.forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    const src = node.querySelector('.el-mermaid-source');
+    const host = node.querySelector('.el-mermaid-render');
+    if (!src || !host) return;
+    const source = src.textContent || '';
+    const theme = node.dataset.mermaidTheme || 'default';
+    const id = 'mermaid-v-' + (++mermaidViewerSeq);
+    try {
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'loose', theme });
+      mermaid.render(id, source).then(({ svg }) => {
+        host.innerHTML = svg;
+        const sv = host.querySelector('svg');
+        if (sv) {
+          sv.style.maxWidth = '100%';
+          sv.style.maxHeight = '100%';
+          sv.style.width = '100%';
+          sv.style.height = '100%';
+        }
+      }).catch(err => {
+        host.textContent = 'Mermaid error: ' + (err && err.message || err);
+        host.style.color = '#c00';
+        host.style.whiteSpace = 'pre-wrap';
+      });
+    } catch (err) {
+      host.textContent = 'Mermaid error: ' + (err && err.message || err);
+    }
+  });
+}
+
 function wireTerminals(root) {
   const boxes = root.querySelectorAll('.el-terminal-box');
   boxes.forEach(box => {
@@ -531,6 +568,7 @@ async function showCurrent() {
   if (window.Prism) Prism.highlightAllUnder(scaler);
   wireEditableCodes(scaler);
   wireTerminals(scaler);
+  wireMermaids(scaler);
   counter.textContent = (cur + 1) + ' / ' + slideIDs.length;
   if (deck.showSlideNumbers) {
     slideNum.hidden = false;

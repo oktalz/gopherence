@@ -44,6 +44,7 @@
           <button data-add="embed">Embed</button>
           <button data-add="url">URL</button>
           <button data-add="terminal">Terminal</button>
+          <button data-add="mermaid">Mermaid</button>
         </div>
       </div>
       <div class="align-bar" id="align-bar">
@@ -133,6 +134,8 @@
   </div>
 </div>
 
+<script src="/static/mermaid/mermaid.min.js"></script>
+<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'loose' });</script>
 <script src="/static/auth.js"></script>
 <script src="/static/editor.js"></script>
 </body>

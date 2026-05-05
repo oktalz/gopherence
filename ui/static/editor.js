@@ -563,6 +563,7 @@ function buildElementNode(el) {
     case 'embed':  fillEmbed(node, el);  break;
     case 'url':    fillURL(node, el);    break;
     case 'terminal': fillTerminal(node, el); break;
+    case 'mermaid': fillMermaid(node, el); break;
     default:       node.textContent = '[unknown:' + el.type + ']';
   }
   node.addEventListener('mousedown', e => onElementMouseDown(e, el));
@@ -743,6 +744,50 @@ function fillEmbed(node, el) {
   f.style.border = '0';
   f.style.pointerEvents = 'none';
   node.appendChild(f);
+}
+
+let mermaidSeq = 0;
+function renderMermaidInto(host, source, theme) {
+  if (!window.mermaid) {
+    host.textContent = '[mermaid library not loaded]';
+    return;
+  }
+  const id = 'mermaid-' + (++mermaidSeq);
+  try {
+    mermaid.initialize({ startOnLoad: false, securityLevel: 'loose', theme: theme || 'default' });
+    mermaid.render(id, source || '').then(({ svg }) => {
+      host.innerHTML = svg;
+      const sv = host.querySelector('svg');
+      if (sv) {
+        sv.style.maxWidth = '100%';
+        sv.style.maxHeight = '100%';
+        sv.style.width = '100%';
+        sv.style.height = '100%';
+      }
+    }).catch(err => {
+      host.textContent = 'Mermaid error: ' + (err && err.message || err);
+      host.style.color = '#c00';
+      host.style.whiteSpace = 'pre-wrap';
+    });
+  } catch (err) {
+    host.textContent = 'Mermaid error: ' + (err && err.message || err);
+  }
+}
+
+function fillMermaid(node, el) {
+  const c = el.content || {};
+  if (c.background) node.style.background = c.background;
+  const host = document.createElement('div');
+  host.className = 'el-mermaid-render';
+  host.style.width = '100%';
+  host.style.height = '100%';
+  host.style.display = 'flex';
+  host.style.alignItems = 'center';
+  host.style.justifyContent = 'center';
+  host.style.overflow = 'hidden';
+  host.style.pointerEvents = 'none';
+  node.appendChild(host);
+  renderMermaidInto(host, c.source, c.theme);
 }
 
 function fillTerminal(node, el) {
@@ -1427,7 +1472,7 @@ function slideInspectorHTML(sl) {
     </div></div>
     <div class="row"><div style="flex:1">
       <label>Background color</label>
-      <input type="color" id="i-bg" value="${sl.background?.color || '#ffffff'}">
+      ${colorPickerHTML('i-bg', sl.background?.color || '#ffffff')}
     </div></div>
     <div class="row"><div style="flex:1">
       <label>Background image (asset path or URL)</label>
@@ -1449,8 +1494,8 @@ function slideInspectorHTML(sl) {
       <input type="text" id="d-author" value="${escAttr(d.author || '')}">
     </div></div>
     <div class="grid-2">
-      <div><label>Theme bg</label><input type="color" id="d-theme-bg" value="${d.theme?.background || '#ffffff'}"></div>
-      <div><label>Theme color</label><input type="color" id="d-theme-col" value="${d.theme?.color || '#222222'}"></div>
+      <div><label>Theme bg</label>${colorPickerHTML('d-theme-bg', d.theme?.background || '#ffffff')}</div>
+      <div><label>Theme color</label>${colorPickerHTML('d-theme-col', d.theme?.color || '#222222')}</div>
     </div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Theme font family</label>
@@ -1485,11 +1530,11 @@ function slideInspectorHTML(sl) {
 
 function wireSlideInspector(sl) {
   $('i-title').oninput = () => { sl.title = $('i-title').value; markDirty(); };
-  $('i-bg').oninput = () => {
+  wireColorPicker('i-bg', val => {
     sl.background = sl.background || {};
-    sl.background.color = $('i-bg').value;
+    sl.background.color = val;
     markDirty(); renderCanvas();
-  };
+  });
   $('i-bgimg').oninput = () => {
     sl.background = sl.background || {};
     sl.background.image = $('i-bgimg').value;
@@ -1508,12 +1553,12 @@ function wireSlideInspector(sl) {
 
   const d = state.deck;
   $('d-author').oninput = () => { d.author = $('d-author').value; markDirty(); };
-  $('d-theme-bg').oninput = () => {
-    d.theme = d.theme || {}; d.theme.background = $('d-theme-bg').value; markDirty();
-  };
-  $('d-theme-col').oninput = () => {
-    d.theme = d.theme || {}; d.theme.color = $('d-theme-col').value; markDirty();
-  };
+  wireColorPicker('d-theme-bg', val => {
+    d.theme = d.theme || {}; d.theme.background = val; markDirty();
+  });
+  wireColorPicker('d-theme-col', val => {
+    d.theme = d.theme || {}; d.theme.color = val; markDirty();
+  });
   wireFontFamilyPicker('d-theme-ff', val => {
     d.theme = d.theme || {}; d.theme.fontFamily = val; markDirty(); renderCanvas();
   });
@@ -1599,7 +1644,7 @@ function contentEditorHTML(el) {
       <textarea id="c-md" style="margin-top:4px;">${escHTML(c.markdown || '')}</textarea>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 64px"></div>
-        <div><label>Color</label><input type="color" id="c-col" value="${c.color || '#222222'}"></div>
+        <div><label>Color</label>${colorPickerHTML('c-col', c.color || '#222222')}</div>
       </div>
       <div style="margin-top:6px">
         <label>Font family</label>
@@ -1638,8 +1683,8 @@ function contentEditorHTML(el) {
         <button id="c-sh-line" ${c.shape === 'line' ? 'class=active' : ''}>Line</button>
       </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Fill</label><input type="color" id="c-fill" value="${c.fill || '#cccccc'}"></div>
-        <div><label>Stroke</label><input type="color" id="c-stroke" value="${c.stroke || '#000000'}"></div>
+        <div><label>Fill</label>${colorPickerHTML('c-fill', c.fill || '#cccccc')}</div>
+        <div><label>Stroke</label>${colorPickerHTML('c-stroke', c.stroke || '#000000')}</div>
         <div><label>Stroke W</label><input type="number" id="c-sw" value="${c.strokeWidth || 0}"></div>
         <div><label>Radius</label><input type="number" id="c-rad" value="${c.radius || 0}"></div>
       </div>
@@ -1649,7 +1694,7 @@ function contentEditorHTML(el) {
       <input type="text" id="c-name" value="${escAttr(c.name || '')}" placeholder="e.g. main">
       <div class="grid-2" style="margin-top:6px">
         <div><label>Language</label><input type="text" id="c-lang" value="${escAttr(c.language || '')}"></div>
-        <div><label>Background</label><input type="text" id="c-bg" list="code-bg-options" value="${escAttr(c.background || '')}" placeholder="Default (Theme)"></div>
+        <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '', 'Default (Theme)', 'code-bg-options')}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 16px"></div>
@@ -1687,6 +1732,26 @@ function contentEditorHTML(el) {
       <label>HTML (sandboxed)</label>
       <textarea id="c-html" style="min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.html || '')}</textarea>
     `;
+    case 'mermaid': return `
+      <label>Mermaid source</label>
+      <textarea id="c-src" style="min-height:200px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.source || '')}</textarea>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Theme</label>
+          <select id="c-theme">
+            <option value="default" ${(!c.theme || c.theme === 'default') ? 'selected' : ''}>default</option>
+            <option value="dark" ${c.theme === 'dark' ? 'selected' : ''}>dark</option>
+            <option value="forest" ${c.theme === 'forest' ? 'selected' : ''}>forest</option>
+            <option value="neutral" ${c.theme === 'neutral' ? 'selected' : ''}>neutral</option>
+            <option value="base" ${c.theme === 'base' ? 'selected' : ''}>base</option>
+          </select>
+        </div>
+        <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '', 'e.g. #ffffff or transparent')}</div>
+      </div>
+      <div style="margin-top:6px;font-size:12px;color:#888">
+        Examples: <code>flowchart LR; A--&gt;B</code>, <code>sequenceDiagram</code>, <code>classDiagram</code>, <code>gantt</code>.
+      </div>
+    `;
     case 'url': return `
       <label>URL / Link Address</label>
       <input type="text" id="c-url" value="${escAttr(c.url || '')}" placeholder="https://...">
@@ -1694,7 +1759,7 @@ function contentEditorHTML(el) {
       <input type="text" id="c-text" value="${escAttr(c.text || '')}">
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 64px"></div>
-        <div><label>Color</label><input type="color" id="c-col" value="${c.color || '#222222'}"></div>
+        <div><label>Color</label>${colorPickerHTML('c-col', c.color || '#222222')}</div>
       </div>
       <div style="margin-top:6px">
         <label>Font family</label>
@@ -1740,8 +1805,8 @@ function contentEditorHTML(el) {
         <div><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Background</label><input type="text" id="c-bg" value="${escAttr(c.background || '')}" placeholder="#1e1e1e"></div>
-        <div><label>Text color</label><input type="text" id="c-col" value="${escAttr(c.color || '')}" placeholder="#f0f0f0"></div>
+        <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '', '#1e1e1e')}</div>
+        <div><label>Text color</label>${colorPickerHTML('c-col', c.color || '', '#f0f0f0')}</div>
       </div>
       <h3 style="margin-top:12px">Code splice (optional)</h3>
       <label>Use code element by name (writes its current source to a file before running, restores after)</label>
@@ -1802,7 +1867,7 @@ function wireElementInspector(el) {
       $('c-md').oninput = () => { el.content.markdown = $('c-md').value; markDirty(); renderCanvas(); };
       $('c-plain').onchange = () => { el.content.isPlaintext = $('c-plain').checked; markDirty(); renderCanvas(); };
       $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
-      $('c-col').oninput = () => { el.content.color = $('c-col').value; markDirty(); renderCanvas(); };
+      wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
@@ -1834,15 +1899,15 @@ function wireElementInspector(el) {
       $('c-sh-rect').onclick = () => { el.content.shape = 'rect'; markDirty(); renderCanvas(); renderInspector(); };
       $('c-sh-ellipse').onclick = () => { el.content.shape = 'ellipse'; markDirty(); renderCanvas(); renderInspector(); };
       $('c-sh-line').onclick = () => { el.content.shape = 'line'; markDirty(); renderCanvas(); renderInspector(); };
-      $('c-fill').oninput = () => { el.content.fill = $('c-fill').value; markDirty(); renderCanvas(); };
-      $('c-stroke').oninput = () => { el.content.stroke = $('c-stroke').value; markDirty(); renderCanvas(); };
+      wireColorPicker('c-fill', val => { el.content.fill = val; markDirty(); renderCanvas(); });
+      wireColorPicker('c-stroke', val => { el.content.stroke = val; markDirty(); renderCanvas(); });
       $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 0; markDirty(); renderCanvas(); };
       $('c-rad').oninput = () => { el.content.radius = parseInt($('c-rad').value, 10) || 0; markDirty(); renderCanvas(); };
       break;
     case 'code':
       $('c-name').oninput = () => { el.content.name = $('c-name').value; markDirty(); };
       $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderCanvas(); };
-      $('c-bg').oninput = () => { el.content.background = $('c-bg').value; markDirty(); renderCanvas(); };
+      wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-edit').onchange = () => { el.content.editable = $('c-edit').checked; markDirty(); renderCanvas(); };
@@ -1886,11 +1951,16 @@ function wireElementInspector(el) {
     case 'embed':
       $('c-html').oninput = () => { el.content.html = $('c-html').value; markDirty(); renderCanvas(); };
       break;
+    case 'mermaid':
+      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
+      $('c-theme').onchange = () => { el.content.theme = $('c-theme').value; markDirty(); renderCanvas(); };
+      wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
+      break;
     case 'url':
       $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvas(); };
       $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvas(); };
       $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
-      $('c-col').oninput = () => { el.content.color = $('c-col').value; markDirty(); renderCanvas(); };
+      wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
@@ -1909,8 +1979,8 @@ function wireElementInspector(el) {
       wireFontFamilyPicker('c-runff', val => { el.content.runFontFamily = val; markDirty(); renderCanvas(); });
       $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
-      $('c-bg').oninput = () => { el.content.background = $('c-bg').value; markDirty(); renderCanvas(); };
-      $('c-col').oninput = () => { el.content.color = $('c-col').value; markDirty(); renderCanvas(); };
+      wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
+      wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       $('c-usecode').oninput = () => { el.content.useCode = $('c-usecode').value; markDirty(); renderCanvas(); };
       $('c-tgtfile').oninput = () => { el.content.targetFile = $('c-tgtfile').value; markDirty(); renderCanvas(); };
       $('c-run').onclick = () => {
@@ -1984,6 +2054,11 @@ function defaultContent(type) {
       fontSize: '20px',
       background: '#1e1e1e',
       color: '#f0f0f0',
+    };
+    case 'mermaid': return {
+      source: 'flowchart LR\n  A[Start] --> B{Decide}\n  B -->|Yes| C[OK]\n  B -->|No| D[Stop]',
+      theme: 'default',
+      background: '',
     };
   }
   return {};
@@ -2874,5 +2949,43 @@ function wireFontFamilyPicker(id, onChange) {
   };
   inp.oninput = () => {
     onChange(inp.value);
+  };
+}
+
+function colorPickerHTML(id, value, placeholder = '', listID = '') {
+  let hexValue = '#ffffff';
+  if (value && /^#[0-9a-fA-F]{6}$/.test(value)) {
+    hexValue = value.toLowerCase();
+  } else if (value && /^#[0-9a-fA-F]{3}$/.test(value)) {
+    const r = value[1], g = value[2], b = value[3];
+    hexValue = `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return `
+    <div class="inline-color">
+      <input type="text" id="${id}" value="${escAttr(value || '')}" placeholder="${escAttr(placeholder)}" ${listID ? `list="${listID}"` : ''}>
+      <input type="color" id="${id}-cp" value="${hexValue}">
+    </div>
+  `;
+}
+
+function wireColorPicker(id, onInput) {
+  const txt = $(id);
+  const cp = $(id + '-cp');
+  if (!txt || !cp) return;
+
+  txt.oninput = () => {
+    const val = txt.value;
+    if (/^#[0-9a-fA-F]{6}$/.test(val)) {
+      cp.value = val.toLowerCase();
+    } else if (/^#[0-9a-fA-F]{3}$/.test(val)) {
+      const r = val[1], g = val[2], b = val[3];
+      cp.value = `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+    }
+    onInput(val);
+  };
+
+  cp.oninput = () => {
+    txt.value = cp.value;
+    onInput(cp.value);
   };
 }

@@ -136,6 +136,12 @@ type EmbedContent struct {
 	HTML string `json:"html"`
 }
 
+type MermaidContent struct {
+	Source     string `json:"source"`
+	Theme      string `json:"theme,omitempty"`
+	Background string `json:"background,omitempty"`
+}
+
 type URLContent struct {
 	Text       string `json:"text"`
 	URL        string `json:"url"`

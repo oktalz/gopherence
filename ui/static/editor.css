@@ -702,3 +702,15 @@ html, body {
   font-size: 12px;
 }
 .inline-pick button:hover { background: var(--bg-button-hover); }
+
+.inline-color {
+  display: flex;
+  gap: 4px;
+  align-items: stretch;
+}
+.inline-color input[type=text] { flex: 1; }
+.inline-color input[type=color] {
+  width: 32px;
+  min-width: 32px;
+  flex: 0 0 32px;
+}

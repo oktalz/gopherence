@@ -7,6 +7,8 @@
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
+<script src="/static/mermaid/mermaid.min.js"></script>
+<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'loose' });</script>
 <style>
   /*
    * Strategy: the printer's selected paper wins. We tell the browser to use
@@ -151,6 +153,38 @@
 <!--SLIDES-->
 
 <script>
+// Render mermaid diagrams. Done up-front so layout settles before print.
+(function renderMermaids() {
+  if (!window.mermaid) return;
+  const nodes = document.querySelectorAll('.el-mermaid');
+  let seq = 0;
+  nodes.forEach(node => {
+    const src = node.querySelector('.el-mermaid-source');
+    const host = node.querySelector('.el-mermaid-render');
+    if (!src || !host) return;
+    const source = src.textContent || '';
+    const theme = node.dataset.mermaidTheme || 'default';
+    const id = 'mermaid-p-' + (++seq);
+    try {
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'loose', theme });
+      mermaid.render(id, source).then(({ svg }) => {
+        host.innerHTML = svg;
+        const sv = host.querySelector('svg');
+        if (sv) {
+          sv.style.maxWidth = '100%';
+          sv.style.maxHeight = '100%';
+          sv.style.width = '100%';
+          sv.style.height = '100%';
+        }
+      }).catch(err => {
+        host.textContent = 'Mermaid error: ' + (err && err.message || err);
+      });
+    } catch (err) {
+      host.textContent = 'Mermaid error: ' + (err && err.message || err);
+    }
+  });
+})();
+
 (function () {
   const fitSel = document.getElementById('fit-select');
   const applyBtn = document.getElementById('apply');
