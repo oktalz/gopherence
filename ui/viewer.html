@@ -49,8 +49,9 @@
 </style>
 </head>
 <body>
-<div class="stage">
-  <div id="scaler" class="scaler"></div>
+<div class="stage" id="stage">
+  <div id="scaler-a" class="scaler"></div>
+  <div id="scaler-b" class="scaler"></div>
 </div>
 <div id="slide-num" class="slide-num" hidden></div>
 <div id="notes-panel" class="notes-panel" hidden>
@@ -67,7 +68,9 @@
 <div id="empty" class="empty" style="display: none;">No slides yet — POST /api/slide to create one.</div>
 
 <script>
-const scaler = document.getElementById('scaler');
+const scalerA = document.getElementById('scaler-a');
+const scalerB = document.getElementById('scaler-b');
+const stageEl = document.getElementById('stage');
 const counter = document.getElementById('counter');
 const empty = document.getElementById('empty');
 const slideNum = document.getElementById('slide-num');
@@ -77,6 +80,10 @@ const notesMode = new URLSearchParams(location.search).has('notes');
 let deck = null;
 let slideIDs = [];
 let cur = 0;
+// Which scaler is currently showing the active slide.
+let activeScaler = scalerA;
+let inactiveScaler = scalerB;
+scalerA.classList.add('scaler-active');
 // Presenter mode: when the local user is authenticated (or the server runs
 // with --no-admin), every navigation here is broadcast so other connected
 // viewers follow along. Read-only viewers stay silent and just listen.
@@ -84,6 +91,13 @@ let canPresent = false;
 // Set while applying a remote navigation, so showCurrent doesn't echo it back.
 let applyingRemoteGoto = false;
 let lastRemoteTs = 0;
+// True while a slide transition animation is running — blocks new navigations
+// until the transition settles (or times out).
+let transitioning = false;
+// Step queue for click-triggered element animations on the current slide.
+// stepQueue: array of element IDs in step order; stepIndex: next to reveal.
+let stepQueue = [];
+let stepIndex = 0;
 
 if (notesMode) {
   document.body.classList.add('notes-mode');
@@ -107,21 +121,34 @@ if (notesMode) {
   } catch {}
 })();
 
+// The CSS transform used to position+scale each scaler. Stored so that
+// transition @keyframes can reference it via --scaler-tf.
+let scalerTransform = '';
+
 function fitScale() {
   if (!deck) return;
   const cw = deck.canvas.width, ch = deck.canvas.height;
-  scaler.style.width = cw + 'px';
-  scaler.style.height = ch + 'px';
-  const stageEl = document.querySelector('.stage');
   const vw = stageEl.clientWidth || window.innerWidth;
   const vh = stageEl.clientHeight || window.innerHeight;
   const marginFactor = deck.showSlideNumbers ? 0.95 : 1.0;
   const s = Math.min(vw / cw, vh / ch) * marginFactor;
-  scaler.style.transform = `scale(${s})`;
   const sw = cw * s, sh = ch * s;
-  scaler.style.position = 'absolute';
-  scaler.style.left = ((vw - sw) / 2) + 'px';
-  scaler.style.top = ((vh - sh) / 2) + 'px';
+  const left = ((vw - sw) / 2) + 'px';
+  const top  = ((vh - sh) / 2) + 'px';
+  scalerTransform = `scale(${s})`;
+
+  for (const sc of [scalerA, scalerB]) {
+    sc.style.width  = cw + 'px';
+    sc.style.height = ch + 'px';
+    sc.style.left   = left;
+    sc.style.top    = top;
+    sc.style.setProperty('--scaler-tf', scalerTransform);
+    sc.style.transformOrigin = 'top left';
+  }
+  // Reapply the current transform to both scalers; the inactive one may
+  // still need correct positioning for the next transition.
+  activeScaler.style.transform   = scalerTransform;
+  inactiveScaler.style.transform = scalerTransform;
 }
 
 async function loadDeck() {
@@ -144,7 +171,6 @@ async function loadDeck() {
 
   const themeLink = document.getElementById('prism-theme-link');
   if (themeLink) {
-    // Match the editor's default: unset codeTheme means the light Prism theme.
     const codeTheme = deck.theme?.codeTheme || 'prism';
     themeLink.href = '/static/prism/' + codeTheme + '.min.css';
   }
@@ -162,7 +188,21 @@ async function loadDeck() {
   }
   cur = clamp(parseHashIndex(), 0, slideIDs.length - 1);
   fitScale();
-  await showCurrent();
+  await showCurrent({ instant: true });
+
+  // If this viewer isn't the presenter, catch up to wherever the presenter is.
+  if (!canPresent) {
+    try {
+      const state = await fetch('/api/slide/current').then(r => r.json());
+      if (typeof state.slide === 'number' && state.slide !== cur) {
+        cur = clamp(state.slide, 0, slideIDs.length - 1);
+        applyingRemoteGoto = true;
+        await showCurrent({ instant: true, targetStep: state.step || 0 });
+        applyingRemoteGoto = false;
+        stepIndex = state.step || 0;
+      }
+    } catch {}
+  }
 }
 
 function parseHashIndex() {
@@ -307,20 +347,20 @@ async function refreshDeckFromRemote() {
     if (slideIDs.length === 0) {
       empty.style.display = 'flex';
       counter.textContent = '0 / 0';
-      scaler.innerHTML = '';
+      activeScaler.innerHTML = '';
       return;
     }
     empty.style.display = 'none';
     cur = clamp(cur, 0, slideIDs.length - 1);
     fitScale();
     applyingRemoteGoto = true;
-    try { await showCurrent(); } finally { applyingRemoteGoto = false; }
+    try { await showCurrent({ instant: true }); } finally { applyingRemoteGoto = false; }
   } catch {}
 }
 
 // Subscribe once to the server's slide-navigation SSE stream. When another
-// presenter moves to a slide, follow them — but suppress the echo so we
-// don't re-broadcast our own remote-driven move.
+// presenter moves to a slide or step, follow them — but suppress the echo so
+// we don't re-broadcast our own remote-driven move.
 let slideEventSource = null;
 function ensureSlideEvents() {
   if (slideEventSource) return;
@@ -332,23 +372,53 @@ function ensureSlideEvents() {
       if (!payload || typeof payload.index !== 'number') return;
       if (payload.ts && payload.ts <= lastRemoteTs) return;
       lastRemoteTs = payload.ts || 0;
-      const target = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
-      if (target === cur) return;
-      cur = target;
+      const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
+      const targetStep  = payload.step || 0;
       applyingRemoteGoto = true;
-      showCurrent().finally(() => { applyingRemoteGoto = false; });
+      if (targetSlide !== cur) {
+        cur = targetSlide;
+        showCurrent({ targetStep }).finally(() => { applyingRemoteGoto = false; });
+      } else {
+        // Same slide — advance or retreat steps without a slide transition.
+        applyRemoteStep(targetStep);
+        applyingRemoteGoto = false;
+      }
     });
     slideEventSource.onerror = () => { /* browser auto-reconnects */ };
   } catch {}
 }
 
-async function broadcastGoto(index) {
+function applyRemoteStep(targetStep) {
+  if (targetStep > stepIndex) {
+    // Reveal elements up to targetStep. Animate each one with a small stagger
+    // so a delta > 1 (late-join catch-up) still looks intentional.
+    let delay = 0;
+    while (stepIndex < targetStep && stepIndex < stepQueue.length) {
+      const idx = stepIndex;
+      if (delay === 0) {
+        revealStep(idx, true);
+      } else {
+        setTimeout(() => revealStep(idx, true), delay);
+      }
+      stepIndex++;
+      delay += 80;
+    }
+  } else if (targetStep < stepIndex) {
+    // Hide elements back to targetStep — instant (no reverse animation).
+    while (stepIndex > targetStep && stepIndex > 0) {
+      stepIndex--;
+      hideStep(stepIndex);
+    }
+  }
+}
+
+async function broadcastGoto(index, step) {
   if (!canPresent || applyingRemoteGoto) return;
   try {
     await SlidesAuth.authedFetch('/api/slide/goto', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ index }),
+      body: JSON.stringify({ index, step: step || 0 }),
     });
   } catch {}
 }
@@ -366,7 +436,7 @@ function ensureTerminalEvents() {
       if (!payload || !payload.slideId || !payload.elId) return;
       const sel = '.slide-canvas[data-slide-id="' + CSS.escape(payload.slideId) +
                   '"] .el-terminal-box[data-el-id="' + CSS.escape(payload.elId) + '"]';
-      document.querySelectorAll(sel).forEach(box => {
+      activeScaler.querySelectorAll(sel).forEach(box => {
         const showExit = box.dataset.showExit === '1';
         replayTerminalOutput(box, { showExit });
       });
@@ -653,31 +723,229 @@ function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
   return ctrl;
 }
 
-async function showCurrent() {
+// Reveal the click-triggered element at position idx in the step queue.
+// If animate=true, add the CSS animation class; otherwise show instantly.
+// Apply CSS animation vars and class to a single element node.
+function applyAnimClass(el) {
+  const type      = el.dataset.animType      || 'fade-in';
+  const dur       = (el.dataset.animDuration || '500') + 'ms';
+  const delay     = (el.dataset.animDelay    || '0')   + 'ms';
+  const direction = el.dataset.animDirection || 'left';
+  const loop      = el.dataset.animLoop === '1';
+  el.style.setProperty('--anim-dur',   dur);
+  el.style.setProperty('--anim-delay', delay);
+  if (loop) el.style.setProperty('--anim-iter', 'infinite');
+  if (type === 'fly-in') {
+    const dist = '80px';
+    let dx = '0px', dy = '0px';
+    if (direction === 'left')  dx =  dist;
+    if (direction === 'right') dx = '-' + dist;
+    if (direction === 'up')    dy =  dist;
+    if (direction === 'down')  dy = '-' + dist;
+    el.style.setProperty('--anim-dir-x', dx);
+    el.style.setProperty('--anim-dir-y', dy);
+  }
+  if (type === 'wipe') {
+    const from = {
+      left:  'inset(0 100% 0 0)',
+      right: 'inset(0 0 0 100%)',
+      up:    'inset(100% 0 0 0)',
+      down:  'inset(0 0 100% 0)',
+    }[direction] || 'inset(0 100% 0 0)';
+    el.style.setProperty('--anim-wipe-from', from);
+  }
+  el.classList.remove(...[...el.classList].filter(c => c.startsWith('anim-')));
+  el.classList.add('anim-' + type);
+}
+
+function revealStep(idx, animate) {
+  const id = stepQueue[idx];
+  if (!id) return;
+  const el = activeScaler.querySelector(`[data-el-id="${CSS.escape(id)}"]`);
+  if (!el) return;
+  el.style.visibility = '';
+  if (animate) applyAnimClass(el);
+}
+
+function hideStep(idx) {
+  const id = stepQueue[idx];
+  if (!id) return;
+  const el = activeScaler.querySelector(`[data-el-id="${CSS.escape(id)}"]`);
+  if (!el) return;
+  el.style.visibility = 'hidden';
+  el.classList.remove(...[...el.classList].filter(c => c.startsWith('anim-')));
+}
+
+// Build the step queue from the rendered slide. Elements with
+// data-anim-trigger="click" are collected in DOM order (which mirrors
+// slide.elements order) and hidden until stepped through.
+function buildStepQueue(sc) {
+  stepQueue = [];
+  stepIndex = 0;
+  sc.querySelectorAll('[data-anim-trigger="click"]').forEach(el => {
+    const id = el.dataset.elId;
+    if (id) {
+      el.style.visibility = 'hidden';
+      stepQueue.push(id);
+    }
+  });
+}
+
+// Fire CSS animations for all auto-trigger elements on the current slide.
+// Called once after the slide is loaded and the DOM is stable.
+function wireAnimations(sc) {
+  sc.querySelectorAll('[data-anim-trigger="auto"]').forEach(el => {
+    applyAnimClass(el);
+  });
+}
+
+// Instantly reveal click-triggered elements. targetStep === 'all' reveals
+// every element (used when going backward across a slide boundary).
+function applyStepInstant(targetStep) {
+  const limit = targetStep === 'all' ? stepQueue.length : targetStep;
+  for (let i = 0; i < stepQueue.length; i++) {
+    if (i < limit) revealStep(i, false);
+    else hideStep(i);
+  }
+  stepIndex = Math.min(limit, stepQueue.length);
+}
+
+// opts.instant   — skip transition animation (first load, remote deck reload)
+// opts.targetStep — reveal steps up to this index after the slide loads (remote sync)
+async function showCurrent(opts = {}) {
   if (slideIDs.length === 0) return;
   const id = slideIDs[cur];
-  const html = await fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text());
-  scaler.innerHTML = html;
-  if (window.Prism) Prism.highlightAllUnder(scaler);
-  wireEditableCodes(scaler);
-  wireTerminals(scaler);
-  wireMermaids(scaler);
+
+  // Fetch slide JSON (for transition config + notes) and rendered HTML in parallel.
+  const [slideData, html] = await Promise.all([
+    fetch('/api/slide?id=' + encodeURIComponent(id)).then(r => r.json()),
+    fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text()),
+  ]);
+
+  // Determine transition parameters.
+  const tr = slideData.transition;
+  const trType = (tr && tr.type && tr.type !== 'none') ? tr.type : null;
+  const trDur  = (tr && tr.duration) ? tr.duration : 400;
+  const trEase = (tr && tr.easing)   ? tr.easing   : 'ease';
+
+  // Wrap the rendered HTML in a .slide-wrap div so transitions can animate
+  // the wrap without disturbing the scaler's own scale/position transform.
+  const wrap = document.createElement('div');
+  wrap.className = 'slide-wrap';
+  wrap.innerHTML = html;
+  inactiveScaler.innerHTML = '';
+  inactiveScaler.appendChild(wrap);
+  if (window.Prism) Prism.highlightAllUnder(inactiveScaler);
+  wireEditableCodes(inactiveScaler);
+  wireTerminals(inactiveScaler);
+  wireMermaids(inactiveScaler);
+
+  // Reapply current scale/position to both scalers.
+  inactiveScaler.style.transform = scalerTransform;
+
+  if (!opts.instant && trType && !transitioning) {
+    // ── Animated transition ──────────────────────────────────────────────
+    transitioning = true;
+    stageEl.style.setProperty('--t-dur', trDur + 'ms');
+    stageEl.style.setProperty('--t-ease', trEase);
+
+    // Both scalers must be display:block before animation classes fire.
+    // inactiveScaler (incoming) goes on top so it animates over the outgoing.
+    inactiveScaler.classList.add('scaler-active');
+    inactiveScaler.style.zIndex = '2';
+    activeScaler.style.zIndex   = '1';
+
+    // Force reflow so the browser registers the pre-animation state before
+    // adding the animation classes. Without this the from-keyframe is skipped.
+    void inactiveScaler.offsetWidth;
+
+    const cssClass = 't-' + trType;
+    activeScaler.classList.add('scaler-out');
+    inactiveScaler.classList.add('scaler-in');
+    stageEl.classList.add(cssClass);
+
+    // Wait for the incoming wrap's animation to finish.
+    const inWrap = inactiveScaler.querySelector('.slide-wrap');
+    await new Promise(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        stageEl.classList.remove(cssClass);
+        activeScaler.classList.remove('scaler-out');
+        inactiveScaler.classList.remove('scaler-in');
+        resolve();
+      };
+      if (inWrap) inWrap.addEventListener('animationend', finish, { once: true });
+      setTimeout(finish, trDur + 150);
+    });
+
+    transitioning = false;
+  } else {
+    // ── Instant swap ─────────────────────────────────────────────────────
+    activeScaler.innerHTML = '';
+  }
+
+  // Swap active/inactive.
+  const prev = activeScaler;
+  activeScaler   = inactiveScaler;
+  inactiveScaler = prev;
+
+  // Only the active scaler stays visible.
+  activeScaler.classList.add('scaler-active');
+  inactiveScaler.classList.remove('scaler-active');
+  inactiveScaler.innerHTML = '';
+  inactiveScaler.style.zIndex = '';
+  activeScaler.style.zIndex   = '';
+
+  // Build step queue for this slide.
+  buildStepQueue(activeScaler);
+  if (opts.targetStep) applyStepInstant(opts.targetStep);
+  wireAnimations(activeScaler);
+
+  // Update UI chrome.
   counter.textContent = (cur + 1) + ' / ' + slideIDs.length;
   if (deck.showSlideNumbers) {
     slideNum.hidden = false;
     slideNum.textContent = (cur + 1) + ' / ' + slideIDs.length;
   }
   if (notesMode) {
-    const slide = await fetch('/api/slide?id=' + encodeURIComponent(id)).then(r => r.json());
-    notesBody.textContent = slide.notes || '(no notes)';
+    notesBody.textContent = slideData.notes || '(no notes)';
   }
   history.replaceState(null, '', '#' + (cur + 1) + (notesMode ? '?notes' : ''));
-  if (!applyingRemoteGoto) broadcastGoto(cur);
+  if (!applyingRemoteGoto) broadcastGoto(cur, stepIndex);
 }
 
 function go(delta) {
   if (slideIDs.length === 0) return;
-  cur = clamp(cur + delta, 0, slideIDs.length - 1);
+  if (transitioning) return;
+
+  if (delta > 0) {
+    // Forward: step through click-triggered elements before advancing the slide.
+    if (stepIndex < stepQueue.length) {
+      revealStep(stepIndex, true);
+      stepIndex++;
+      if (!applyingRemoteGoto) broadcastGoto(cur, stepIndex);
+      return;
+    }
+    const next = clamp(cur + 1, 0, slideIDs.length - 1);
+    if (next === cur) return;
+    cur = next;
+  } else {
+    // Backward: if there are revealed steps, hide the last one first.
+    if (stepIndex > 0) {
+      stepIndex--;
+      hideStep(stepIndex);
+      if (!applyingRemoteGoto) broadcastGoto(cur, stepIndex);
+      return;
+    }
+    const prev = clamp(cur - 1, 0, slideIDs.length - 1);
+    if (prev === cur) return;
+    cur = prev;
+    // Load previous slide with all its click-triggered elements already revealed.
+    showCurrent({ targetStep: 'all' });
+    return;
+  }
   showCurrent();
 }
 

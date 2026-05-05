@@ -508,6 +508,7 @@ function renderRail() {
     const frame = t.querySelector('.thumb-frame');
     frame.innerHTML = state.thumbHTML[id] || '';
     fitThumb(frame);
+    renderMermaidsIn(frame);
     t.onclick = ev => {
       if (ev.target.closest('button')) return;
       selectSlide(id);
@@ -821,6 +822,21 @@ function fillEmbed(node, el) {
 }
 
 let mermaidSeq = 0;
+// Process server-rendered mermaid elements (used by rail thumbs which embed
+// the same HTML the viewer/print page receives).
+function renderMermaidsIn(root) {
+  if (!window.mermaid || !root) return;
+  const nodes = root.querySelectorAll('.el-mermaid');
+  nodes.forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    const src = node.querySelector('.el-mermaid-source');
+    const host = node.querySelector('.el-mermaid-render');
+    if (!src || !host) return;
+    renderMermaidInto(host, src.textContent || '', node.dataset.mermaidTheme || 'default');
+  });
+}
+
 function renderMermaidInto(host, source, theme) {
   if (!window.mermaid) {
     host.textContent = '[mermaid library not loaded]';
@@ -1559,6 +1575,32 @@ function slideInspectorHTML(sl) {
       <label>Notes</label>
       <textarea id="i-notes">${escHTML(sl.notes || '')}</textarea>
     </div></div>
+    <h3 style="margin-top:16px">Transition (on enter)</h3>
+    <div class="row"><div style="flex:1">
+      <label>Type</label>
+      <select id="i-tr-type">
+        <option value="" ${!sl.transition?.type || sl.transition.type === 'none' ? 'selected' : ''}>None</option>
+        <option value="fade" ${sl.transition?.type === 'fade' ? 'selected' : ''}>Fade</option>
+        <option value="slide-left" ${sl.transition?.type === 'slide-left' ? 'selected' : ''}>Slide left</option>
+        <option value="slide-right" ${sl.transition?.type === 'slide-right' ? 'selected' : ''}>Slide right</option>
+        <option value="zoom-in" ${sl.transition?.type === 'zoom-in' ? 'selected' : ''}>Zoom in</option>
+        <option value="zoom-out" ${sl.transition?.type === 'zoom-out' ? 'selected' : ''}>Zoom out</option>
+      </select>
+    </div></div>
+    <div id="i-tr-extra" style="display:${sl.transition?.type && sl.transition.type !== 'none' ? 'block' : 'none'}">
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Duration (ms)</label><input type="number" id="i-tr-dur" min="50" max="2000" step="50" value="${sl.transition?.duration || 400}"></div>
+        <div><label>Easing</label>
+          <select id="i-tr-ease">
+            <option value="ease" ${(sl.transition?.easing || 'ease') === 'ease' ? 'selected' : ''}>ease</option>
+            <option value="linear" ${sl.transition?.easing === 'linear' ? 'selected' : ''}>linear</option>
+            <option value="ease-in" ${sl.transition?.easing === 'ease-in' ? 'selected' : ''}>ease-in</option>
+            <option value="ease-out" ${sl.transition?.easing === 'ease-out' ? 'selected' : ''}>ease-out</option>
+            <option value="ease-in-out" ${sl.transition?.easing === 'ease-in-out' ? 'selected' : ''}>ease-in-out</option>
+          </select>
+        </div>
+      </div>
+    </div>
     <h3 style="margin-top:16px">Elements (${sl.elements.length})</h3>
     <div class="empty-msg">Click an element to edit it. Use + Element on the canvas toolbar to add.</div>
 
@@ -1624,6 +1666,30 @@ function wireSlideInspector(sl) {
     }
   };
   $('i-notes').oninput = () => { sl.notes = $('i-notes').value; markDirty(); };
+
+  $('i-tr-type').onchange = () => {
+    const type = $('i-tr-type').value;
+    if (!type) {
+      delete sl.transition;
+    } else {
+      sl.transition = sl.transition || {};
+      sl.transition.type = type;
+      if (!sl.transition.duration) sl.transition.duration = 400;
+      if (!sl.transition.easing)   sl.transition.easing   = 'ease';
+    }
+    $('i-tr-extra').style.display = type ? 'block' : 'none';
+    markDirty();
+  };
+  $('i-tr-dur').oninput = () => {
+    sl.transition = sl.transition || {};
+    sl.transition.duration = parseInt($('i-tr-dur').value, 10) || 400;
+    markDirty();
+  };
+  $('i-tr-ease').onchange = () => {
+    sl.transition = sl.transition || {};
+    sl.transition.easing = $('i-tr-ease').value;
+    markDirty();
+  };
 
   const d = state.deck;
   $('d-author').oninput = () => { d.author = $('d-author').value; markDirty(); };

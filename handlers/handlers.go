@@ -72,8 +72,10 @@ type deps struct {
 	// SSE subscribers for slide-navigation events. An admin moving to a new
 	// slide in the viewer pushes a SlideEvent that every connected viewer
 	// follows, so a presenter can drive every audience tab from one place.
-	slideSubMu sync.Mutex
-	slideSubs  map[chan SlideEvent]struct{}
+	slideSubMu    sync.Mutex
+	slideSubs     map[chan SlideEvent]struct{}
+	lastSlideEvMu sync.RWMutex
+	lastSlideEv   *SlideEvent // last broadcast event; nil until first goto
 
 	// SSE subscribers for deck-mutation events. Editors and viewers listen so
 	// that any create/update/delete/reorder triggers a refresh in every other
@@ -110,6 +112,7 @@ type TerminalEvent struct {
 
 type SlideEvent struct {
 	Index int   `json:"index"`
+	Step  int   `json:"step"`
 	Ts    int64 `json:"ts"`
 }
 
@@ -168,6 +171,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /api/terminal/output", d.getTerminalOutput)
 	mux.HandleFunc("GET /api/terminal/events", d.terminalEvents)
 	mux.HandleFunc("GET /api/slide/events", d.slideEvents)
+	mux.HandleFunc("GET /api/slide/current", d.slideCurrentState)
 	mux.HandleFunc("GET /api/deck/events", d.deckEvents)
 
 	// Gated endpoints — anything that writes to disk, runs code, or executes
@@ -1376,6 +1380,7 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Index int `json:"index"`
+		Step  int `json:"step"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)
@@ -1385,8 +1390,33 @@ func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "negative index", http.StatusBadRequest)
 		return
 	}
-	d.broadcastSlide(SlideEvent{Index: req.Index, Ts: time.Now().UnixMilli()})
+	if req.Step < 0 {
+		req.Step = 0
+	}
+	ev := SlideEvent{Index: req.Index, Step: req.Step, Ts: time.Now().UnixMilli()}
+	d.lastSlideEvMu.Lock()
+	d.lastSlideEv = &ev
+	d.lastSlideEvMu.Unlock()
+	d.broadcastSlide(ev)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// slideCurrentState returns the last broadcast slide+step state so that
+// late-joining viewers can catch up without waiting for the next goto event.
+func (d *deps) slideCurrentState(w http.ResponseWriter, r *http.Request) {
+	d.lastSlideEvMu.RLock()
+	ev := d.lastSlideEv
+	d.lastSlideEvMu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	if ev == nil {
+		w.Write([]byte(`{"slide":0,"step":0}`))
+		return
+	}
+	b, _ := json.Marshal(struct {
+		Slide int `json:"slide"`
+		Step  int `json:"step"`
+	}{Slide: ev.Index, Step: ev.Step})
+	w.Write(b)
 }
 
 func (d *deps) broadcastSlide(ev SlideEvent) {

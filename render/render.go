@@ -98,6 +98,39 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 	}
 }
 
+// animAttrs returns the data-* attributes for animation and element identity.
+// These are emitted on every element's outer div so that the viewer can wire
+// auto-trigger CSS animations and build the click-trigger step queue.
+func animAttrs(el model.Element) string {
+	var s strings.Builder
+	fmt.Fprintf(&s, ` data-el-id="%s"`, html.EscapeString(el.ID))
+	a := el.Animation
+	if a == nil {
+		return s.String()
+	}
+	trigger := a.Trigger
+	if trigger != "auto" && trigger != "click" {
+		return s.String()
+	}
+	animType := a.Type
+	if animType == "" {
+		animType = "fade-in"
+	}
+	dur := a.Duration
+	if dur <= 0 {
+		dur = 500
+	}
+	fmt.Fprintf(&s, ` data-anim-trigger="%s" data-anim-type="%s" data-anim-duration="%d" data-anim-delay="%d"`,
+		html.EscapeString(trigger), html.EscapeString(animType), dur, a.Delay)
+	if a.Direction != "" {
+		fmt.Fprintf(&s, ` data-anim-direction="%s"`, html.EscapeString(a.Direction))
+	}
+	if a.Loop {
+		s.WriteString(` data-anim-loop="1"`)
+	}
+	return s.String()
+}
+
 func elementStyle(el model.Element) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "position:absolute;left:%dpx;top:%dpx;width:%dpx;height:%dpx;z-index:%d;",
@@ -157,8 +190,8 @@ func renderText(b *strings.Builder, el model.Element, style string, c model.Text
 	if c.Italic {
 		inner.WriteString("font-style:italic;")
 	}
-	fmt.Fprintf(b, `<div class="el el-text" style="%sjustify-content:%s;">`,
-		style, vJustify(el.Align.V))
+	fmt.Fprintf(b, `<div class="el el-text"%s style="%sjustify-content:%s;">`,
+		animAttrs(el), style, vJustify(el.Align.V))
 	if c.IsPlaintext {
 		fmt.Fprintf(b, `<div class="el-text-inner" style="%s">%s</div>`,
 			inner.String(), strings.ReplaceAll(html.EscapeString(c.Markdown), "\n", "<br>"))
@@ -169,17 +202,17 @@ func renderText(b *strings.Builder, el model.Element, style string, c model.Text
 	b.WriteString(`</div>`)
 }
 
-func renderImage(b *strings.Builder, _ model.Element, style string, c model.ImageContent) {
+func renderImage(b *strings.Builder, el model.Element, style string, c model.ImageContent) {
 	fit := c.Fit
 	if fit == "" {
 		fit = "contain"
 	}
-	fmt.Fprintf(b, `<div class="el el-image" style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
-		style, html.EscapeString(c.Src), html.EscapeString(fit))
+	fmt.Fprintf(b, `<div class="el el-image"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
+		animAttrs(el), style, html.EscapeString(c.Src), html.EscapeString(fit))
 }
 
-func renderShape(b *strings.Builder, _ model.Element, style string, c model.ShapeContent) {
-	fmt.Fprintf(b, `<div class="el el-shape" style="%s">`, style)
+func renderShape(b *strings.Builder, el model.Element, style string, c model.ShapeContent) {
+	fmt.Fprintf(b, `<div class="el el-shape"%s style="%s">`, animAttrs(el), style)
 	switch c.Shape {
 	case "ellipse":
 		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><ellipse cx="50%%" cy="50%%" rx="50%%" ry="50%%" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
@@ -194,7 +227,7 @@ func renderShape(b *strings.Builder, _ model.Element, style string, c model.Shap
 	b.WriteString(`</div>`)
 }
 
-func renderCode(b *strings.Builder, d model.Deck, _ model.Element, style string, c model.CodeContent) {
+func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string, c model.CodeContent) {
 	lang := c.Language
 	if lang == "" {
 		lang = "plaintext"
@@ -255,8 +288,8 @@ func renderCode(b *strings.Builder, d model.Deck, _ model.Element, style string,
 		editAttr = ` data-editable="1"`
 	}
 	fmt.Fprintf(b,
-		`<div class="el el-code" data-code-name="%s" data-file="%s" data-start-line="%d" data-lines="%d"%s%s style="%s">`,
-		html.EscapeString(c.Name), html.EscapeString(c.File), c.StartLine, c.Lines,
+		`<div class="el el-code"%s data-code-name="%s" data-file="%s" data-start-line="%d" data-lines="%d"%s%s style="%s">`,
+		animAttrs(el), html.EscapeString(c.Name), html.EscapeString(c.File), c.StartLine, c.Lines,
 		dynAttr, editAttr, style)
 	if c.Editable {
 		// Stack a Prism-highlighted <pre> and a <textarea> in the same spot but
@@ -282,12 +315,12 @@ func renderCode(b *strings.Builder, d model.Deck, _ model.Element, style string,
 	b.WriteString(`</div>`)
 }
 
-func renderEmbed(b *strings.Builder, _ model.Element, style string, c model.EmbedContent) {
-	fmt.Fprintf(b, `<div class="el el-embed" style="%s"><iframe sandbox srcdoc="%s" style="width:100%%;height:100%%;border:0;"></iframe></div>`,
-		style, html.EscapeString(c.HTML))
+func renderEmbed(b *strings.Builder, el model.Element, style string, c model.EmbedContent) {
+	fmt.Fprintf(b, `<div class="el el-embed"%s style="%s"><iframe sandbox srcdoc="%s" style="width:100%%;height:100%%;border:0;"></iframe></div>`,
+		animAttrs(el), style, html.EscapeString(c.HTML))
 }
 
-func renderMermaid(b *strings.Builder, _ model.Element, style string, c model.MermaidContent) {
+func renderMermaid(b *strings.Builder, el model.Element, style string, c model.MermaidContent) {
 	bg := ""
 	if c.Background != "" {
 		bg = "background:" + html.EscapeString(c.Background) + ";"
@@ -297,11 +330,11 @@ func renderMermaid(b *strings.Builder, _ model.Element, style string, c model.Me
 		theme = "default"
 	}
 	fmt.Fprintf(b,
-		`<div class="el el-mermaid" data-mermaid-theme="%s" style="%s%s">`+
+		`<div class="el el-mermaid"%s data-mermaid-theme="%s" style="%s%s">`+
 			`<div class="el-mermaid-source" style="display:none">%s</div>`+
 			`<div class="el-mermaid-render" style="width:100%%;height:100%%;display:flex;align-items:center;justify-content:center;overflow:hidden;"></div>`+
 			`</div>`,
-		html.EscapeString(theme), style, bg, html.EscapeString(c.Source))
+		animAttrs(el), html.EscapeString(theme), style, bg, html.EscapeString(c.Source))
 }
 
 func renderURL(b *strings.Builder, el model.Element, style string, c model.URLContent) {
@@ -322,8 +355,8 @@ func renderURL(b *strings.Builder, el model.Element, style string, c model.URLCo
 		inner.WriteString("font-style:italic;")
 	}
 	inner.WriteString("text-decoration:underline;")
-	fmt.Fprintf(b, `<div class="el el-url" style="%sjustify-content:%s;">`,
-		style, vJustify(el.Align.V))
+	fmt.Fprintf(b, `<div class="el el-url"%s style="%sjustify-content:%s;">`,
+		animAttrs(el), style, vJustify(el.Align.V))
 	fmt.Fprintf(b, `<a href="%s" target="_blank" class="el-text-inner" style="%s">%s</a>`,
 		html.EscapeString(c.URL), inner.String(), renderInlineMarkdown(c.Text))
 	b.WriteString(`</div>`)
@@ -350,7 +383,7 @@ func renderTerminal(b *strings.Builder, el model.Element, style string, c model.
 		runH = "right"
 	}
 
-	fmt.Fprintf(b, `<div class="el el-terminal" style="%sposition:relative;">`, style)
+	fmt.Fprintf(b, `<div class="el el-terminal"%s style="%sposition:relative;">`, animAttrs(el), style)
 	fmt.Fprintf(b,
 		`<div class="el-terminal-box" data-el-id="%s" data-cmd="%s" data-cwd="%s" data-run-h="%s" `+
 			`data-run-font-family="%s" data-run-font-size="%s" `+

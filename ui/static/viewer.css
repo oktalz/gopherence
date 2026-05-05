@@ -14,19 +14,22 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
 }
 
 .scaler {
   position: relative;
   transform-origin: top left;
-  background: #fff;
   color: #111;
-  box-shadow: 0 0 40px rgba(0,0,0,0.6);
+  overflow: hidden;
 }
 
 .slide-canvas {
   position: relative;
   overflow: hidden;
+  background: #fff;
+  width: 100%;
+  height: 100%;
 }
 
 .el {
@@ -91,4 +94,131 @@ html, body {
   justify-content: center;
   font-size: 18px;
   color: #888;
+}
+
+/* ─── Slide transitions ──────────────────────────────────────────────────── */
+
+.stage {
+  --t-dur: 400ms;
+  --t-ease: ease;
+}
+
+/* Both scalers share the stage. Only the active one is shown; the inactive
+   one is display:none until a transition starts (JS adds scaler-active).
+   Transitions animate a .slide-wrap inner div so the scaler's own
+   scale+position transform (applied by JS) is never disturbed. */
+.scaler {
+  position: absolute;
+  display: none;
+}
+.scaler.scaler-active {
+  display: block;
+}
+
+.slide-wrap {
+  position: absolute;
+  inset: 0;
+}
+
+/* fade — animate the wrap's opacity */
+.t-fade .scaler-out .slide-wrap { animation: t-fade-out var(--t-dur) var(--t-ease) forwards; }
+.t-fade .scaler-in  .slide-wrap { animation: t-fade-in  var(--t-dur) var(--t-ease) forwards; }
+
+@keyframes t-fade-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes t-fade-in  { from { opacity: 0; } to { opacity: 1; } }
+
+/* slide-left: current exits left, new enters from right.
+   100% here means 100% of the wrap's own width = canvas width in canvas px,
+   but since the wrap fills the scaler exactly we use 100%. */
+.t-slide-left .scaler-out .slide-wrap { animation: t-slide-left-out var(--t-dur) var(--t-ease) forwards; }
+.t-slide-left .scaler-in  .slide-wrap { animation: t-slide-left-in  var(--t-dur) var(--t-ease) forwards; }
+
+@keyframes t-slide-left-out { from { transform: translateX(0); }     to { transform: translateX(-100%); } }
+@keyframes t-slide-left-in  { from { transform: translateX(100%); }  to { transform: translateX(0); } }
+
+/* slide-right: current exits right, new enters from left */
+.t-slide-right .scaler-out .slide-wrap { animation: t-slide-right-out var(--t-dur) var(--t-ease) forwards; }
+.t-slide-right .scaler-in  .slide-wrap { animation: t-slide-right-in  var(--t-dur) var(--t-ease) forwards; }
+
+@keyframes t-slide-right-out { from { transform: translateX(0); }    to { transform: translateX(100%); } }
+@keyframes t-slide-right-in  { from { transform: translateX(-100%); } to { transform: translateX(0); } }
+
+/* zoom-in: new slide zooms in over current */
+.t-zoom-in .scaler-out .slide-wrap { animation: t-zoom-in-out var(--t-dur) var(--t-ease) forwards; }
+.t-zoom-in .scaler-in  .slide-wrap { animation: t-zoom-in-in  var(--t-dur) var(--t-ease) forwards; }
+
+@keyframes t-zoom-in-out { from { opacity: 1; transform: scale(1); }    to { opacity: 0; transform: scale(0.85); } }
+@keyframes t-zoom-in-in  { from { opacity: 0; transform: scale(1.15); } to { opacity: 1; transform: scale(1); } }
+
+/* zoom-out: current zooms out, new arrives at normal scale */
+.t-zoom-out .scaler-out .slide-wrap { animation: t-zoom-out-out var(--t-dur) var(--t-ease) forwards; }
+.t-zoom-out .scaler-in  .slide-wrap { animation: t-zoom-out-in  var(--t-dur) var(--t-ease) forwards; }
+
+@keyframes t-zoom-out-out { from { opacity: 1; transform: scale(1); }    to { opacity: 0; transform: scale(1.15); } }
+@keyframes t-zoom-out-in  { from { opacity: 0; transform: scale(0.85); } to { opacity: 1; transform: scale(1); } }
+
+/* ─── Element animations ─────────────────────────────────────────────────── */
+
+/* Duration and delay are set as inline CSS custom properties by viewer.js:
+     --anim-dur   (e.g. 500ms)
+     --anim-delay (e.g. 200ms)
+   The animation class (anim-fade-in, anim-fly-in, etc.) is added by JS. */
+
+.anim-fade-in {
+  animation: el-fade-in var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+/* fly-in: direction set via --anim-dir-x / --anim-dir-y on the element by JS */
+.anim-fly-in {
+  animation: el-fly-in var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-fly-in {
+  from { opacity: 0; transform: var(--el-base-tf, none) translate(var(--anim-dir-x, 0px), var(--anim-dir-y, 0px)); }
+  to   { opacity: 1; transform: var(--el-base-tf, none) translate(0, 0); }
+}
+
+.anim-zoom-in {
+  animation: el-zoom-in var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-zoom-in {
+  from { opacity: 0; transform: var(--el-base-tf, none) scale(0.5); }
+  to   { opacity: 1; transform: var(--el-base-tf, none) scale(1); }
+}
+
+/* wipe: reveal from direction using clip-path */
+.anim-wipe {
+  animation: el-wipe var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-wipe {
+  from { clip-path: var(--anim-wipe-from, inset(0 100% 0 0)); }
+  to   { clip-path: inset(0 0 0 0); }
+}
+
+/* spin: continuous rotation; loop controlled by animation-iteration-count */
+.anim-spin {
+  animation: el-spin var(--anim-dur, 1000ms) linear var(--anim-delay, 0ms) var(--anim-iter, infinite);
+}
+@keyframes el-spin {
+  from { transform: var(--el-base-tf, none) rotate(0deg); }
+  to   { transform: var(--el-base-tf, none) rotate(360deg); }
+}
+
+/* Suppress all transitions and animations in print */
+@media print {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Respect reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

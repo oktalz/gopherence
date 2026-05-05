@@ -42,6 +42,13 @@ type Slide struct {
 	Background *Background `json:"background,omitempty"`
 	Elements   []Element   `json:"elements"`
 	Notes      string      `json:"notes,omitempty"`
+	Transition *Transition `json:"transition,omitempty"`
+}
+
+type Transition struct {
+	Type     string `json:"type"`               // none | fade | slide-left | slide-right | zoom-in | zoom-out
+	Duration int    `json:"duration,omitempty"` // ms; default 400
+	Easing   string `json:"easing,omitempty"`   // CSS easing; default "ease"
 }
 
 type Background struct {
@@ -59,7 +66,17 @@ type Element struct {
 	Z         int             `json:"z"`
 	Opacity   *float64        `json:"opacity,omitempty"`
 	GroupID   string          `json:"groupId,omitempty"`
+	Animation *Animation      `json:"animation,omitempty"`
 	Content   json.RawMessage `json:"content"`
+}
+
+type Animation struct {
+	Trigger   string `json:"trigger"`             // "auto" | "click"
+	Type      string `json:"type"`                // "fade-in" | "fly-in" | "zoom-in" | "wipe" | "spin"
+	Duration  int    `json:"duration,omitempty"`  // ms; default 500
+	Delay     int    `json:"delay,omitempty"`     // ms; default 0
+	Direction string `json:"direction,omitempty"` // "left" | "right" | "up" | "down" (fly-in, wipe)
+	Loop      bool   `json:"loop,omitempty"`      // true = infinite (spin)
 }
 
 type Position struct {
