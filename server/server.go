@@ -33,8 +33,11 @@ func Start(cfg config.Config) error {
 	}
 
 	mux := http.NewServeMux()
-	handlers.Register(mux, st)
+	handlers.Register(mux, st, handlers.Options{NoAdmin: cfg.NoAdmin})
 
+	if cfg.NoAdmin {
+		log.Printf("slides: --no-admin set, passcode checks DISABLED — anyone with network access can edit, write files, and run commands")
+	}
 	addr := cfg.Addr + ":" + strconv.Itoa(cfg.Port)
 	srv := &http.Server{
 		Addr:              addr,

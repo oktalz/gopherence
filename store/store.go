@@ -8,18 +8,29 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/oktalz/slides/model"
 )
 
 const (
-	deckFile  = "deck.json"
-	slidesDir = "slides"
-	assetsDir = "assets"
-	deckPerm  = 0o644
-	deckDPerm = 0o755
+	deckFile     = "deck.json"
+	passcodeFile = ".passcode.json"
+	slidesDir    = "slides"
+	assetsDir    = "assets"
+	deckPerm     = 0o644
+	deckDPerm    = 0o755
 )
+
+// Passcode is the on-disk shape of .passcode.json, a sidecar to deck.json that
+// gates write/exec endpoints. The bcrypt hash already embeds its own salt.
+// Username is stored only as the *initial* one — every subsequent caller can
+// pass any username (audit-only); the passcode is what's checked.
+type Passcode struct {
+	Username string `json:"username"`
+	Hash     string `json:"hash"` // bcrypt
+}
 
 var ErrNotFound = errors.New("not found")
 
@@ -103,6 +114,63 @@ func (s *Store) reconcileDeck() error {
 }
 
 func (s *Store) Root() string { return s.root }
+
+// ReadPasscode returns the deck's passcode sidecar. (false, nil) means no file
+// exists yet — the caller should treat this as "not configured."
+func (s *Store) ReadPasscode() (Passcode, bool, error) {
+	var p Passcode
+	b, err := os.ReadFile(filepath.Join(s.root, passcodeFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return p, false, nil
+	}
+	if err != nil {
+		return p, false, err
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return p, false, fmt.Errorf("decode passcode: %w", err)
+	}
+	return p, true, nil
+}
+
+func (s *Store) WritePasscode(p Passcode) error {
+	m := s.lockFor("@passcode")
+	m.Lock()
+	defer m.Unlock()
+	if err := writeJSONAtomic(filepath.Join(s.root, passcodeFile), p); err != nil {
+		return err
+	}
+	// First-write side effect: make sure the passcode file is gitignored so a
+	// hashed credential never lands in source control by accident.
+	if err := s.ensureGitignore(passcodeFile); err != nil {
+		log.Printf("warn: passcode written but .gitignore update failed: %v", err)
+	}
+	return nil
+}
+
+// ensureGitignore appends `pattern` to the deck's .gitignore if it isn't
+// already present (any line matching exactly, with or without leading "/").
+// Creates the file if missing. Idempotent.
+func (s *Store) ensureGitignore(pattern string) error {
+	path := filepath.Join(s.root, ".gitignore")
+	existing, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, line := range strings.Split(string(existing), "\n") {
+		t := strings.TrimSpace(line)
+		if t == pattern || t == "/"+pattern {
+			return nil
+		}
+	}
+	var b strings.Builder
+	b.Write(existing)
+	if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString(pattern)
+	b.WriteByte('\n')
+	return os.WriteFile(path, []byte(b.String()), deckPerm)
+}
 
 func (s *Store) AssetsDir() string { return filepath.Join(s.root, assetsDir) }
 

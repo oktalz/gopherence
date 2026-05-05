@@ -163,6 +163,54 @@
     location.href = u.toString();
   };
 })();
+
+// Replay the most recent run of each terminal element. Server cache is the
+// source of truth; localStorage is the fallback (e.g. server restarted, or the
+// page is being viewed offline after a save). No Run buttons on print —
+// output only.
+(async function () {
+  const paint = (box, saved) => {
+    const out = box.querySelector('.el-terminal-out');
+    if (!out || !saved || !Array.isArray(saved.lines)) return;
+    out.textContent = '';
+    for (const ln of saved.lines) {
+      const d = document.createElement('div');
+      if (ln.stream === 'stderr') d.style.color = '#ff8888';
+      if (ln.stream === 'status') {
+        d.style.color = ln.color || '#bbb';
+        d.style.opacity = '.85';
+      }
+      d.textContent = ln.text || '';
+      out.appendChild(d);
+    }
+    if (box.dataset.showExit === '1' && typeof saved.exit === 'number') {
+      const d = document.createElement('div');
+      d.style.color = saved.exit === 0 ? '#88ff88' : '#ff8888';
+      d.style.opacity = '.85';
+      d.textContent = '[exit ' + saved.exit + ']';
+      out.appendChild(d);
+    }
+  };
+  const boxes = Array.from(document.querySelectorAll('.el-terminal-box'));
+  await Promise.all(boxes.map(async box => {
+    const slideID = box.closest('.slide-canvas')?.dataset.slideId || '';
+    const elID = box.dataset.elId || '';
+    if (!slideID || !elID) return;
+    let saved = null;
+    try {
+      const r = await fetch('/api/terminal/output?slide=' + encodeURIComponent(slideID) +
+                            '&el=' + encodeURIComponent(elID));
+      if (r.ok) saved = await r.json();
+    } catch {}
+    if (!saved) {
+      try {
+        const raw = localStorage.getItem('terminal:' + slideID + ':' + elID);
+        if (raw) saved = JSON.parse(raw);
+      } catch {}
+    }
+    if (saved) paint(box, saved);
+  }));
+})();
 </script>
 </body>
 </html>

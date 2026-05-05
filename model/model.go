@@ -58,6 +58,7 @@ type Element struct {
 	Align     Align           `json:"align"`
 	Z         int             `json:"z"`
 	Opacity   *float64        `json:"opacity,omitempty"`
+	GroupID   string          `json:"groupId,omitempty"`
 	Content   json.RawMessage `json:"content"`
 }
 
@@ -116,16 +117,19 @@ type ShapeContent struct {
 }
 
 type CodeContent struct {
+	Name       string `json:"name,omitempty"`
 	Language   string `json:"language,omitempty"`
 	Source     string `json:"source"`
 	Theme      string `json:"theme,omitempty"`
 	FontSize   string `json:"fontSize,omitempty"`
 	FontFamily string `json:"fontFamily,omitempty"`
 	Background string `json:"background,omitempty"`
+	Editable   bool   `json:"editable,omitempty"`
 	Dynamic    bool   `json:"dynamic,omitempty"`
 	File       string `json:"file,omitempty"`
 	StartLine  int    `json:"startLine,omitempty"`
 	Lines      int    `json:"lines,omitempty"`
+	SaveFile   string `json:"saveFile,omitempty"`
 }
 
 type EmbedContent struct {
@@ -140,4 +144,22 @@ type URLContent struct {
 	FontFamily string `json:"fontFamily,omitempty"`
 	Bold       bool   `json:"bold,omitempty"`
 	Italic     bool   `json:"italic,omitempty"`
+}
+
+type TerminalContent struct {
+	Command       string `json:"command"`
+	Cwd           string `json:"cwd,omitempty"`
+	AutoRun       bool   `json:"autoRun,omitempty"`
+	HideCommand   bool   `json:"hideCommand,omitempty"`
+	RunButtonH    string `json:"runButtonH,omitempty"` // left | center | right (default: right)
+	RunFontSize   string `json:"runFontSize,omitempty"`
+	RunFontFamily string `json:"runFontFamily,omitempty"`
+	Prompt        string `json:"prompt,omitempty"`
+	FontSize      string `json:"fontSize,omitempty"`
+	FontFamily    string `json:"fontFamily,omitempty"`
+	Background    string `json:"background,omitempty"`
+	Color         string `json:"color,omitempty"`
+	UseCode       string `json:"useCode,omitempty"`    // name of code element to splice before run
+	TargetFile    string `json:"targetFile,omitempty"` // override file path (relative to deck); falls back to code's file when dynamic
+	ShowExitCode  bool   `json:"showExitCode,omitempty"`
 }

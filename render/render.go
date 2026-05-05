@@ -84,6 +84,10 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.URLContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderURL(b, el, style, c)
+	case "terminal":
+		var c model.TerminalContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderTerminal(b, el, style, c)
 	default:
 		fmt.Fprintf(b, `<div class="el el-unknown" style="%s">[unknown:%s]</div>`,
 			style, html.EscapeString(el.Type))
@@ -238,8 +242,40 @@ func renderCode(b *strings.Builder, d model.Deck, _ model.Element, style string,
 	// Add structural inline styles to prevent Prism CSS from overriding and causing scrollbars
 	preStyle.WriteString("margin:0;width:100%;height:100%;padding:16px;box-sizing:border-box;overflow:auto;")
 
-	fmt.Fprintf(b, `<div class="el el-code" style="%s"><pre style="%s"><code class="language-%s">%s</code></pre></div>`,
-		style, preStyle.String(), html.EscapeString(lang), html.EscapeString(source))
+	dynAttr := ""
+	if c.Dynamic {
+		dynAttr = ` data-dynamic="1"`
+	}
+	editAttr := ""
+	if c.Editable {
+		editAttr = ` data-editable="1"`
+	}
+	fmt.Fprintf(b,
+		`<div class="el el-code" data-code-name="%s" data-file="%s" data-start-line="%d" data-lines="%d"%s%s style="%s">`,
+		html.EscapeString(c.Name), html.EscapeString(c.File), c.StartLine, c.Lines,
+		dynAttr, editAttr, style)
+	if c.Editable {
+		// Stack a Prism-highlighted <pre> and a <textarea> in the same spot but
+		// only show one at a time: <pre> when not focused, <textarea> when the
+		// user clicks to edit. This avoids any glyph-alignment problems between
+		// the two element types — they never need to overlay pixel-for-pixel.
+		wrapStyle := "position:relative;width:100%;height:100%;"
+		fmt.Fprintf(b, `<div class="el-code-edit-wrap" style="%s">`, wrapStyle)
+		preInline := preStyle.String() + "position:absolute;inset:0;cursor:text;"
+		fmt.Fprintf(b, `<pre style="%s"><code class="language-%s">%s</code></pre>`,
+			preInline, html.EscapeString(lang), html.EscapeString(source))
+		taStyle := preStyle.String() +
+			"position:absolute;inset:0;border:0;outline:none;resize:none;" +
+			"display:none;white-space:pre;tab-size:4;"
+		fmt.Fprintf(b,
+			`<textarea class="el-code-edit language-%s" spellcheck="false" wrap="off" style="%s">%s</textarea>`,
+			html.EscapeString(lang), taStyle, html.EscapeString(source))
+		b.WriteString(`</div>`)
+	} else {
+		fmt.Fprintf(b, `<pre style="%s"><code class="language-%s">%s</code></pre>`,
+			preStyle.String(), html.EscapeString(lang), html.EscapeString(source))
+	}
+	b.WriteString(`</div>`)
 }
 
 func renderEmbed(b *strings.Builder, _ model.Element, style string, c model.EmbedContent) {
@@ -270,6 +306,50 @@ func renderURL(b *strings.Builder, el model.Element, style string, c model.URLCo
 	fmt.Fprintf(b, `<a href="%s" target="_blank" class="el-text-inner" style="%s">%s</a>`,
 		html.EscapeString(c.URL), inner.String(), renderInlineMarkdown(c.Text))
 	b.WriteString(`</div>`)
+}
+
+func renderTerminal(b *strings.Builder, el model.Element, style string, c model.TerminalContent) {
+	bg := orDef(c.Background, "#1e1e1e")
+	color := orDef(c.Color, "#f0f0f0")
+	font := orDef(c.FontFamily, "ui-monospace, SFMono-Regular, Menlo, monospace")
+	fontSize := orDef(c.FontSize, "20px")
+	prompt := orDef(c.Prompt, "$ ")
+
+	autoAttr := ""
+	if c.AutoRun {
+		autoAttr = ` data-autorun="1"`
+	}
+	if c.ShowExitCode {
+		autoAttr += ` data-show-exit="1"`
+	}
+	runH := c.RunButtonH
+	switch runH {
+	case "left", "center", "right":
+	default:
+		runH = "right"
+	}
+
+	fmt.Fprintf(b, `<div class="el el-terminal" style="%sposition:relative;">`, style)
+	fmt.Fprintf(b,
+		`<div class="el-terminal-box" data-el-id="%s" data-cmd="%s" data-cwd="%s" data-run-h="%s" `+
+			`data-run-font-family="%s" data-run-font-size="%s" `+
+			`data-use-code="%s" data-target-file="%s"%s `+
+			`style="width:100%%;height:100%%;box-sizing:border-box;padding:16px;`+
+			`background:%s;color:%s;font-family:%s;font-size:%s;`+
+			`overflow:auto;white-space:pre-wrap;word-break:break-all;position:relative;">`,
+		html.EscapeString(el.ID),
+		html.EscapeString(c.Command), html.EscapeString(c.Cwd), runH,
+		html.EscapeString(c.RunFontFamily), html.EscapeString(c.RunFontSize),
+		html.EscapeString(c.UseCode), html.EscapeString(c.TargetFile), autoAttr,
+		html.EscapeString(bg), html.EscapeString(color),
+		html.EscapeString(font), html.EscapeString(fontSize))
+	if !c.HideCommand {
+		fmt.Fprintf(b,
+			`<div class="el-terminal-prompt" style="opacity:.85;">%s%s</div>`,
+			html.EscapeString(prompt), html.EscapeString(c.Command))
+	}
+	b.WriteString(`<div class="el-terminal-out"></div>`)
+	b.WriteString(`</div></div>`)
 }
 
 func orDef(s, def string) string {

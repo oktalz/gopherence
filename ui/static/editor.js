@@ -95,7 +95,7 @@ async function uploadFile(file, targetPath = '') {
   const fd = new FormData();
   fd.append('file', file);
   if (targetPath) fd.append('path', targetPath);
-  const res = await fetch('/api/upload', { method: 'POST', body: fd });
+  const res = await (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)('/api/upload', { method: 'POST', body: fd });
   if (!res.ok) { console.warn('upload failed', await res.text()); return null; }
   const j = await res.json();
   return j.path;
@@ -251,22 +251,84 @@ function renderAssetGrid() {
   }
 }
 
+// Authed wrapper: every write/exec call goes through SlidesAuth.authedFetch so
+// the bearer token is added and the unlock dialog pops on 401.
+const af = (...args) => window.SlidesAuth ? SlidesAuth.authedFetch(...args) : fetch(...args);
 const api = {
   file:        path     => fetch('/api/file?path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not found'); return r.text(); }),
   deck:        ()       => fetch('/api/deck').then(r => r.json()),
-  putDeck:     d        => fetch('/api/deck', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) }).then(r => r.json()),
+  putDeck:     d        => af('/api/deck', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) }).then(r => r.json()),
   slide:       id       => fetch('/api/slide?id=' + encodeURIComponent(id)).then(r => r.json()),
-  putSlide:    sl       => fetch('/api/slide?id=' + encodeURIComponent(sl.id), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sl) }).then(r => r.json()),
-  newSlide:    body     => fetch('/api/slide', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json()),
-  delSlide:    id       => fetch('/api/slide?id=' + encodeURIComponent(id), { method: 'DELETE' }),
-  duplicate:   id       => fetch('/api/slide/duplicate?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.json()),
-  move:        (id, to) => fetch('/api/slide/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, to }) }).then(r => r.json()),
+  putSlide:    sl       => af('/api/slide?id=' + encodeURIComponent(sl.id), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sl) }).then(r => r.json()),
+  newSlide:    body     => af('/api/slide', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json()),
+  delSlide:    id       => af('/api/slide?id=' + encodeURIComponent(id), { method: 'DELETE' }),
+  duplicate:   id       => af('/api/slide/duplicate?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.json()),
+  move:        (id, to) => af('/api/slide/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, to }) }).then(r => r.json()),
   render:      id       => fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text()),
 };
+
+// Stream a server-side command via SSE. Calls onLine(text, stream) for every
+// stdout/stderr line, onDone(exitCode) at end, onError(message) on transport
+// failure. Returns an AbortController so callers can cancel.
+function runTerminalCommand(command, cwd, { onLine, onDone, onError } = {}) {
+  const ctrl = new AbortController();
+  (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)('/api/terminal/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command, cwd: cwd || '' }),
+    signal: ctrl.signal,
+  }).then(async resp => {
+    if (!resp.ok) {
+      const t = await resp.text().catch(() => '');
+      onError && onError(`HTTP ${resp.status} ${t}`);
+      return;
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let event = '';
+    let dataLines = [];
+    const flush = () => {
+      if (!dataLines.length && !event) { event = ''; dataLines = []; return; }
+      const data = dataLines.join('\n');
+      let payload = null;
+      try { payload = JSON.parse(data); } catch {}
+      if (event === 'done') {
+        onDone && onDone(payload && typeof payload.code === 'number' ? payload.code : -1);
+      } else if (event === 'error') {
+        onError && onError(data);
+      } else if ((event === 'stdout' || event === 'stderr') && payload && typeof payload.line === 'string') {
+        onLine && onLine(payload.line, event);
+      }
+      event = '';
+      dataLines = [];
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).replace(/\r$/, '');
+        buf = buf.slice(nl + 1);
+        if (line === '') { flush(); continue; }
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+      }
+    }
+    flush();
+  }).catch(err => {
+    if (err.name !== 'AbortError') onError && onError(err.message || String(err));
+  });
+  return ctrl;
+}
 
 // ---------- Boot ----------
 
 async function boot() {
+  // Editor is gated: block boot until the user has unlocked. The dialog
+  // detects whether to show "set" or "unlock" mode based on server state.
+  if (window.SlidesAuth) await SlidesAuth.ensureToken();
   state.deck = await api.deck();
   state.slideIDs = state.deck.slides || [];
   $('deck-title').value = state.deck.title || '';
@@ -500,6 +562,7 @@ function buildElementNode(el) {
     case 'code':   fillCode(node, el);   break;
     case 'embed':  fillEmbed(node, el);  break;
     case 'url':    fillURL(node, el);    break;
+    case 'terminal': fillTerminal(node, el); break;
     default:       node.textContent = '[unknown:' + el.type + ']';
   }
   node.addEventListener('mousedown', e => onElementMouseDown(e, el));
@@ -616,6 +679,12 @@ function fillShape(node, el) {
 
 function fillCode(node, el) {
   const c = el.content || {};
+  if (c.name) node.dataset.codeName = c.name;
+  if (c.file) node.dataset.file = c.file;
+  if (c.startLine) node.dataset.startLine = c.startLine;
+  if (c.lines) node.dataset.lines = c.lines;
+  if (c.dynamic) node.dataset.dynamic = '1';
+  if (c.editable) node.dataset.editable = '1';
   const pre = document.createElement('pre');
   pre.style.margin = '0';
   pre.style.width = '100%';
@@ -674,6 +743,51 @@ function fillEmbed(node, el) {
   f.style.border = '0';
   f.style.pointerEvents = 'none';
   node.appendChild(f);
+}
+
+function fillTerminal(node, el) {
+  const c = el.content || {};
+  const box = document.createElement('div');
+  box.className = 'el-terminal-box';
+  box.style.width = '100%';
+  box.style.height = '100%';
+  box.style.boxSizing = 'border-box';
+  box.style.padding = '16px';
+  box.style.background = c.background || '#1e1e1e';
+  box.style.color = c.color || '#f0f0f0';
+  box.style.fontFamily = c.fontFamily || 'ui-monospace, SFMono-Regular, Menlo, monospace';
+  box.style.fontSize = c.fontSize || '20px';
+  box.style.overflow = 'auto';
+  box.style.whiteSpace = 'pre-wrap';
+  box.style.wordBreak = 'break-all';
+
+  if (!c.hideCommand) {
+    const prompt = document.createElement('div');
+    prompt.style.opacity = '.85';
+    prompt.textContent = (c.prompt || '$ ') + (c.command || '');
+    box.appendChild(prompt);
+  }
+
+  const out = document.createElement('div');
+  out.className = 'el-terminal-out';
+  out.textContent = '(preview — Run from inspector or in viewer)';
+  out.style.opacity = '.5';
+  box.appendChild(out);
+
+  node.appendChild(box);
+
+  const runH = c.runButtonH || 'right';
+  const btn = document.createElement('div');
+  btn.textContent = '▶ Run';
+  let posCss = '';
+  if (runH === 'left')        posCss = 'left:8px;';
+  else if (runH === 'center') posCss = 'left:50%;transform:translateX(-50%);';
+  else                        posCss = 'right:8px;';
+  btn.style.cssText = 'position:absolute;top:8px;z-index:2;pointer-events:none;' + posCss +
+    'background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:4px 10px;border-radius:3px;opacity:.85;';
+  if (c.runFontFamily) btn.style.fontFamily = c.runFontFamily;
+  if (c.runFontSize)   btn.style.fontSize   = c.runFontSize;
+  node.appendChild(btn);
 }
 
 function fillURL(node, el) {
@@ -1006,7 +1120,8 @@ function startMarquee(ev) {
       el.position.x < x + w && el.position.x + el.size.w > x &&
       el.position.y < y + h && el.position.y + el.size.h > y
     );
-    state.selectedIDs = new Set([...before, ...inside.map(el => el.id)]);
+    // Marquee respects groups: any group touched by the rectangle gets pulled in whole.
+    state.selectedIDs = expandGroups(new Set([...before, ...inside.map(el => el.id)]));
     state.selectedElID = inside.length ? inside[inside.length - 1].id : (state.selectedElID && state.selectedIDs.has(state.selectedElID) ? state.selectedElID : null);
     renderCanvasMarqueePreview();
   }
@@ -1031,18 +1146,51 @@ function renderCanvasMarqueePreview() {
   });
 }
 
-function selectOnly(id) {
-  state.selectedElID = id;
-  state.selectedIDs = new Set(id ? [id] : []);
+// groupPeers: every element id sharing this element's groupId (incl. itself).
+// Returns just [id] when the element isn't in a group.
+function groupPeers(id) {
+  const sl = state.currentSlide;
+  if (!sl) return [id];
+  const target = sl.elements.find(e => e.id === id);
+  if (!target || !target.groupId) return [id];
+  return sl.elements.filter(e => e.groupId === target.groupId).map(e => e.id);
 }
-function selectToggle(id) {
-  if (state.selectedIDs.has(id)) {
-    state.selectedIDs.delete(id);
-    if (state.selectedElID === id) {
+
+// expandGroups: given a set of selected ids, return the union with every peer
+// of every group those ids touch.
+function expandGroups(ids) {
+  const sl = state.currentSlide;
+  if (!sl) return new Set(ids);
+  const groupsSeen = new Set();
+  const out = new Set(ids);
+  for (const id of ids) {
+    const el = sl.elements.find(e => e.id === id);
+    if (el && el.groupId) groupsSeen.add(el.groupId);
+  }
+  if (!groupsSeen.size) return out;
+  for (const e of sl.elements) {
+    if (e.groupId && groupsSeen.has(e.groupId)) out.add(e.id);
+  }
+  return out;
+}
+
+function selectOnly(id, opts) {
+  state.selectedElID = id;
+  if (!id) { state.selectedIDs = new Set(); return; }
+  const ids = (opts && opts.skipGroup) ? [id] : groupPeers(id);
+  state.selectedIDs = new Set(ids);
+}
+function selectToggle(id, opts) {
+  // Toggle the whole group as a unit unless skipGroup.
+  const peers = (opts && opts.skipGroup) ? [id] : groupPeers(id);
+  const allIn = peers.every(p => state.selectedIDs.has(p));
+  if (allIn) {
+    for (const p of peers) state.selectedIDs.delete(p);
+    if (!state.selectedIDs.has(state.selectedElID)) {
       state.selectedElID = state.selectedIDs.size ? [...state.selectedIDs][0] : null;
     }
   } else {
-    state.selectedIDs.add(id);
+    for (const p of peers) state.selectedIDs.add(p);
     state.selectedElID = id;
   }
 }
@@ -1051,10 +1199,12 @@ function onElementMouseDown(ev, el) {
   if (ev.target.closest('.handle')) return;
   if (ev.target.classList.contains('editing-text')) return;
   ev.stopPropagation();
+  // Alt/Option drills into a group — selects just the clicked element.
+  const skipGroup = ev.altKey;
   if (ev.shiftKey || ev.metaKey || ev.ctrlKey) {
-    selectToggle(el.id);
+    selectToggle(el.id, { skipGroup });
   } else if (!state.selectedIDs.has(el.id)) {
-    selectOnly(el.id);
+    selectOnly(el.id, { skipGroup });
   } else {
     // already in selection: keep multi-selection so we drag the group together
     state.selectedElID = el.id;
@@ -1495,13 +1645,18 @@ function contentEditorHTML(el) {
       </div>
     `;
     case 'code': return `
-      <div class="grid-2">
+      <label>Name (referenced by terminal "Use code")</label>
+      <input type="text" id="c-name" value="${escAttr(c.name || '')}" placeholder="e.g. main">
+      <div class="grid-2" style="margin-top:6px">
         <div><label>Language</label><input type="text" id="c-lang" value="${escAttr(c.language || '')}"></div>
         <div><label>Background</label><input type="text" id="c-bg" list="code-bg-options" value="${escAttr(c.background || '')}" placeholder="Default (Theme)"></div>
       </div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 16px"></div>
         <div style="grid-column: 1 / -1"><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-edit" ${c.editable ? 'checked' : ''}> Editable in viewer</label>
       </div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-dyn" ${c.dynamic ? 'checked' : ''}> Dynamic source (load from file)</label>
@@ -1520,6 +1675,12 @@ function contentEditorHTML(el) {
       <div id="c-src-opt" style="display:${c.dynamic ? 'none' : 'block'}; margin-top:6px">
         <label>Source</label>
         <textarea id="c-src" style="min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.source || '')}</textarea>
+        <label style="margin-top:6px">Save to file (writes Source to this path)</label>
+        <div class="inline-pick">
+          <input type="text" id="c-savefile" value="${escAttr(c.saveFile || '')}" placeholder="e.g. main.go">
+          <button id="c-save-go" type="button" title="Write source to file">Save</button>
+        </div>
+        <div id="c-save-status" style="margin-top:4px;font-size:12px;color:#8a8;"></div>
       </div>
     `;
     case 'embed': return `
@@ -1547,6 +1708,48 @@ function contentEditorHTML(el) {
           </div>
         </div>
       </div>
+    `;
+    case 'terminal': return `
+      <label>Command (runs via <code>sh -c</code> on the server)</label>
+      <textarea id="c-cmd" style="min-height:80px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.command || '')}</textarea>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Working dir (relative to deck)</label><input type="text" id="c-cwd" value="${escAttr(c.cwd || '')}" placeholder="."></div>
+        <div><label>Prompt</label><input type="text" id="c-prompt" value="${escAttr(c.prompt || '$ ')}"></div>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-auto" ${c.autoRun ? 'checked' : ''}> Auto-run on viewer</label>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-hide" ${c.hideCommand ? 'checked' : ''}> Hide command (show output only)</label>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-show-exit" ${c.showExitCode ? 'checked' : ''}> Show exit code</label>
+      </div>
+      <label style="margin-top:6px">Run button position</label>
+      <div class="btn-group" id="c-runh-grp">
+        <button data-v="left"   ${c.runButtonH === 'left' ? 'class=active' : ''}>Left</button>
+        <button data-v="center" ${c.runButtonH === 'center' ? 'class=active' : ''}>Center</button>
+        <button data-v="right"  ${(!c.runButtonH || c.runButtonH === 'right') ? 'class=active' : ''}>Right</button>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Run font size</label><input type="text" id="c-runfs" value="${escAttr(c.runFontSize || '')}" placeholder="14px"></div>
+        <div><label>Run font family</label>${fontFamilyPickerHTML('c-runff', c.runFontFamily)}</div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="20px"></div>
+        <div><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Background</label><input type="text" id="c-bg" value="${escAttr(c.background || '')}" placeholder="#1e1e1e"></div>
+        <div><label>Text color</label><input type="text" id="c-col" value="${escAttr(c.color || '')}" placeholder="#f0f0f0"></div>
+      </div>
+      <h3 style="margin-top:12px">Code splice (optional)</h3>
+      <label>Use code element by name (writes its current source to a file before running, restores after)</label>
+      <input type="text" id="c-usecode" value="${escAttr(c.useCode || '')}" placeholder="e.g. main">
+      <label style="margin-top:6px">Target file (overrides; falls back to code's <code>file</code> when dynamic)</label>
+      <input type="text" id="c-tgtfile" value="${escAttr(c.targetFile || '')}" placeholder="e.g. main.go">
+      <div style="margin-top:8px"><button id="c-run" style="width:100%;background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:6px;border-radius:3px;cursor:pointer">▶ Test run</button></div>
+      <pre id="c-run-out" style="margin-top:6px;max-height:200px;overflow:auto;background:#111;color:#ddd;padding:8px;border-radius:3px;font-size:12px;display:none;white-space:pre-wrap;"></pre>
     `;
     default: return '<div class="empty-msg">Unknown type.</div>';
   }
@@ -1637,10 +1840,12 @@ function wireElementInspector(el) {
       $('c-rad').oninput = () => { el.content.radius = parseInt($('c-rad').value, 10) || 0; markDirty(); renderCanvas(); };
       break;
     case 'code':
+      $('c-name').oninput = () => { el.content.name = $('c-name').value; markDirty(); };
       $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderCanvas(); };
       $('c-bg').oninput = () => { el.content.background = $('c-bg').value; markDirty(); renderCanvas(); };
       $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
+      $('c-edit').onchange = () => { el.content.editable = $('c-edit').checked; markDirty(); renderCanvas(); };
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
       $('c-dyn').onchange = () => {
         el.content.dynamic = $('c-dyn').checked;
@@ -1659,6 +1864,24 @@ function wireElementInspector(el) {
       };
       $('c-start').oninput = () => { el.content.startLine = parseInt($('c-start').value, 10) || 1; markDirty(); renderCanvas(); };
       $('c-lines').oninput = () => { el.content.lines = parseInt($('c-lines').value, 10) || 0; markDirty(); renderCanvas(); };
+      $('c-savefile').oninput = () => { el.content.saveFile = $('c-savefile').value; markDirty(); };
+      $('c-save-go').onclick = async () => {
+        const status = $('c-save-status');
+        const path = (el.content.saveFile || '').trim();
+        if (!path) { status.textContent = 'Set a file path first.'; status.style.color = '#a88'; return; }
+        status.textContent = 'Saving…'; status.style.color = '#888';
+        try {
+          const r = await af('/api/code/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path, content: el.content.source || '' }),
+          });
+          if (!r.ok) throw new Error(await r.text());
+          status.textContent = `Saved ${path}`; status.style.color = '#8a8';
+        } catch (e) {
+          status.textContent = 'Save failed: ' + e.message; status.style.color = '#a88';
+        }
+      };
       break;
     case 'embed':
       $('c-html').oninput = () => { el.content.html = $('c-html').value; markDirty(); renderCanvas(); };
@@ -1671,6 +1894,48 @@ function wireElementInspector(el) {
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
+      break;
+    case 'terminal':
+      $('c-cmd').oninput = () => { el.content.command = $('c-cmd').value; markDirty(); renderCanvas(); };
+      $('c-cwd').oninput = () => { el.content.cwd = $('c-cwd').value; markDirty(); renderCanvas(); };
+      $('c-prompt').oninput = () => { el.content.prompt = $('c-prompt').value; markDirty(); renderCanvas(); };
+      $('c-auto').onchange = () => { el.content.autoRun = $('c-auto').checked; markDirty(); };
+      $('c-hide').onchange = () => { el.content.hideCommand = $('c-hide').checked; markDirty(); renderCanvas(); };
+      $('c-show-exit').onchange = () => { el.content.showExitCode = $('c-show-exit').checked; markDirty(); };
+      $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
+        el.content.runButtonH = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
+      });
+      $('c-runfs').oninput = () => { el.content.runFontSize = $('c-runfs').value; markDirty(); renderCanvas(); };
+      wireFontFamilyPicker('c-runff', val => { el.content.runFontFamily = val; markDirty(); renderCanvas(); });
+      $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
+      wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
+      $('c-bg').oninput = () => { el.content.background = $('c-bg').value; markDirty(); renderCanvas(); };
+      $('c-col').oninput = () => { el.content.color = $('c-col').value; markDirty(); renderCanvas(); };
+      $('c-usecode').oninput = () => { el.content.useCode = $('c-usecode').value; markDirty(); renderCanvas(); };
+      $('c-tgtfile').oninput = () => { el.content.targetFile = $('c-tgtfile').value; markDirty(); renderCanvas(); };
+      $('c-run').onclick = () => {
+        const out = $('c-run-out');
+        out.style.display = 'block';
+        out.textContent = '';
+        runTerminalCommand(el.content.command, el.content.cwd, {
+          onLine: (line, stream) => {
+            const span = document.createElement('div');
+            if (stream === 'stderr') span.style.color = '#ff8888';
+            span.textContent = line;
+            out.appendChild(span);
+            out.scrollTop = out.scrollHeight;
+          },
+          onDone: code => {
+            const span = document.createElement('div');
+            span.style.color = code === 0 ? '#88ff88' : '#ff8888';
+            span.textContent = `[exit ${code}]`;
+            out.appendChild(span);
+          },
+          onError: err => {
+            out.textContent += '\n[error] ' + err;
+          },
+        });
+      };
       break;
   }
 }
@@ -1710,6 +1975,16 @@ function defaultContent(type) {
     case 'code':  return { language: 'go', source: 'fmt.Println("hello")' };
     case 'embed': return { html: '<h1 style="font-family:sans-serif">Embed</h1>' };
     case 'url':   return { url: 'https://', text: 'Click here', fontSize: '64px', color: '#0066cc' };
+    case 'terminal': return {
+      command: 'echo hello && date',
+      cwd: '',
+      autoRun: false,
+      runButtonH: 'right',
+      prompt: '$ ',
+      fontSize: '20px',
+      background: '#1e1e1e',
+      color: '#f0f0f0',
+    };
   }
   return {};
 }
@@ -2026,15 +2301,98 @@ function imageDimensions(src) {
   });
 }
 
+function copySelection() {
+  const sl = state.currentSlide;
+  if (!sl || !state.selectedIDs.size) return;
+  // Selection already includes whole groups (selectOnly/selectToggle expand
+  // by group), so this naturally covers "copy a group". Slide-source order
+  // is preserved.
+  const elements = sl.elements
+    .filter(x => state.selectedIDs.has(x.id))
+    .map(x => JSON.parse(JSON.stringify(x)));
+  const payload = { __srcSlide: state.currentID, elements };
+  state.clipboard = payload;
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText('slides:el:' + JSON.stringify(payload)).catch(() => {});
+  }
+}
+
+function cutSelection() {
+  const sl = state.currentSlide;
+  if (!sl || !state.selectedIDs.size) return;
+  copySelection();
+  pushHistory();
+  const removed = state.selectedIDs;
+  sl.elements = sl.elements.filter(x => !removed.has(x.id));
+  state.selectedIDs = new Set();
+  state.selectedElID = null;
+  commitDirty(); renderCanvas(); renderInspector();
+}
+
+function groupSelection() {
+  const sl = state.currentSlide;
+  if (!sl || state.selectedIDs.size < 2) return;
+  pushHistory();
+  // If any selected element already belongs to a group, pull all peers of those
+  // groups into the new group too — re-grouping a partial group would split it.
+  const expanded = expandGroups(state.selectedIDs);
+  const gid = 'g' + Math.random().toString(36).slice(2, 10);
+  for (const el of sl.elements) {
+    if (expanded.has(el.id)) el.groupId = gid;
+  }
+  state.selectedIDs = new Set(expanded);
+  commitDirty(); renderCanvas(); renderInspector();
+}
+
+function ungroupSelection() {
+  const sl = state.currentSlide;
+  if (!sl || !state.selectedIDs.size) return;
+  // Drop groupId from every selected element AND every peer in their groups,
+  // so "ungroup" removes the whole group even when only one member is selected.
+  const expanded = expandGroups(state.selectedIDs);
+  let touched = false;
+  for (const el of sl.elements) {
+    if (expanded.has(el.id) && el.groupId) {
+      delete el.groupId;
+      touched = true;
+    }
+  }
+  if (!touched) return;
+  pushHistory();
+  commitDirty(); renderCanvas(); renderInspector();
+}
+
 function pasteElementPayload(payload) {
   if (!payload || !state.currentSlide) return;
   pushHistory();
-  const copy = JSON.parse(JSON.stringify(payload));
-  copy.id = 'e' + Math.random().toString(36).slice(2, 8);
-  copy.position.x = (copy.position.x || 0) + 32;
-  copy.position.y = (copy.position.y || 0) + 32;
-  state.currentSlide.elements.push(copy);
-  selectOnly(copy.id);
+  const data = JSON.parse(JSON.stringify(payload));
+  // Normalize: legacy single-element clipboard or the new {elements:[...]} shape.
+  const elements = Array.isArray(data.elements) ? data.elements : [data];
+  if (!elements.length) return;
+  const sameSlide = data.__srcSlide && data.__srcSlide === state.currentID;
+  // Re-key group ids: every distinct old groupId in the payload maps to a fresh
+  // groupId so the pasted copy is its own group, not merged with any existing
+  // group on the target slide.
+  const groupRemap = {};
+  const newGroupID = () => 'g' + Math.random().toString(36).slice(2, 10);
+  const newIDs = [];
+  for (const src of elements) {
+    delete src.__srcSlide;
+    src.id = 'e' + Math.random().toString(36).slice(2, 8);
+    if (src.groupId) {
+      if (!groupRemap[src.groupId]) groupRemap[src.groupId] = newGroupID();
+      src.groupId = groupRemap[src.groupId];
+    }
+    if (sameSlide) {
+      src.position.x = (src.position.x || 0) + 32;
+      src.position.y = (src.position.y || 0) + 32;
+    }
+    state.currentSlide.elements.push(src);
+    newIDs.push(src.id);
+  }
+  // Select all pasted elements; primary = first.
+  state.selectedIDs = new Set(newIDs);
+  state.selectedElID = newIDs[0];
   commitDirty(); renderCanvas(); renderInspector();
 }
 
@@ -2104,17 +2462,18 @@ function onKeyDown(e) {
       (cmd && e.key.toLowerCase() === 'y')) {
     e.preventDefault(); redo(); return;
   }
-  if (cmd && e.key.toLowerCase() === 'c' && state.selectedElID) {
-    e.preventDefault();
-    const sel = state.currentSlide.elements.find(x => x.id === state.selectedElID);
-    if (sel) {
-      state.clipboard = JSON.parse(JSON.stringify(sel));
-      // Best-effort system clipboard for cross-tab paste.
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText('slides:el:' + JSON.stringify(state.clipboard)).catch(() => {});
-      }
-    }
-    return;
+  if (cmd && e.key.toLowerCase() === 'c' && state.selectedIDs.size) {
+    e.preventDefault(); copySelection(); return;
+  }
+  if (cmd && e.key.toLowerCase() === 'x' && state.selectedIDs.size) {
+    e.preventDefault(); cutSelection(); return;
+  }
+  // Group / ungroup
+  if (cmd && !e.shiftKey && e.key.toLowerCase() === 'g' && state.selectedIDs.size > 1) {
+    e.preventDefault(); groupSelection(); return;
+  }
+  if (cmd && e.shiftKey && e.key.toLowerCase() === 'g' && state.selectedIDs.size) {
+    e.preventDefault(); ungroupSelection(); return;
   }
   // Cmd/Ctrl-V is handled by the window 'paste' listener so that we get
   // access to ClipboardEvent.clipboardData (needed for image data).
@@ -2236,9 +2595,11 @@ window.addEventListener('DOMContentLoaded', () => {
   menu.querySelectorAll('[data-add]').forEach(b => {
     b.onclick = () => { addElement(b.dataset.add); menu.classList.remove('open'); };
   });
-  $('align-bar').querySelectorAll('button').forEach(b => {
+  $('align-bar').querySelectorAll('button[data-align]').forEach(b => {
     b.onclick = () => alignSelection(b.dataset.align);
   });
+  $('btn-group').onclick = groupSelection;
+  $('btn-ungroup').onclick = ungroupSelection;
   boot();
 });
 
@@ -2294,7 +2655,7 @@ async function deleteAsset(a) {
 
   if (!(await uiConfirm('Delete Asset', msg, 'Delete'))) return;
 
-  const res = await fetch('/api/asset?name=' + encodeURIComponent(a.name), { method: 'DELETE' });
+  const res = await af('/api/asset?name=' + encodeURIComponent(a.name), { method: 'DELETE' });
   if (!res.ok && res.status !== 404) {
     alert('Delete failed: ' + (await res.text()));
     return;
@@ -2328,7 +2689,7 @@ async function startRenameAsset(a) {
     alert('Invalid name. Only letters, digits, dot, dash, underscore, and forward slash are allowed.');
     return;
   }
-  const res = await fetch('/api/asset/rename', {
+  const res = await af('/api/asset/rename', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ from: a.name, to: next }),
@@ -2393,7 +2754,7 @@ function wireAssetModal() {
       path = assetPicker.currentPath + '/' + clean;
     }
 
-    const res = await fetch('/api/asset/folder', {
+    const res = await af('/api/asset/folder', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: path }),

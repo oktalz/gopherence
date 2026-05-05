@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,19 +13,91 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/oktalz/slides/model"
 	"github.com/oktalz/slides/render"
 	"github.com/oktalz/slides/store"
 	"github.com/oktalz/slides/ui"
+	"golang.org/x/crypto/bcrypt"
+	"mvdan.cc/sh/v3/interp"
+	"mvdan.cc/sh/v3/syntax"
 )
+
+// Options tweaks Register's behavior at startup.
+type Options struct {
+	// NoAdmin disables the passcode gate entirely. Every protected endpoint is
+	// served as if the caller were authenticated. Intended for local trusted
+	// use only; the server logs a loud warning when this is on.
+	NoAdmin bool
+}
 
 type deps struct {
 	st *store.Store
+
+	// noAdmin mirrors Options.NoAdmin; checked by the auth middleware.
+	noAdmin bool
+
+	// snapshots holds the original file contents (keyed by absolute path) the
+	// first time a splice modifies them, so /api/code/restore can put them back.
+	// Lives in memory only — on server restart, originals are gone.
+	snapMu    sync.Mutex
+	snapshots map[string][]byte
+
+	// Auth: tokens issued by /api/passcode/verify. In-memory only — restarting
+	// the server invalidates every active session, which is the right default
+	// for a local dev tool with infrequent restarts.
+	authMu sync.RWMutex
+	tokens map[string]authToken
+
+	// Server-side cache of the last completed terminal run, keyed by
+	// "<slideID>:<elID>". Replayed by GET /api/terminal/output and pushed to
+	// every connected viewer through the SSE event bus below.
+	runMu sync.RWMutex
+	runs  map[string]TerminalRun
+
+	// SSE subscribers for terminal-run events. Each entry is a goroutine that
+	// owns its channel; broadcast() does a non-blocking send (drops on slow
+	// consumers rather than stalling the writer).
+	subMu       sync.Mutex
+	subscribers map[chan TerminalEvent]struct{}
 }
 
-func Register(mux *http.ServeMux, st *store.Store) {
-	d := &deps{st: st}
+type authToken struct {
+	username string
+	expires  time.Time
+}
+
+type TerminalLine struct {
+	Stream string `json:"stream"` // stdout | stderr | status
+	Text   string `json:"text"`
+	Color  string `json:"color,omitempty"`
+}
+
+type TerminalRun struct {
+	SlideID string         `json:"slideId"`
+	ElID    string         `json:"elId"`
+	Lines   []TerminalLine `json:"lines"`
+	Exit    int            `json:"exit"`
+	Ts      int64          `json:"ts"`
+}
+
+type TerminalEvent struct {
+	SlideID string `json:"slideId"`
+	ElID    string `json:"elId"`
+	Ts      int64  `json:"ts"`
+}
+
+func Register(mux *http.ServeMux, st *store.Store, opts Options) {
+	d := &deps{
+		st:          st,
+		noAdmin:     opts.NoAdmin,
+		snapshots:   map[string][]byte{},
+		tokens:      map[string]authToken{},
+		runs:        map[string]TerminalRun{},
+		subscribers: map[chan TerminalEvent]struct{}{},
+	}
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
@@ -38,23 +112,185 @@ func Register(mux *http.ServeMux, st *store.Store) {
 	mux.HandleFunc("GET /assets/", d.serveAsset)
 	mux.HandleFunc("GET /static/", ui.ServeStatic)
 
+	// Auth surface (unauthenticated by design)
+	mux.HandleFunc("GET /api/passcode/status", d.passcodeStatus)
+	mux.HandleFunc("POST /api/passcode/set", d.passcodeSet)
+	mux.HandleFunc("POST /api/passcode/verify", d.passcodeVerify)
+
+	// Read-only / public endpoints
 	mux.HandleFunc("GET /api/deck", d.getDeck)
-	mux.HandleFunc("PUT /api/deck", d.putDeck)
 	mux.HandleFunc("GET /api/slides", d.listSlides)
-	mux.HandleFunc("POST /api/slide", d.createSlide)
 	mux.HandleFunc("GET /api/slide", d.getSlide)
-	mux.HandleFunc("PUT /api/slide", d.putSlide)
-	mux.HandleFunc("DELETE /api/slide", d.deleteSlide)
 	mux.HandleFunc("POST /api/slide/render", d.renderSlide)
-	mux.HandleFunc("POST /api/slide/duplicate", d.duplicateSlide)
-	mux.HandleFunc("POST /api/slide/move", d.moveSlide)
-	mux.HandleFunc("POST /api/upload", d.upload)
 	mux.HandleFunc("GET /api/assets", d.listAssets)
-	mux.HandleFunc("DELETE /api/asset", d.deleteAsset)
-	mux.HandleFunc("POST /api/asset/rename", d.renameAsset)
 	mux.HandleFunc("GET /api/asset/refs", d.countAssetRefs)
-	mux.HandleFunc("POST /api/asset/folder", d.createFolder)
 	mux.HandleFunc("GET /api/file", d.readFile)
+	mux.HandleFunc("GET /api/terminal/output", d.getTerminalOutput)
+	mux.HandleFunc("GET /api/terminal/events", d.terminalEvents)
+
+	// Gated endpoints — anything that writes to disk, runs code, or executes
+	// shell commands. Wrapped in d.auth which checks Authorization: Bearer.
+	mux.HandleFunc("PUT /api/deck", d.auth(d.putDeck))
+	mux.HandleFunc("POST /api/slide", d.auth(d.createSlide))
+	mux.HandleFunc("PUT /api/slide", d.auth(d.putSlide))
+	mux.HandleFunc("DELETE /api/slide", d.auth(d.deleteSlide))
+	mux.HandleFunc("POST /api/slide/duplicate", d.auth(d.duplicateSlide))
+	mux.HandleFunc("POST /api/slide/move", d.auth(d.moveSlide))
+	mux.HandleFunc("POST /api/upload", d.auth(d.upload))
+	mux.HandleFunc("DELETE /api/asset", d.auth(d.deleteAsset))
+	mux.HandleFunc("POST /api/asset/rename", d.auth(d.renameAsset))
+	mux.HandleFunc("POST /api/asset/folder", d.auth(d.createFolder))
+	mux.HandleFunc("POST /api/terminal/run", d.auth(d.runTerminal))
+	mux.HandleFunc("POST /api/code/save", d.auth(d.saveCode))
+	mux.HandleFunc("POST /api/code/splice", d.auth(d.spliceCode))
+	mux.HandleFunc("POST /api/code/restore", d.auth(d.restoreCode))
+}
+
+// auth wraps a handler so it requires a valid bearer token issued by
+// /api/passcode/verify. Returns 401 when no passcode has been set yet (the
+// client should pop the "create passcode" dialog) or when the token is bad.
+//
+// When the server was started with --no-admin, this middleware is a no-op
+// and just forwards every request.
+func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if d.noAdmin {
+			h.ServeHTTP(w, r)
+			return
+		}
+		_, set, err := d.st.ReadPasscode()
+		if err != nil {
+			httpErr(w, err)
+			return
+		}
+		if !set {
+			http.Error(w, "passcode not configured", http.StatusUnauthorized)
+			return
+		}
+		hdr := r.Header.Get("Authorization")
+		const pfx = "Bearer "
+		if !strings.HasPrefix(hdr, pfx) {
+			http.Error(w, "missing bearer token", http.StatusUnauthorized)
+			return
+		}
+		token := strings.TrimPrefix(hdr, pfx)
+		d.authMu.RLock()
+		entry, ok := d.tokens[token]
+		d.authMu.RUnlock()
+		if !ok || time.Now().After(entry.expires) {
+			if ok {
+				d.authMu.Lock()
+				delete(d.tokens, token)
+				d.authMu.Unlock()
+			}
+			http.Error(w, "invalid or expired token", http.StatusUnauthorized)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}
+}
+
+// passcodeStatus reports whether the deck has a passcode and (if so) the
+// stored username. Audit-only — clients can prefill the username field.
+// When --no-admin is on, reports {set:true, noAdmin:true} so the frontend
+// skips the unlock dialog entirely.
+func (d *deps) passcodeStatus(w http.ResponseWriter, _ *http.Request) {
+	if d.noAdmin {
+		writeJSON(w, map[string]any{"set": true, "noAdmin": true})
+		return
+	}
+	p, set, err := d.st.ReadPasscode()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	resp := map[string]any{"set": set}
+	if set {
+		resp["username"] = p.Username
+	}
+	writeJSON(w, resp)
+}
+
+// passcodeSet creates the passcode the first time. Refuses if one already
+// exists — rotating it would need a separate authenticated endpoint.
+func (d *deps) passcodeSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Passcode string `json:"passcode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Username) == "" || len(req.Passcode) < 4 {
+		http.Error(w, "username required, passcode min 4 chars", http.StatusBadRequest)
+		return
+	}
+	if _, set, err := d.st.ReadPasscode(); err != nil {
+		httpErr(w, err)
+		return
+	} else if set {
+		http.Error(w, "passcode already set", http.StatusConflict)
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Passcode), 12)
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := d.st.WritePasscode(store.Passcode{Username: req.Username, Hash: string(hash)}); err != nil {
+		httpErr(w, err)
+		return
+	}
+	tok := d.issueToken(req.Username)
+	writeJSON(w, map[string]string{"token": tok, "username": req.Username})
+}
+
+// passcodeVerify checks the passcode and (on success) issues a session token.
+// The provided username is accepted as-is — the bcrypt comparison is the
+// authoritative gate. Username is logged for audit.
+func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Passcode string `json:"passcode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	p, set, err := d.st.ReadPasscode()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	if !set {
+		http.Error(w, "passcode not configured", http.StatusUnauthorized)
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(p.Hash), []byte(req.Passcode)); err != nil {
+		// Constant-ish delay so timing differences between "no such user" and
+		// "bad password" stay tiny. Bcrypt's own runtime dominates anyway.
+		time.Sleep(150 * time.Millisecond)
+		http.Error(w, "incorrect passcode", http.StatusUnauthorized)
+		return
+	}
+	username := strings.TrimSpace(req.Username)
+	if username == "" {
+		username = p.Username
+	}
+	log.Printf("auth: passcode accepted for user=%q (stored=%q)", username, p.Username)
+	tok := d.issueToken(username)
+	writeJSON(w, map[string]string{"token": tok, "username": username})
+}
+
+func (d *deps) issueToken(username string) string {
+	var b [24]byte
+	_, _ = rand.Read(b[:])
+	tok := hex.EncodeToString(b[:])
+	d.authMu.Lock()
+	d.tokens[tok] = authToken{username: username, expires: time.Now().Add(12 * time.Hour)}
+	d.authMu.Unlock()
+	return tok
 }
 
 func (d *deps) serveEditor(w http.ResponseWriter, _ *http.Request) {
@@ -125,7 +361,8 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 
 	prismTheme := deck.Theme.CodeTheme
 	if prismTheme == "" {
-		prismTheme = "prism-tomorrow"
+		// Match the editor and viewer default — light Prism theme.
+		prismTheme = "prism"
 	}
 	page = strings.ReplaceAll(page, "<!--PRISM_THEME-->", htmlEscape(prismTheme))
 	page = strings.ReplaceAll(page, "<!--FIT-->", fit)
@@ -651,6 +888,435 @@ func uniquePath(dir, name string) (string, string) {
 		}
 	}
 	return full, name
+}
+
+// resolveDeckPath turns a deck-relative path into a vetted absolute path
+// rooted at the deck dir. Rejects "..", absolute, or empty paths.
+func (d *deps) resolveDeckPath(rel string) (string, error) {
+	if rel == "" {
+		return "", errors.New("missing path")
+	}
+	clean := filepath.Clean(filepath.ToSlash(rel))
+	if strings.HasPrefix(clean, "../") || clean == ".." || filepath.IsAbs(clean) {
+		return "", errors.New("invalid path")
+	}
+	return filepath.Join(d.st.Root(), clean), nil
+}
+
+// saveCode writes content to a deck-relative path. Used by the code element's
+// "Save to file" button (non-dynamic mode).
+func (d *deps) saveCode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	full, err := d.resolveDeckPath(req.Path)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := os.WriteFile(full, []byte(req.Content), 0644); err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "bytes": len(req.Content)})
+}
+
+// spliceCode writes content into a deck-relative file. If startLine > 0 and
+// lines > 0, only that range is replaced; otherwise the whole file is overwritten.
+// On first splice for a given path, the original file bytes are stashed in memory
+// for restoreCode to put back later.
+func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path      string `json:"path"`
+		Content   string `json:"content"`
+		StartLine int    `json:"startLine"`
+		Lines     int    `json:"lines"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	full, err := d.resolveDeckPath(req.Path)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	original, readErr := os.ReadFile(full)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		httpErr(w, readErr)
+		return
+	}
+
+	// Stash original bytes once per path. Subsequent splices don't overwrite
+	// the snapshot, so restore always returns to the pre-modification state.
+	d.snapMu.Lock()
+	if _, stashed := d.snapshots[full]; !stashed {
+		// nil for missing file is fine — restore will delete the file then.
+		if readErr == nil {
+			cp := make([]byte, len(original))
+			copy(cp, original)
+			d.snapshots[full] = cp
+		} else {
+			d.snapshots[full] = nil
+		}
+	}
+	d.snapMu.Unlock()
+
+	var newContent []byte
+	if req.StartLine > 0 && req.Lines > 0 && readErr == nil {
+		lines := strings.Split(string(original), "\n")
+		start := req.StartLine - 1
+		if start < 0 {
+			start = 0
+		}
+		if start > len(lines) {
+			start = len(lines)
+		}
+		end := start + req.Lines
+		if end > len(lines) {
+			end = len(lines)
+		}
+		replacement := strings.Split(req.Content, "\n")
+		out := make([]string, 0, len(lines)-(end-start)+len(replacement))
+		out = append(out, lines[:start]...)
+		out = append(out, replacement...)
+		out = append(out, lines[end:]...)
+		newContent = []byte(strings.Join(out, "\n"))
+	} else {
+		newContent = []byte(req.Content)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := os.WriteFile(full, newContent, 0644); err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "bytes": len(newContent)})
+}
+
+// restoreCode writes the stashed original bytes back to a path and drops the
+// stash entry. If no snapshot exists, returns 404.
+func (d *deps) restoreCode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	full, err := d.resolveDeckPath(req.Path)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	d.snapMu.Lock()
+	original, ok := d.snapshots[full]
+	delete(d.snapshots, full)
+	d.snapMu.Unlock()
+	if !ok {
+		http.Error(w, "no snapshot", http.StatusNotFound)
+		return
+	}
+	if original == nil {
+		// File didn't exist when first spliced — restore by removing it.
+		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+			httpErr(w, err)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "removed": true})
+		return
+	}
+	if err := os.WriteFile(full, original, 0644); err != nil {
+		httpErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "bytes": len(original)})
+}
+
+// runTerminal executes a shell command and streams stdout+stderr to the client
+// over Server-Sent Events. Each output line becomes a `data:` event; on exit
+// the server emits an `event: done` frame with the exit code.
+//
+// SECURITY: this runs arbitrary shell on the host. The slides server is a
+// local dev tool; do not expose it to untrusted networks.
+func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Command string `json:"command"`
+		Cwd     string `json:"cwd"`
+		SlideID string `json:"slideId"`
+		ElID    string `json:"elId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Command) == "" {
+		http.Error(w, "empty command", http.StatusBadRequest)
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	workDir := d.st.Root()
+	if req.Cwd != "" {
+		clean := filepath.Clean(filepath.ToSlash(req.Cwd))
+		if strings.HasPrefix(clean, "../") || clean == ".." || filepath.IsAbs(clean) {
+			sseWrite(w, flusher, "error", "invalid cwd")
+			return
+		}
+		workDir = filepath.Join(d.st.Root(), clean)
+	}
+
+	// Capture every emitted line so we can persist the run and broadcast it
+	// to other connected viewers when the command finishes.
+	var capMu sync.Mutex
+	captured := make([]TerminalLine, 0, 64)
+	capture := func(stream, line string) {
+		capMu.Lock()
+		captured = append(captured, TerminalLine{Stream: stream, Text: line})
+		capMu.Unlock()
+	}
+
+	prog, err := syntax.NewParser().Parse(strings.NewReader(req.Command), "")
+	if err != nil {
+		sseWriteJSON(w, flusher, "stderr", map[string]string{"line": "parse error: " + err.Error()})
+		capture("stderr", "parse error: "+err.Error())
+		d.persistRun(req.SlideID, req.ElID, captured, 2)
+		sseWriteJSON(w, flusher, "done", map[string]int{"code": 2})
+		return
+	}
+
+	var mu sync.Mutex
+	stdoutW := newSSELineWriter(w, flusher, &mu, "stdout", capture)
+	stderrW := newSSELineWriter(w, flusher, &mu, "stderr", capture)
+
+	runner, err := interp.New(
+		interp.Dir(workDir),
+		interp.Env(nil),
+		interp.StdIO(nil, stdoutW, stderrW),
+	)
+	if err != nil {
+		sseWriteJSON(w, flusher, "stderr", map[string]string{"line": "init error: " + err.Error()})
+		capture("stderr", "init error: "+err.Error())
+		d.persistRun(req.SlideID, req.ElID, captured, 2)
+		sseWriteJSON(w, flusher, "done", map[string]int{"code": 2})
+		return
+	}
+
+	exitCode := 0
+	if err := runner.Run(r.Context(), prog); err != nil {
+		var status interp.ExitStatus
+		if errors.As(err, &status) {
+			exitCode = int(status)
+		} else {
+			exitCode = 1
+			sseWriteJSON(w, flusher, "stderr", map[string]string{"line": err.Error()})
+			capture("stderr", err.Error())
+		}
+	}
+	stdoutW.flush()
+	stderrW.flush()
+	d.persistRun(req.SlideID, req.ElID, captured, exitCode)
+	sseWriteJSON(w, flusher, "done", map[string]int{"code": exitCode})
+}
+
+// persistRun stores the most recent completed run in the in-memory cache and
+// notifies every SSE subscriber so other viewers can replay it. Skips when no
+// slide/element id was provided (e.g. editor "Test run" — local-only).
+func (d *deps) persistRun(slideID, elID string, lines []TerminalLine, exit int) {
+	if slideID == "" || elID == "" {
+		return
+	}
+	run := TerminalRun{
+		SlideID: slideID,
+		ElID:    elID,
+		Lines:   append([]TerminalLine(nil), lines...),
+		Exit:    exit,
+		Ts:      time.Now().UnixMilli(),
+	}
+	key := slideID + ":" + elID
+	d.runMu.Lock()
+	d.runs[key] = run
+	d.runMu.Unlock()
+	d.broadcast(TerminalEvent{SlideID: slideID, ElID: elID, Ts: run.Ts})
+}
+
+func (d *deps) broadcast(ev TerminalEvent) {
+	d.subMu.Lock()
+	defer d.subMu.Unlock()
+	for ch := range d.subscribers {
+		select {
+		case ch <- ev:
+		default:
+			// Slow consumer — drop. The next event will give them a chance to
+			// catch up; they can also poll /api/terminal/output on demand.
+		}
+	}
+}
+
+// getTerminalOutput returns the most recent cached run for one terminal.
+// Public read endpoint; viewers call this both on slide entry and after an
+// SSE event to materialize the latest output.
+func (d *deps) getTerminalOutput(w http.ResponseWriter, r *http.Request) {
+	slideID := r.URL.Query().Get("slide")
+	elID := r.URL.Query().Get("el")
+	if slideID == "" || elID == "" {
+		http.Error(w, "slide and el required", http.StatusBadRequest)
+		return
+	}
+	d.runMu.RLock()
+	run, ok := d.runs[slideID+":"+elID]
+	d.runMu.RUnlock()
+	if !ok {
+		http.Error(w, "no run", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, run)
+}
+
+// terminalEvents is an SSE stream of {slideId, elId, ts} pings — one frame per
+// completed run. Clients fetch /api/terminal/output to get the full payload.
+// Public read endpoint.
+func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch := make(chan TerminalEvent, 16)
+	d.subMu.Lock()
+	d.subscribers[ch] = struct{}{}
+	d.subMu.Unlock()
+	defer func() {
+		d.subMu.Lock()
+		delete(d.subscribers, ch)
+		d.subMu.Unlock()
+	}()
+
+	// Initial heartbeat so the client knows the connection is live.
+	fmt.Fprintf(w, ": connected\n\n")
+	flusher.Flush()
+
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		case ev := <-ch:
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "event: run\ndata: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+}
+
+// sseLineWriter buffers writes from the interpreter and emits one SSE event
+// per newline-delimited line. The mutex is shared between stdout and stderr
+// writers so SSE frames don't interleave on the wire.
+type sseLineWriter struct {
+	w       http.ResponseWriter
+	flusher http.Flusher
+	mu      *sync.Mutex
+	stream  string
+	buf     []byte
+	capture func(stream, line string) // optional: invoked for each emitted line
+}
+
+func newSSELineWriter(w http.ResponseWriter, f http.Flusher, mu *sync.Mutex, stream string, capture func(stream, line string)) *sseLineWriter {
+	return &sseLineWriter{w: w, flusher: f, mu: mu, stream: stream, capture: capture}
+}
+
+func (s *sseLineWriter) Write(p []byte) (int, error) {
+	s.buf = append(s.buf, p...)
+	for {
+		i := -1
+		for j, b := range s.buf {
+			if b == '\n' {
+				i = j
+				break
+			}
+		}
+		if i < 0 {
+			break
+		}
+		line := string(s.buf[:i])
+		s.buf = s.buf[i+1:]
+		s.emit(line)
+	}
+	return len(p), nil
+}
+
+func (s *sseLineWriter) flush() {
+	if len(s.buf) == 0 {
+		return
+	}
+	line := string(s.buf)
+	s.buf = s.buf[:0]
+	s.emit(line)
+}
+
+func (s *sseLineWriter) emit(line string) {
+	s.mu.Lock()
+	sseWriteJSON(s.w, s.flusher, s.stream, map[string]string{"line": line})
+	s.mu.Unlock()
+	if s.capture != nil {
+		s.capture(s.stream, line)
+	}
+}
+
+func sseWrite(w http.ResponseWriter, f http.Flusher, event, data string) {
+	if event != "" {
+		fmt.Fprintf(w, "event: %s\n", event)
+	}
+	for _, line := range strings.Split(data, "\n") {
+		fmt.Fprintf(w, "data: %s\n", line)
+	}
+	fmt.Fprint(w, "\n")
+	f.Flush()
+}
+
+func sseWriteJSON(w http.ResponseWriter, f http.Flusher, event string, payload any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	if event != "" {
+		fmt.Fprintf(w, "event: %s\n", event)
+	}
+	fmt.Fprintf(w, "data: %s\n\n", b)
+	f.Flush()
 }
 
 func (d *deps) renderSlide(w http.ResponseWriter, r *http.Request) {

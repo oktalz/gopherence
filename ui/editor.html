@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>slides — editor</title>
 <link rel="stylesheet" href="/static/editor.css">
-<link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism-tomorrow.min.css">
+<link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
@@ -43,6 +43,7 @@
           <button data-add="code">Code</button>
           <button data-add="embed">Embed</button>
           <button data-add="url">URL</button>
+          <button data-add="terminal">Terminal</button>
         </div>
       </div>
       <div class="align-bar" id="align-bar">
@@ -54,6 +55,8 @@
         <button data-align="bottom" title="Align bottom">⇣</button>
         <button data-align="dist-h" title="Distribute horizontally">⇿</button>
         <button data-align="dist-v" title="Distribute vertically">⇳</button>
+        <button id="btn-group" title="Group (Ctrl/Cmd+G)">⌗</button>
+        <button id="btn-ungroup" title="Ungroup (Ctrl/Cmd+Shift+G)">⌹</button>
       </div>
     </div>
     <div class="canvas-stage">
@@ -130,6 +133,7 @@
   </div>
 </div>
 
+<script src="/static/auth.js"></script>
 <script src="/static/editor.js"></script>
 </body>
 </html>

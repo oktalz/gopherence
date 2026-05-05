@@ -4,10 +4,11 @@
 <meta charset="utf-8">
 <title>slides</title>
 <link rel="stylesheet" href="/static/viewer.css">
-<link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism-tomorrow.min.css">
+<link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
+<script src="/static/auth.js"></script>
 <style>
   .slide-num {
     position: fixed;
@@ -82,6 +83,21 @@ if (notesMode) {
   document.getElementById('notes-link').href = location.pathname;
 }
 
+// Page-load reset: in view mode, every fresh page load (including refresh) starts
+// from a clean slate — drop every saved terminal run. Print mode (a separate
+// page) is unaffected and still reads whatever the viewer last wrote in another
+// tab/session.
+(function clearTerminalsOnLoad() {
+  try {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('terminal:')) keys.push(k);
+    }
+    keys.forEach(k => localStorage.removeItem(k));
+  } catch {}
+})();
+
 function fitScale() {
   if (!deck) return;
   const cw = deck.canvas.width, ch = deck.canvas.height;
@@ -100,12 +116,16 @@ function fitScale() {
 }
 
 async function loadDeck() {
+  // Open the cross-client event stream once. Used to live-refresh terminal
+  // output when another viewer/editor on the same deck runs a command.
+  ensureTerminalEvents();
   deck = await fetch('/api/deck').then(r => r.json());
   slideIDs = deck.slides || [];
 
   const themeLink = document.getElementById('prism-theme-link');
   if (themeLink) {
-    const codeTheme = deck.theme?.codeTheme || 'prism-tomorrow';
+    // Match the editor's default: unset codeTheme means the light Prism theme.
+    const codeTheme = deck.theme?.codeTheme || 'prism';
     themeLink.href = '/static/prism/' + codeTheme + '.min.css';
   }
 
@@ -132,12 +152,385 @@ function parseHashIndex() {
 
 function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
 
+// ---------- Terminal output persistence (localStorage) ----------
+//
+// Per-terminal last-run output is keyed by slide+element id and replayed when
+// the slide is shown again or when the print page renders. This is a local
+// best-effort cache only: it lives in the browser, not in the deck JSON.
+
+function termStorageKey(slideID, elID) {
+  return 'terminal:' + slideID + ':' + elID;
+}
+
+function termSaveOutput(slideID, elID, lines, exitCode) {
+  if (!slideID || !elID) return;
+  // Cap each terminal's stored output so a runaway command can't fill the quota.
+  const MAX_BYTES = 64 * 1024;
+  let trimmed = lines;
+  let total = 0;
+  for (let i = 0; i < trimmed.length; i++) total += (trimmed[i].text || '').length + 16;
+  if (total > MAX_BYTES) {
+    // Drop oldest until under cap.
+    while (trimmed.length > 1 && total > MAX_BYTES) {
+      total -= (trimmed[0].text || '').length + 16;
+      trimmed = trimmed.slice(1);
+    }
+    trimmed = [{ stream: 'stderr', text: '[…earlier output truncated…]' }, ...trimmed];
+  }
+  const payload = JSON.stringify({ lines: trimmed, exit: exitCode, ts: Date.now() });
+  try {
+    localStorage.setItem(termStorageKey(slideID, elID), payload);
+  } catch (e) {
+    // Quota exceeded — drop the oldest entries from any terminal storage.
+    try {
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('terminal:')) keys.push(k);
+      }
+      // Sort by ts ascending, drop oldest half.
+      const entries = keys.map(k => {
+        try { return [k, JSON.parse(localStorage.getItem(k)).ts || 0]; } catch { return [k, 0]; }
+      }).sort((a, b) => a[1] - b[1]);
+      for (let i = 0; i < Math.ceil(entries.length / 2); i++) {
+        localStorage.removeItem(entries[i][0]);
+      }
+      localStorage.setItem(termStorageKey(slideID, elID), payload);
+    } catch {}
+  }
+}
+
+function termLoadOutput(slideID, elID) {
+  if (!slideID || !elID) return null;
+  try {
+    const raw = localStorage.getItem(termStorageKey(slideID, elID));
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch { return null; }
+}
+
+// Render a saved run (from server cache or localStorage fallback) into the
+// box's .el-terminal-out node.
+function paintTerminalOutput(box, saved, opts) {
+  const out = box.querySelector('.el-terminal-out');
+  if (!out || !saved || !Array.isArray(saved.lines)) return;
+  out.textContent = '';
+  for (const ln of saved.lines) {
+    const d = document.createElement('div');
+    if (ln.stream === 'stderr') d.style.color = '#ff8888';
+    if (ln.stream === 'status') {
+      d.style.color = ln.color || '#bbb';
+      d.style.opacity = '.85';
+    }
+    d.textContent = ln.text || '';
+    out.appendChild(d);
+  }
+  if (opts && opts.showExit && typeof saved.exit === 'number') {
+    const d = document.createElement('div');
+    d.style.color = saved.exit === 0 ? '#88ff88' : '#ff8888';
+    d.style.opacity = '.85';
+    d.textContent = `[exit ${saved.exit}]`;
+    out.appendChild(d);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+// Fetch the latest run from the server (source of truth) and render it into
+// the box. Falls back to localStorage on miss.
+async function replayTerminalOutput(box, opts) {
+  const slideID = box.closest('.slide-canvas')?.dataset.slideId || '';
+  const elID = box.dataset.elId || '';
+  if (!slideID || !elID) return;
+  try {
+    const resp = await fetch(
+      '/api/terminal/output?slide=' + encodeURIComponent(slideID) +
+      '&el=' + encodeURIComponent(elID));
+    if (resp.ok) {
+      const run = await resp.json();
+      paintTerminalOutput(box, run, opts);
+      // Cache locally too so print works offline / in another tab.
+      termSaveOutput(slideID, elID, run.lines || [], run.exit);
+      return;
+    }
+  } catch {}
+  // Fallback: localStorage (e.g. server cache wiped on restart).
+  const saved = termLoadOutput(slideID, elID);
+  if (saved) paintTerminalOutput(box, saved, opts);
+}
+
+// Subscribe once to the server's terminal-event SSE stream. On each event,
+// find any matching terminal currently on screen and refresh its output.
+let terminalEventSource = null;
+function ensureTerminalEvents() {
+  if (terminalEventSource) return;
+  try {
+    terminalEventSource = new EventSource('/api/terminal/events');
+    terminalEventSource.addEventListener('run', e => {
+      let payload = null;
+      try { payload = JSON.parse(e.data); } catch { return; }
+      if (!payload || !payload.slideId || !payload.elId) return;
+      const sel = '.slide-canvas[data-slide-id="' + CSS.escape(payload.slideId) +
+                  '"] .el-terminal-box[data-el-id="' + CSS.escape(payload.elId) + '"]';
+      document.querySelectorAll(sel).forEach(box => {
+        const showExit = box.dataset.showExit === '1';
+        replayTerminalOutput(box, { showExit });
+      });
+    });
+    terminalEventSource.onerror = () => {
+      // Browser auto-reconnects; nothing to do here.
+    };
+  } catch {}
+}
+
+// Editable code: <pre> is shown by default with full Prism highlighting. When
+// the user clicks the <pre>, we swap to a <textarea> so they can edit. On blur
+// (or after a typing pause), we re-highlight from the textarea's value and
+// swap the <pre> back into view.
+function wireEditableCodes(root) {
+  root.querySelectorAll('.el-code[data-editable="1"]').forEach(node => {
+    const pre = node.querySelector('pre');
+    const codeEl = node.querySelector('pre code');
+    const ta = node.querySelector('textarea.el-code-edit');
+    if (!pre || !codeEl || !ta || node.dataset.wired) return;
+    node.dataset.wired = '1';
+
+    const showPre = () => {
+      codeEl.textContent = ta.value;
+      if (window.Prism) Prism.highlightElement(codeEl);
+      ta.style.display = 'none';
+      pre.style.display = '';
+    };
+    const showTA = () => {
+      ta.value = codeEl.textContent;
+      pre.style.display = 'none';
+      ta.style.display = '';
+      ta.focus();
+    };
+
+    pre.addEventListener('click', showTA);
+    ta.addEventListener('blur', showPre);
+    ta.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        ta.blur();
+      }
+    });
+  });
+}
+
+// Look up a code element by data-code-name within the currently-rendered slide.
+// Returns its current source (textarea value or text content) and metadata.
+function findCodeByName(name) {
+  if (!name) return null;
+  const node = document.querySelector('.el-code[data-code-name="' + CSS.escape(name) + '"]');
+  if (!node) return null;
+  const ta = node.querySelector('textarea.el-code-edit');
+  const codeEl = node.querySelector('code');
+  const source = ta ? ta.value : (codeEl ? codeEl.textContent : '');
+  return {
+    node,
+    source,
+    file:      node.dataset.file || '',
+    startLine: parseInt(node.dataset.startLine || '0', 10) || 0,
+    lines:     parseInt(node.dataset.lines || '0', 10) || 0,
+    dynamic:   node.dataset.dynamic === '1',
+  };
+}
+
+function wireTerminals(root) {
+  const boxes = root.querySelectorAll('.el-terminal-box');
+  boxes.forEach(box => {
+    if (box.dataset.wired) return;
+    box.dataset.wired = '1';
+    const cmd = box.dataset.cmd || '';
+    const cwd = box.dataset.cwd || '';
+    const useCode = box.dataset.useCode || '';
+    const targetFileOverride = box.dataset.targetFile || '';
+    const showExit = box.dataset.showExit === '1';
+    const slideID = box.closest('.slide-canvas')?.dataset.slideId || '';
+    const elID = box.dataset.elId || '';
+    const out = box.querySelector('.el-terminal-out');
+
+    // Replay any previously-saved output as soon as the slide is shown so the
+    // user (and the print path) sees the last recorded run instead of an empty
+    // box. The user can press Run to overwrite it.
+    replayTerminalOutput(box, { showExit });
+
+    const runH = box.dataset.runH || 'right';
+    const btn = document.createElement('button');
+    btn.textContent = '▶ Run';
+    let posCss = '';
+    if (runH === 'left')        posCss = 'left:8px;';
+    else if (runH === 'center') posCss = 'left:50%;transform:translateX(-50%);';
+    else                        posCss = 'right:8px;';
+    btn.style.cssText = 'position:absolute;top:8px;z-index:2;' + posCss +
+      'background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:4px 10px;border-radius:3px;cursor:pointer;opacity:.9;';
+    if (box.dataset.runFontFamily) btn.style.fontFamily = box.dataset.runFontFamily;
+    if (box.dataset.runFontSize)   btn.style.fontSize   = box.dataset.runFontSize;
+    (box.parentElement || box).appendChild(btn);
+
+    let running = false;
+    let abortCtrl = null;
+
+    const writeStatus = (text, color) => {
+      const d = document.createElement('div');
+      d.style.color = color || '#bbb';
+      d.style.opacity = '.85';
+      d.textContent = text;
+      out.appendChild(d);
+      box.scrollTop = box.scrollHeight;
+      recordLine('status', text, color || '#bbb');
+    };
+
+    const restore = async (path) => {
+      if (!path) return;
+      try {
+        await SlidesAuth.authedFetch('/api/code/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path }),
+        });
+      } catch {}
+    };
+
+    let runLines = [];
+    const recordLine = (stream, text, color) => {
+      const entry = { stream, text };
+      if (color) entry.color = color;
+      runLines.push(entry);
+    };
+
+    const run = async () => {
+      if (running) {
+        if (abortCtrl) abortCtrl.abort();
+        return;
+      }
+      running = true;
+      btn.textContent = '■ Stop';
+      out.textContent = '';
+      runLines = [];
+
+      // Optional pre-step: splice the current source of a named code element
+      // into a file. Determine target path + line range.
+      let splicePath = '';
+      if (useCode) {
+        const code = findCodeByName(useCode);
+        if (!code) {
+          writeStatus(`[splice] code element "${useCode}" not found on this slide`, '#ff8888');
+          running = false;
+          btn.textContent = '▶ Run';
+          return;
+        }
+        splicePath = targetFileOverride || (code.dynamic ? code.file : '');
+        if (!splicePath) {
+          writeStatus('[splice] no target file (set "Target file" or use a dynamic code element)', '#ff8888');
+          running = false;
+          btn.textContent = '▶ Run';
+          return;
+        }
+        const body = {
+          path: splicePath,
+          content: code.source,
+          startLine: code.dynamic ? (code.startLine || 0) : 0,
+          lines:     code.dynamic ? (code.lines || 0) : 0,
+        };
+        try {
+          const r = await SlidesAuth.authedFetch('/api/code/splice', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          if (!r.ok) throw new Error(await r.text());
+        } catch (e) {
+          writeStatus('[splice] failed: ' + e.message, '#ff8888');
+          running = false;
+          btn.textContent = '▶ Run';
+          return;
+        }
+      }
+
+      const finish = async (label, color, exitCode) => {
+        if (splicePath) await restore(splicePath);
+        if (label) writeStatus(label, color);
+        // Persist the run so it can be replayed on next visit / on print.
+        termSaveOutput(slideID, elID, runLines, exitCode);
+        running = false;
+        btn.textContent = '▶ Run';
+      };
+
+      abortCtrl = streamRun(cmd, cwd, { slideID, elID }, {
+        onLine: (line, stream) => {
+          const d = document.createElement('div');
+          if (stream === 'stderr') d.style.color = '#ff8888';
+          d.textContent = line;
+          out.appendChild(d);
+          box.scrollTop = box.scrollHeight;
+          recordLine(stream, line);
+        },
+        onDone: code => {
+          if (showExit) finish(`[exit ${code}]`, code === 0 ? '#88ff88' : '#ff8888', code);
+          else finish('', null, code);
+        },
+        onError: err => { finish('[error] ' + err, '#ff8888', -1); },
+      });
+    };
+    btn.onclick = run;
+    if (box.dataset.autorun === '1') run();
+  });
+}
+
+function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
+  const ctrl = new AbortController();
+  SlidesAuth.authedFetch('/api/terminal/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      command, cwd: cwd || '',
+      slideId: (ids && ids.slideID) || '',
+      elId:    (ids && ids.elID) || '',
+    }),
+    signal: ctrl.signal,
+  }).then(async resp => {
+    if (!resp.ok) { onError && onError('HTTP ' + resp.status); return; }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '', event = '', dataLines = [];
+    const flush = () => {
+      if (!dataLines.length && !event) { event = ''; dataLines = []; return; }
+      const data = dataLines.join('\n');
+      let payload = null;
+      try { payload = JSON.parse(data); } catch {}
+      if (event === 'done') onDone && onDone(payload && typeof payload.code === 'number' ? payload.code : -1);
+      else if (event === 'error') onError && onError(data);
+      else if ((event === 'stdout' || event === 'stderr') && payload && typeof payload.line === 'string') onLine && onLine(payload.line, event);
+      event = ''; dataLines = [];
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).replace(/\r$/, '');
+        buf = buf.slice(nl + 1);
+        if (line === '') { flush(); continue; }
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+      }
+    }
+    flush();
+  }).catch(err => { if (err.name !== 'AbortError') onError && onError(err.message || String(err)); });
+  return ctrl;
+}
+
 async function showCurrent() {
   if (slideIDs.length === 0) return;
   const id = slideIDs[cur];
   const html = await fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text());
   scaler.innerHTML = html;
   if (window.Prism) Prism.highlightAllUnder(scaler);
+  wireEditableCodes(scaler);
+  wireTerminals(scaler);
   counter.textContent = (cur + 1) + ' / ' + slideIDs.length;
   if (deck.showSlideNumbers) {
     slideNum.hidden = false;
@@ -196,7 +589,16 @@ window.addEventListener('wheel', e => {
   }
 });
 
+function isEditableTarget(el) {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  return false;
+}
+
 window.addEventListener('keydown', e => {
+  if (isEditableTarget(e.target)) return;
   if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') go(1);
   else if (e.key === 'ArrowLeft' || e.key === 'PageUp') go(-1);
   else if (e.key === 'Home') { cur = 0; showCurrent(); }

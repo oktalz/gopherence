@@ -39,12 +39,14 @@ html, body {
   white-space: pre-wrap;
 }
 
+/* Match the editor: leave background/color to the Prism theme stylesheet
+ * (or to the per-element c.background override applied inline by the
+ * server renderer). Hard-coding a default here would diverge from the
+ * editor and from print. */
 .el-code pre {
   margin: 0;
   width: 100%;
   height: 100%;
-  background: #1e1e1e;
-  color: #f0f0f0;
   padding: 16px;
   box-sizing: border-box;
   overflow: auto;
