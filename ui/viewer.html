@@ -77,6 +77,13 @@ const notesMode = new URLSearchParams(location.search).has('notes');
 let deck = null;
 let slideIDs = [];
 let cur = 0;
+// Presenter mode: when the local user is authenticated (or the server runs
+// with --no-admin), every navigation here is broadcast so other connected
+// viewers follow along. Read-only viewers stay silent and just listen.
+let canPresent = false;
+// Set while applying a remote navigation, so showCurrent doesn't echo it back.
+let applyingRemoteGoto = false;
+let lastRemoteTs = 0;
 
 if (notesMode) {
   document.body.classList.add('notes-mode');
@@ -121,6 +128,17 @@ async function loadDeck() {
   // Open the cross-client event stream once. Used to live-refresh terminal
   // output when another viewer/editor on the same deck runs a command.
   ensureTerminalEvents();
+  ensureSlideEvents();
+  ensureDeckEvents();
+  // Decide whether this viewer can drive the deck for everyone else. A
+  // present token in sessionStorage is the usual case; --no-admin servers
+  // report it via /api/passcode/status and let everybody present.
+  try {
+    const status = await fetch('/api/passcode/status').then(r => r.json());
+    canPresent = !!status.noAdmin || !!SlidesAuth.getToken();
+  } catch {
+    canPresent = !!SlidesAuth.getToken();
+  }
   deck = await fetch('/api/deck').then(r => r.json());
   slideIDs = deck.slides || [];
 
@@ -258,6 +276,81 @@ async function replayTerminalOutput(box, opts) {
   // Fallback: localStorage (e.g. server cache wiped on restart).
   const saved = termLoadOutput(slideID, elID);
   if (saved) paintTerminalOutput(box, saved, opts);
+}
+
+// Subscribe once to deck-mutation events. When the editor (or another
+// authed tab) creates/updates/deletes/reorders a slide, refetch the deck
+// and re-render the current slide. Coalesce bursts so a multi-event
+// commit (e.g. delete + putDeck) only triggers one refresh.
+let deckEventSource = null;
+let deckRefreshTimer = null;
+function ensureDeckEvents() {
+  if (deckEventSource) return;
+  try {
+    deckEventSource = new EventSource('/api/deck/events');
+    deckEventSource.addEventListener('deck', () => {
+      if (deckRefreshTimer) return;
+      deckRefreshTimer = setTimeout(() => {
+        deckRefreshTimer = null;
+        refreshDeckFromRemote();
+      }, 150);
+    });
+    deckEventSource.onerror = () => { /* browser auto-reconnects */ };
+  } catch {}
+}
+
+async function refreshDeckFromRemote() {
+  try {
+    const fresh = await fetch('/api/deck').then(r => r.json());
+    deck = fresh;
+    slideIDs = deck.slides || [];
+    if (slideIDs.length === 0) {
+      empty.style.display = 'flex';
+      counter.textContent = '0 / 0';
+      scaler.innerHTML = '';
+      return;
+    }
+    empty.style.display = 'none';
+    cur = clamp(cur, 0, slideIDs.length - 1);
+    fitScale();
+    applyingRemoteGoto = true;
+    try { await showCurrent(); } finally { applyingRemoteGoto = false; }
+  } catch {}
+}
+
+// Subscribe once to the server's slide-navigation SSE stream. When another
+// presenter moves to a slide, follow them — but suppress the echo so we
+// don't re-broadcast our own remote-driven move.
+let slideEventSource = null;
+function ensureSlideEvents() {
+  if (slideEventSource) return;
+  try {
+    slideEventSource = new EventSource('/api/slide/events');
+    slideEventSource.addEventListener('goto', e => {
+      let payload = null;
+      try { payload = JSON.parse(e.data); } catch { return; }
+      if (!payload || typeof payload.index !== 'number') return;
+      if (payload.ts && payload.ts <= lastRemoteTs) return;
+      lastRemoteTs = payload.ts || 0;
+      const target = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
+      if (target === cur) return;
+      cur = target;
+      applyingRemoteGoto = true;
+      showCurrent().finally(() => { applyingRemoteGoto = false; });
+    });
+    slideEventSource.onerror = () => { /* browser auto-reconnects */ };
+  } catch {}
+}
+
+async function broadcastGoto(index) {
+  if (!canPresent || applyingRemoteGoto) return;
+  try {
+    await SlidesAuth.authedFetch('/api/slide/goto', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index }),
+    });
+  } catch {}
 }
 
 // Subscribe once to the server's terminal-event SSE stream. On each event,
@@ -579,6 +672,7 @@ async function showCurrent() {
     notesBody.textContent = slide.notes || '(no notes)';
   }
   history.replaceState(null, '', '#' + (cur + 1) + (notesMode ? '?notes' : ''));
+  if (!applyingRemoteGoto) broadcastGoto(cur);
 }
 
 function go(delta) {

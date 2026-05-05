@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -36,6 +37,11 @@ type Options struct {
 type deps struct {
 	st *store.Store
 
+	// shutdownCtx is cancelled when the server starts shutting down.
+	// SSE handlers listen to this to exit immediately.
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+
 	// noAdmin mirrors Options.NoAdmin; checked by the auth middleware.
 	noAdmin bool
 
@@ -62,6 +68,19 @@ type deps struct {
 	// consumers rather than stalling the writer).
 	subMu       sync.Mutex
 	subscribers map[chan TerminalEvent]struct{}
+
+	// SSE subscribers for slide-navigation events. An admin moving to a new
+	// slide in the viewer pushes a SlideEvent that every connected viewer
+	// follows, so a presenter can drive every audience tab from one place.
+	slideSubMu sync.Mutex
+	slideSubs  map[chan SlideEvent]struct{}
+
+	// SSE subscribers for deck-mutation events. Editors and viewers listen so
+	// that any create/update/delete/reorder triggers a refresh in every other
+	// open tab. The originating tab passes its X-Slides-Origin header through
+	// in DeckEvent.Origin so it can suppress its own echo.
+	deckSubMu sync.Mutex
+	deckSubs  map[chan DeckEvent]struct{}
 }
 
 type authToken struct {
@@ -89,14 +108,34 @@ type TerminalEvent struct {
 	Ts      int64  `json:"ts"`
 }
 
-func Register(mux *http.ServeMux, st *store.Store, opts Options) {
+type SlideEvent struct {
+	Index int   `json:"index"`
+	Ts    int64 `json:"ts"`
+}
+
+// DeckEvent describes a deck-level mutation (slide CRUD or deck-meta change)
+// so other tabs can refresh. Origin is the X-Slides-Origin header from the
+// originating request and lets a tab suppress echoes of its own writes.
+type DeckEvent struct {
+	Kind    string `json:"kind"` // slide-create | slide-update | slide-delete | slide-order | deck
+	SlideID string `json:"slideId,omitempty"`
+	Origin  string `json:"origin,omitempty"`
+	Ts      int64  `json:"ts"`
+}
+
+func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
+	ctx, cancel := context.WithCancel(context.Background())
 	d := &deps{
-		st:          st,
-		noAdmin:     opts.NoAdmin,
-		snapshots:   map[string][]byte{},
-		tokens:      map[string]authToken{},
-		runs:        map[string]TerminalRun{},
-		subscribers: map[chan TerminalEvent]struct{}{},
+		st:             st,
+		shutdownCtx:    ctx,
+		shutdownCancel: cancel,
+		noAdmin:        opts.NoAdmin,
+		snapshots:      map[string][]byte{},
+		tokens:         map[string]authToken{},
+		runs:           map[string]TerminalRun{},
+		subscribers:    map[chan TerminalEvent]struct{}{},
+		slideSubs:      map[chan SlideEvent]struct{}{},
+		deckSubs:       map[chan DeckEvent]struct{}{},
 	}
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -107,7 +146,8 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) {
 	mux.HandleFunc("GET /{$}", d.serveViewer)
 	mux.HandleFunc("GET /view", d.serveViewer)
 	mux.HandleFunc("GET /print", d.servePrint)
-	mux.HandleFunc("GET /editor", d.serveEditor)
+	mux.HandleFunc("GET /login", d.serveLogin)
+	mux.HandleFunc("GET /editor", d.auth(d.serveEditor))
 
 	mux.HandleFunc("GET /assets/", d.serveAsset)
 	mux.HandleFunc("GET /static/", ui.ServeStatic)
@@ -127,6 +167,8 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) {
 	mux.HandleFunc("GET /api/file", d.readFile)
 	mux.HandleFunc("GET /api/terminal/output", d.getTerminalOutput)
 	mux.HandleFunc("GET /api/terminal/events", d.terminalEvents)
+	mux.HandleFunc("GET /api/slide/events", d.slideEvents)
+	mux.HandleFunc("GET /api/deck/events", d.deckEvents)
 
 	// Gated endpoints — anything that writes to disk, runs code, or executes
 	// shell commands. Wrapped in d.auth which checks Authorization: Bearer.
@@ -141,9 +183,34 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) {
 	mux.HandleFunc("POST /api/asset/rename", d.auth(d.renameAsset))
 	mux.HandleFunc("POST /api/asset/folder", d.auth(d.createFolder))
 	mux.HandleFunc("POST /api/terminal/run", d.auth(d.runTerminal))
+	mux.HandleFunc("POST /api/slide/goto", d.auth(d.gotoSlide))
 	mux.HandleFunc("POST /api/code/save", d.auth(d.saveCode))
 	mux.HandleFunc("POST /api/code/splice", d.auth(d.spliceCode))
 	mux.HandleFunc("POST /api/code/restore", d.auth(d.restoreCode))
+
+	return d.Shutdown
+}
+
+func (d *deps) Shutdown() {
+	d.shutdownCancel()
+	d.subMu.Lock()
+	for ch := range d.subscribers {
+		close(ch)
+		delete(d.subscribers, ch)
+	}
+	d.subMu.Unlock()
+	d.slideSubMu.Lock()
+	for ch := range d.slideSubs {
+		close(ch)
+		delete(d.slideSubs, ch)
+	}
+	d.slideSubMu.Unlock()
+	d.deckSubMu.Lock()
+	for ch := range d.deckSubs {
+		close(ch)
+		delete(d.deckSubs, ch)
+	}
+	d.deckSubMu.Unlock()
 }
 
 // auth wraps a handler so it requires a valid bearer token issued by
@@ -164,16 +231,31 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !set {
-			http.Error(w, "passcode not configured", http.StatusUnauthorized)
-			return
+			// Even if not set, redirect /editor to /login so the user can
+			// perform the initial "set passcode" flow there.
+			if r.URL.Path == "/editor" {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				return
+			}
 		}
+		token := ""
 		hdr := r.Header.Get("Authorization")
 		const pfx = "Bearer "
-		if !strings.HasPrefix(hdr, pfx) {
-			http.Error(w, "missing bearer token", http.StatusUnauthorized)
+		if strings.HasPrefix(hdr, pfx) {
+			token = strings.TrimPrefix(hdr, pfx)
+		} else if c, err := r.Cookie("slides_token"); err == nil {
+			token = c.Value
+		}
+
+		if token == "" {
+			if r.URL.Path == "/editor" {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				return
+			}
+			http.Error(w, "missing or invalid token", http.StatusUnauthorized)
 			return
 		}
-		token := strings.TrimPrefix(hdr, pfx)
+
 		d.authMu.RLock()
 		entry, ok := d.tokens[token]
 		d.authMu.RUnlock()
@@ -182,6 +264,10 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 				d.authMu.Lock()
 				delete(d.tokens, token)
 				d.authMu.Unlock()
+			}
+			if r.URL.Path == "/editor" {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				return
 			}
 			http.Error(w, "invalid or expired token", http.StatusUnauthorized)
 			return
@@ -243,6 +329,14 @@ func (d *deps) passcodeSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := d.issueToken(req.Username)
+	http.SetCookie(w, &http.Cookie{
+		Name:     "slides_token",
+		Value:    tok,
+		Path:     "/",
+		Expires:  time.Now().Add(12 * time.Hour),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
 	writeJSON(w, map[string]string{"token": tok, "username": req.Username})
 }
 
@@ -280,6 +374,14 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("auth: passcode accepted for user=%q (stored=%q)", username, p.Username)
 	tok := d.issueToken(username)
+	http.SetCookie(w, &http.Cookie{
+		Name:     "slides_token",
+		Value:    tok,
+		Path:     "/",
+		Expires:  time.Now().Add(12 * time.Hour),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
 	writeJSON(w, map[string]string{"token": tok, "username": username})
 }
 
@@ -291,6 +393,11 @@ func (d *deps) issueToken(username string) string {
 	d.tokens[tok] = authToken{username: username, expires: time.Now().Add(12 * time.Hour)}
 	d.authMu.Unlock()
 	return tok
+}
+
+func (d *deps) serveLogin(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(ui.Login)
 }
 
 func (d *deps) serveEditor(w http.ResponseWriter, _ *http.Request) {
@@ -398,6 +505,7 @@ func (d *deps) putDeck(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	d.notifyDeck(r, "deck", "")
 	writeJSON(w, deck)
 }
 
@@ -446,6 +554,7 @@ func (d *deps) createSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	d.notifyDeck(r, "slide-create", sl.ID)
 	writeJSON(w, sl)
 }
 
@@ -471,6 +580,7 @@ func (d *deps) putSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	d.notifyDeck(r, "slide-update", id)
 	writeJSON(w, sl)
 }
 
@@ -496,6 +606,7 @@ func (d *deps) deleteSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	d.notifyDeck(r, "slide-delete", id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -535,6 +646,7 @@ func (d *deps) duplicateSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	d.notifyDeck(r, "slide-create", src.ID)
 	writeJSON(w, src)
 }
 
@@ -577,6 +689,7 @@ func (d *deps) moveSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	d.notifyDeck(r, "slide-order", req.ID)
 	writeJSON(w, deck)
 }
 
@@ -1126,7 +1239,17 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	exitCode := 0
-	if err := runner.Run(r.Context(), prog); err != nil {
+	runCtx, stop := context.WithCancel(r.Context())
+	defer stop()
+	go func() {
+		select {
+		case <-d.shutdownCtx.Done():
+			stop()
+		case <-runCtx.Done():
+		}
+	}()
+
+	if err := runner.Run(runCtx, prog); err != nil {
 		var status interp.ExitStatus
 		if errors.As(err, &status) {
 			exitCode = int(status)
@@ -1231,12 +1354,168 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-d.shutdownCtx.Done():
+			return
 		case <-ticker.C:
 			fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			b, _ := json.Marshal(ev)
 			fmt.Fprintf(w, "event: run\ndata: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+}
+
+// gotoSlide accepts a {"index": n} body from an authenticated viewer and
+// fans the navigation out to every connected viewer through slideEvents,
+// so a presenter driving one tab moves every audience tab in lockstep.
+func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Index int `json:"index"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if req.Index < 0 {
+		http.Error(w, "negative index", http.StatusBadRequest)
+		return
+	}
+	d.broadcastSlide(SlideEvent{Index: req.Index, Ts: time.Now().UnixMilli()})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (d *deps) broadcastSlide(ev SlideEvent) {
+	d.slideSubMu.Lock()
+	defer d.slideSubMu.Unlock()
+	for ch := range d.slideSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+// slideEvents is an SSE stream of slide-navigation pings. Public read endpoint
+// — any viewer (admin or not) follows whichever index was last broadcast.
+func (d *deps) slideEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch := make(chan SlideEvent, 16)
+	d.slideSubMu.Lock()
+	d.slideSubs[ch] = struct{}{}
+	d.slideSubMu.Unlock()
+	defer func() {
+		d.slideSubMu.Lock()
+		delete(d.slideSubs, ch)
+		d.slideSubMu.Unlock()
+	}()
+
+	fmt.Fprintf(w, ": connected\n\n")
+	flusher.Flush()
+
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-d.shutdownCtx.Done():
+			return
+		case <-ticker.C:
+			fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "event: goto\ndata: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+}
+
+// notifyDeck broadcasts a deck-mutation ping to every subscriber. Origin is
+// taken from the X-Slides-Origin header so the originating tab can suppress
+// its own echo.
+func (d *deps) notifyDeck(r *http.Request, kind, slideID string) {
+	d.broadcastDeck(DeckEvent{
+		Kind:    kind,
+		SlideID: slideID,
+		Origin:  r.Header.Get("X-Slides-Origin"),
+		Ts:      time.Now().UnixMilli(),
+	})
+}
+
+func (d *deps) broadcastDeck(ev DeckEvent) {
+	d.deckSubMu.Lock()
+	defer d.deckSubMu.Unlock()
+	for ch := range d.deckSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+// deckEvents is an SSE stream of deck-mutation pings. Public read endpoint —
+// every viewer/editor follows along.
+func (d *deps) deckEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch := make(chan DeckEvent, 32)
+	d.deckSubMu.Lock()
+	d.deckSubs[ch] = struct{}{}
+	d.deckSubMu.Unlock()
+	defer func() {
+		d.deckSubMu.Lock()
+		delete(d.deckSubs, ch)
+		d.deckSubMu.Unlock()
+	}()
+
+	fmt.Fprintf(w, ": connected\n\n")
+	flusher.Flush()
+
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-d.shutdownCtx.Done():
+			return
+		case <-ticker.C:
+			fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "event: deck\ndata: %s\n\n", b)
 			flusher.Flush()
 		}
 	}

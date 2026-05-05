@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>slides — login</title>
+<style>
+  body {
+    margin: 0;
+    padding: 0;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #1e1e1e;
+    color: #ddd;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .card {
+    background: #252526;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 32px;
+    width: 360px;
+    box-shadow: 0 10px 40px rgba(0,0,0,0.5);
+  }
+  h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+  p { margin: 0 0 24px; font-size: 13px; color: #888; }
+  label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: #888; margin-bottom: 4px; }
+  input {
+    width: 100%;
+    box-sizing: border-box;
+    background: #111;
+    color: #eee;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 10px;
+    font: inherit;
+    font-size: 14px;
+    margin-bottom: 16px;
+  }
+  input:focus { border-color: #007acc; outline: none; }
+  button {
+    width: 100%;
+    background: #007acc;
+    color: #fff;
+    border: 1px solid #007acc;
+    border-radius: 4px;
+    padding: 10px;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { background: #0062a3; }
+  #err { color: #ff8080; font-size: 13px; margin-top: 12px; min-height: 18px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title">Unlock Deck</h1>
+  <p id="sub">This deck requires a passcode to access the editor.</p>
+  
+  <label for="user">Username</label>
+  <input type="text" id="user" placeholder="Any username (for audit)">
+  
+  <label for="pass">Passcode</label>
+  <input type="password" id="pass" placeholder="••••••••">
+
+  <div id="pass2-row" style="display:none">
+    <label for="pass2">Confirm Passcode</label>
+    <input type="password" id="pass2" placeholder="••••••••">
+  </div>
+
+  <button id="btn">Sign In</button>
+  <div id="err"></div>
+</div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  let isSetMode = false;
+
+  async function boot() {
+    const status = await fetch('/api/passcode/status').then(r => r.json());
+    if (status.noAdmin) {
+      location.href = '/editor';
+      return;
+    }
+    if (!status.set) {
+      isSetMode = true;
+      $('title').textContent = 'Set Passcode';
+      $('sub').textContent = 'No passcode is configured yet. Set one now to protect the editor.';
+      $('pass2-row').style.display = 'block';
+      $('btn').textContent = 'Create Passcode';
+    }
+    if (status.username) $('user').value = status.username;
+    $('user').focus();
+  }
+
+  $('btn').onclick = async () => {
+    const username = $('user').value.trim();
+    const passcode = $('pass').value;
+    if (!username || !passcode) {
+      $('err').textContent = 'Username and passcode are required.';
+      return;
+    }
+
+    let url = '/api/passcode/verify';
+    let body = { username, passcode };
+
+    if (isSetMode) {
+      const p2 = $('pass2').value;
+      if (passcode.length < 4) { $('err').textContent = 'Passcode min 4 chars.'; return; }
+      if (passcode !== p2) { $('err').textContent = 'Passcodes do not match.'; return; }
+      url = '/api/passcode/set';
+    }
+
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (resp.ok) {
+        const j = await resp.json();
+        // The server sets the http-only cookie, but we also save the token
+        // to sessionStorage so authedFetch continues to work as expected.
+        sessionStorage.setItem('slides:authToken', j.token);
+        sessionStorage.setItem('slides:authUser', j.username);
+        location.href = '/editor';
+      } else {
+        $('err').textContent = await resp.text() || 'Unauthorized';
+      }
+    } catch (e) {
+      $('err').textContent = 'Network error.';
+    }
+  };
+
+  [$('user'), $('pass'), $('pass2')].forEach(inp => {
+    inp.onkeydown = e => { if (e.key === 'Enter') $('btn').click(); };
+  });
+
+  boot();
+</script>
+</body>
+</html>

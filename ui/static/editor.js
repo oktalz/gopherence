@@ -251,9 +251,20 @@ function renderAssetGrid() {
   }
 }
 
+// Per-tab origin ID, attached as X-Slides-Origin to every write so the
+// deck-events stream lets us suppress echoes of our own mutations.
+const SLIDES_ORIGIN = 'ed-' + Math.random().toString(36).slice(2, 10) +
+                       '-' + Date.now().toString(36);
+
 // Authed wrapper: every write/exec call goes through SlidesAuth.authedFetch so
-// the bearer token is added and the unlock dialog pops on 401.
-const af = (...args) => window.SlidesAuth ? SlidesAuth.authedFetch(...args) : fetch(...args);
+// the bearer token is added and the unlock dialog pops on 401. Also tags the
+// request with our origin id.
+const af = (input, init = {}) => {
+  const headers = new Headers(init.headers || {});
+  headers.set('X-Slides-Origin', SLIDES_ORIGIN);
+  const next = { ...init, headers };
+  return window.SlidesAuth ? SlidesAuth.authedFetch(input, next) : fetch(input, next);
+};
 const api = {
   file:        path     => fetch('/api/file?path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not found'); return r.text(); }),
   deck:        ()       => fetch('/api/deck').then(r => r.json()),
@@ -266,6 +277,68 @@ const api = {
   move:        (id, to) => af('/api/slide/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, to }) }).then(r => r.json()),
   render:      id       => fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text()),
 };
+
+// Listen for deck-mutation events from other tabs and refresh accordingly.
+// Echoes of our own writes (matching SLIDES_ORIGIN) are dropped; everything
+// else triggers a coalesced refresh so a multi-event commit (delete + putDeck)
+// only repaints once.
+let deckEventSource = null;
+let deckRefreshTimer = null;
+let pendingRemote = { rail: false, currentID: null };
+function ensureDeckEvents() {
+  if (deckEventSource) return;
+  try {
+    deckEventSource = new EventSource('/api/deck/events');
+    deckEventSource.addEventListener('deck', e => {
+      let payload = null;
+      try { payload = JSON.parse(e.data); } catch { return; }
+      if (!payload || payload.origin === SLIDES_ORIGIN) return;
+      pendingRemote.rail = true;
+      // If the slide currently being edited changed remotely, mark it for
+      // reload. Skip if the local copy is dirty — we'd rather keep the user's
+      // unsaved edits than clobber them with the remote version.
+      if (payload.slideId && state.currentID && payload.slideId === state.currentID) {
+        pendingRemote.currentID = state.currentID;
+      }
+      if (deckRefreshTimer) return;
+      deckRefreshTimer = setTimeout(() => {
+        deckRefreshTimer = null;
+        applyRemoteDeckChange();
+      }, 200);
+    });
+    deckEventSource.onerror = () => { /* browser auto-reconnects */ };
+  } catch {}
+}
+
+async function applyRemoteDeckChange() {
+  const wantRail = pendingRemote.rail;
+  const reloadID = pendingRemote.currentID;
+  pendingRemote = { rail: false, currentID: null };
+  if (!wantRail) return;
+  try {
+    const fresh = await api.deck();
+    state.deck = fresh;
+    state.slideIDs = fresh.slides || [];
+    // If the current slide was deleted remotely, fall back to the closest
+    // surviving slide (or clear if none remain).
+    if (state.currentID && !state.slideIDs.includes(state.currentID)) {
+      const next = state.slideIDs[0] || null;
+      state.currentID = next;
+      state.currentSlide = null;
+      if (next) await selectSlide(next);
+    } else if (reloadID && !state.dirty && reloadID === state.currentID) {
+      // Pull the updated slide content; preserves rail order independent of
+      // selection. Skip when the user has unsaved local edits.
+      state.currentSlide = await api.slide(reloadID);
+      resetHistoryToCurrent();
+      renderCanvas();
+      renderInspector();
+    }
+    await refreshThumbs();
+  } catch (e) {
+    console.warn('remote deck refresh failed', e);
+  }
+}
 
 // Stream a server-side command via SSE. Calls onLine(text, stream) for every
 // stdout/stderr line, onDone(exitCode) at end, onError(message) on transport
@@ -329,6 +402,7 @@ async function boot() {
   // Editor is gated: block boot until the user has unlocked. The dialog
   // detects whether to show "set" or "unlock" mode based on server state.
   if (window.SlidesAuth) await SlidesAuth.ensureToken();
+  ensureDeckEvents();
   state.deck = await api.deck();
   state.slideIDs = state.deck.slides || [];
   $('deck-title').value = state.deck.title || '';
