@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -83,6 +84,15 @@ type deps struct {
 	// in DeckEvent.Origin so it can suppress its own echo.
 	deckSubMu sync.Mutex
 	deckSubs  map[chan DeckEvent]struct{}
+
+	// Presence: which editor sessions are connected and what they're looking
+	// at. presStates is keyed by sessionId (per-tab); presSubs are SSE
+	// listeners that get every update. See presence.go.
+	presMu     sync.Mutex
+	presStates map[string]PresenceState
+
+	presSubMu sync.Mutex
+	presSubs  map[chan PresenceEvent]struct{}
 }
 
 type authToken struct {
@@ -140,6 +150,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		slideSubs:      map[chan SlideEvent]struct{}{},
 		deckSubs:       map[chan DeckEvent]struct{}{},
 	}
+	d.initPresence()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
@@ -159,6 +170,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /api/passcode/status", d.passcodeStatus)
 	mux.HandleFunc("POST /api/passcode/set", d.passcodeSet)
 	mux.HandleFunc("POST /api/passcode/verify", d.passcodeVerify)
+	mux.HandleFunc("GET /api/me", d.me)
 
 	// Read-only / public endpoints
 	mux.HandleFunc("GET /api/deck", d.getDeck)
@@ -173,10 +185,14 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /api/slide/events", d.slideEvents)
 	mux.HandleFunc("GET /api/slide/current", d.slideCurrentState)
 	mux.HandleFunc("GET /api/deck/events", d.deckEvents)
+	mux.HandleFunc("GET /api/presence/events", d.presenceEvents)
+	mux.HandleFunc("POST /api/presence/heartbeat", d.auth(d.presenceHeartbeat))
+	mux.HandleFunc("POST /api/presence/leave", d.auth(d.presenceLeave))
 
 	// Gated endpoints — anything that writes to disk, runs code, or executes
 	// shell commands. Wrapped in d.auth which checks Authorization: Bearer.
 	mux.HandleFunc("PUT /api/deck", d.auth(d.putDeck))
+	mux.HandleFunc("POST /api/deck/canvas", d.auth(d.rescaleCanvas))
 	mux.HandleFunc("POST /api/slide", d.auth(d.createSlide))
 	mux.HandleFunc("PUT /api/slide", d.auth(d.putSlide))
 	mux.HandleFunc("DELETE /api/slide", d.auth(d.deleteSlide))
@@ -215,6 +231,12 @@ func (d *deps) Shutdown() {
 		delete(d.deckSubs, ch)
 	}
 	d.deckSubMu.Unlock()
+	d.presSubMu.Lock()
+	for ch := range d.presSubs {
+		close(ch)
+		delete(d.presSubs, ch)
+	}
+	d.presSubMu.Unlock()
 }
 
 // auth wraps a handler so it requires a valid bearer token issued by
@@ -389,6 +411,62 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"token": tok, "username": username})
 }
 
+// tokenFromRequest extracts the bearer token from either the Authorization
+// header, the slides_token cookie, or a `token` query parameter (the last is
+// for WebSocket handshakes — browsers can't set custom headers on `new
+// WebSocket(url)`, so a query-string fallback is the standard workaround).
+func tokenFromRequest(r *http.Request) string {
+	hdr := r.Header.Get("Authorization")
+	const pfx = "Bearer "
+	if strings.HasPrefix(hdr, pfx) {
+		return strings.TrimPrefix(hdr, pfx)
+	}
+	if c, err := r.Cookie("slides_token"); err == nil {
+		return c.Value
+	}
+	return r.URL.Query().Get("token")
+}
+
+// usernameFromRequest returns the authenticated username (from the token's
+// audit-only `username` field) and whether the token is valid + unexpired.
+// When --no-admin is on there's no real session, so we return ("anonymous",
+// true) and let the caller decide whether that's good enough.
+func (d *deps) usernameFromRequest(r *http.Request) (string, bool) {
+	if d.noAdmin {
+		// Allow the client to provide a self-declared name via header so
+		// presence avatars are still meaningful in trusted-network mode.
+		if name := strings.TrimSpace(r.Header.Get("X-Slides-Username")); name != "" {
+			return name, true
+		}
+		if name := strings.TrimSpace(r.URL.Query().Get("username")); name != "" {
+			return name, true
+		}
+		return "anonymous", true
+	}
+	tok := tokenFromRequest(r)
+	if tok == "" {
+		return "", false
+	}
+	d.authMu.RLock()
+	entry, ok := d.tokens[tok]
+	d.authMu.RUnlock()
+	if !ok || time.Now().After(entry.expires) {
+		return "", false
+	}
+	return entry.username, true
+}
+
+// me returns the authenticated user's identity. Used by the editor to
+// label its presence broadcasts. Unauthenticated → 401.
+func (d *deps) me(w http.ResponseWriter, r *http.Request) {
+	name, ok := d.usernameFromRequest(r)
+	if !ok {
+		http.Error(w, "unauthenticated", http.StatusUnauthorized)
+		return
+	}
+	writeJSON(w, map[string]string{"username": name})
+}
+
 func (d *deps) issueToken(username string) string {
 	var b [24]byte
 	_, _ = rand.Read(b[:])
@@ -512,12 +590,43 @@ func (d *deps) putDeck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	if err := d.st.WriteDeck(deck); err != nil {
+	expected := parseIfMatch(r) // 0 = no check (legacy clients)
+	written, report, err := d.st.MergeDeck(deck, expected)
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	if report.HasConflicts() {
+		w.Header().Set("X-Slides-Conflicts", encodeConflictReport(report))
+	}
+	d.notifyDeck(r, "deck", "")
+	writeJSON(w, written)
+}
+
+// rescaleCanvas is a single dedicated endpoint for "change canvas size and
+// scale every slide to match." Unlike PUT /api/deck this one is server-side
+// authoritative — the client just names the new canvas; the server walks
+// every slide on disk and rewrites coordinates. It's split out from putDeck
+// because the merge layer treats Canvas as an opaque field and would not
+// rescale slides on its own. Uses a deck-level event so every other open
+// editor/viewer reloads with the new size.
+func (d *deps) rescaleCanvas(w http.ResponseWriter, r *http.Request) {
+	var c model.Canvas
+	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	if c.Width <= 0 || c.Height <= 0 {
+		http.Error(w, "invalid canvas size", http.StatusBadRequest)
+		return
+	}
+	written, err := d.st.RescaleCanvas(c)
+	if err != nil {
 		httpErr(w, err)
 		return
 	}
 	d.notifyDeck(r, "deck", "")
-	writeJSON(w, deck)
+	writeJSON(w, written)
 }
 
 func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
@@ -552,7 +661,8 @@ func (d *deps) createSlide(w http.ResponseWriter, r *http.Request) {
 	if sl.Elements == nil {
 		sl.Elements = []model.Element{}
 	}
-	if err := d.st.WriteSlide(sl); err != nil {
+	written, err := d.st.WriteSlide(sl)
+	if err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -561,13 +671,27 @@ func (d *deps) createSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
-	deck.Slides = append(deck.Slides, sl.ID)
-	if err := d.st.WriteDeck(deck); err != nil {
+	after := r.URL.Query().Get("after")
+	idx := -1
+	if after != "" {
+		for i, sid := range deck.Slides {
+			if sid == after {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		deck.Slides = append(deck.Slides, written.ID)
+	} else {
+		deck.Slides = append(deck.Slides[:idx+1], append([]string{written.ID}, deck.Slides[idx+1:]...)...)
+	}
+	if _, err := d.st.WriteDeck(deck); err != nil {
 		httpErr(w, err)
 		return
 	}
-	d.notifyDeck(r, "slide-create", sl.ID)
-	writeJSON(w, sl)
+	d.notifyDeck(r, "slide-create", written.ID)
+	writeJSON(w, written)
 }
 
 func (d *deps) getSlide(w http.ResponseWriter, r *http.Request) {
@@ -588,12 +712,24 @@ func (d *deps) putSlide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sl.ID = id
-	if err := d.st.WriteSlide(sl); err != nil {
+	expected := parseIfMatch(r) // 0 = no check (legacy clients)
+	written, report, err := d.st.MergeSlide(sl, expected)
+	if errors.Is(err, store.ErrSlideDeleted) {
+		// Slide was deleted on the server while the client edited it. 410
+		// Gone communicates "your target is gone, decide whether to recreate
+		// it" without us silently re-adding a slide the user expected dead.
+		http.Error(w, "slide deleted concurrently", http.StatusGone)
+		return
+	}
+	if err != nil {
 		httpErr(w, err)
 		return
 	}
+	if report.HasConflicts() {
+		w.Header().Set("X-Slides-Conflicts", encodeConflictReport(report))
+	}
 	d.notifyDeck(r, "slide-update", id)
-	writeJSON(w, sl)
+	writeJSON(w, written)
 }
 
 func (d *deps) deleteSlide(w http.ResponseWriter, r *http.Request) {
@@ -614,7 +750,7 @@ func (d *deps) deleteSlide(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	deck.Slides = out
-	if err := d.st.WriteDeck(deck); err != nil {
+	if _, err := d.st.WriteDeck(deck); err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -630,10 +766,12 @@ func (d *deps) duplicateSlide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	src.ID = store.NewID()
+	src.Version = 0 // new file; let writeSlideLocked start its version chain at 1
 	if src.Title != "" {
 		src.Title = src.Title + " (copy)"
 	}
-	if err := d.st.WriteSlide(src); err != nil {
+	written, err := d.st.WriteSlide(src)
+	if err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -650,16 +788,16 @@ func (d *deps) duplicateSlide(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if idx < 0 {
-		deck.Slides = append(deck.Slides, src.ID)
+		deck.Slides = append(deck.Slides, written.ID)
 	} else {
-		deck.Slides = append(deck.Slides[:idx+1], append([]string{src.ID}, deck.Slides[idx+1:]...)...)
+		deck.Slides = append(deck.Slides[:idx+1], append([]string{written.ID}, deck.Slides[idx+1:]...)...)
 	}
-	if err := d.st.WriteDeck(deck); err != nil {
+	if _, err := d.st.WriteDeck(deck); err != nil {
 		httpErr(w, err)
 		return
 	}
-	d.notifyDeck(r, "slide-create", src.ID)
-	writeJSON(w, src)
+	d.notifyDeck(r, "slide-create", written.ID)
+	writeJSON(w, written)
 }
 
 func (d *deps) moveSlide(w http.ResponseWriter, r *http.Request) {
@@ -697,12 +835,13 @@ func (d *deps) moveSlide(w http.ResponseWriter, r *http.Request) {
 	out := append(deck.Slides[:from], deck.Slides[from+1:]...)
 	out = append(out[:to], append([]string{req.ID}, out[to:]...)...)
 	deck.Slides = out
-	if err := d.st.WriteDeck(deck); err != nil {
+	written, err := d.st.WriteDeck(deck)
+	if err != nil {
 		httpErr(w, err)
 		return
 	}
 	d.notifyDeck(r, "slide-order", req.ID)
-	writeJSON(w, deck)
+	writeJSON(w, written)
 }
 
 func (d *deps) upload(w http.ResponseWriter, r *http.Request) {
@@ -1665,6 +1804,45 @@ func writeJSON(w http.ResponseWriter, v any) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
+}
+
+// parseIfMatch reads the optional If-Match header as a base-10 version number.
+// 0 means "no header / unparseable" → caller should fall back to an
+// unconditional write so legacy clients without versioning still work.
+func parseIfMatch(r *http.Request) int64 {
+	raw := strings.TrimSpace(r.Header.Get("If-Match"))
+	if raw == "" {
+		return 0
+	}
+	// Strip optional surrounding quotes (RFC 7232 ETags are quoted strings; we
+	// accept both bare integers and quoted ones to keep the client trivial).
+	raw = strings.Trim(raw, `"`)
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
+// encodeConflictReport packs a ConflictReport into a single header-safe
+// string. Format: "el=id1,id2;fields=title,notes;slides=ID1,ID2;deckFields=author".
+// Sections without entries are omitted; the parser on the client side splits
+// on ';' then '=' then ','.
+func encodeConflictReport(r store.ConflictReport) string {
+	var parts []string
+	if len(r.ElementIDs) > 0 {
+		parts = append(parts, "el="+strings.Join(r.ElementIDs, ","))
+	}
+	if len(r.Fields) > 0 {
+		parts = append(parts, "fields="+strings.Join(r.Fields, ","))
+	}
+	if len(r.SlideIDs) > 0 {
+		parts = append(parts, "slides="+strings.Join(r.SlideIDs, ","))
+	}
+	if len(r.DeckFields) > 0 {
+		parts = append(parts, "deckFields="+strings.Join(r.DeckFields, ","))
+	}
+	return strings.Join(parts, ";")
 }
 
 func httpErr(w http.ResponseWriter, err error) {

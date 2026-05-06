@@ -17,6 +17,13 @@ type Deck struct {
 	Slides           []string `json:"slides"`
 	Theme            Theme    `json:"theme,omitempty"`
 	ShowSlideNumbers bool     `json:"showSlideNumbers,omitempty"`
+	// Transition is the deck-wide default applied to slides that don't define
+	// their own. Per-slide Transition still overrides it.
+	Transition *Transition `json:"transition,omitempty"`
+
+	// Version is bumped by the store on every write. Clients pass it back via
+	// If-Match on PUT to detect concurrent edits; older files default to 0.
+	Version int64 `json:"version,omitempty"`
 
 	// Root is the local filesystem path to the deck directory. It is populated
 	// at runtime and never persisted to JSON.
@@ -50,6 +57,9 @@ type Slide struct {
 	// output but remains visible in the editor. Useful for drafts and
 	// speaker-only material.
 	Hidden bool `json:"hidden,omitempty"`
+	// Version is bumped by the store on every write. Clients pass it back via
+	// If-Match on PUT to detect concurrent edits; older files default to 0.
+	Version int64 `json:"version,omitempty"`
 }
 
 type Transition struct {
@@ -64,22 +74,22 @@ type Background struct {
 }
 
 type Element struct {
-	ID        string          `json:"id"`
-	Type      string          `json:"type"`
-	Position  Position        `json:"position"`
-	Size      Size            `json:"size"`
-	Transform Transform       `json:"transform"`
-	Align     Align           `json:"align"`
-	Z         int             `json:"z"`
-	Opacity   *float64        `json:"opacity,omitempty"`
-	GroupID   string          `json:"groupId,omitempty"`
-	LockRatio bool            `json:"lockRatio,omitempty"` // when true, user resize preserves w/h ratio. Actions/init actions still set sizes freely.
-	LockPosition bool         `json:"lockPosition,omitempty"` // when true, user drag/arrow-nudge can't move the element. Actions/init actions still write position freely.
-	Animation   *Animation      `json:"animation,omitempty"` // legacy; preserved for read-compat
-	Actions     []Action        `json:"actions,omitempty"`
-	InitActions []ActionTo      `json:"initActions,omitempty"` // applied at load time as instant property writes; logically part of the element's base state
-	CustomCSS   string          `json:"customCSS,omitempty"`
-	Content     json.RawMessage `json:"content"`
+	ID           string          `json:"id"`
+	Type         string          `json:"type"`
+	Position     Position        `json:"position"`
+	Size         Size            `json:"size"`
+	Transform    Transform       `json:"transform"`
+	Align        Align           `json:"align"`
+	Z            int             `json:"z"`
+	Opacity      *float64        `json:"opacity,omitempty"`
+	GroupID      string          `json:"groupId,omitempty"`
+	LockRatio    bool            `json:"lockRatio,omitempty"`    // when true, user resize preserves w/h ratio. Actions/init actions still set sizes freely.
+	LockPosition bool            `json:"lockPosition,omitempty"` // when true, user drag/arrow-nudge can't move the element. Actions/init actions still write position freely.
+	Animation    *Animation      `json:"animation,omitempty"`    // legacy; preserved for read-compat
+	Actions      []Action        `json:"actions,omitempty"`
+	InitActions  []ActionTo      `json:"initActions,omitempty"` // applied at load time as instant property writes; logically part of the element's base state
+	CustomCSS    string          `json:"customCSS,omitempty"`
+	Content      json.RawMessage `json:"content"`
 }
 
 type Animation struct {

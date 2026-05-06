@@ -116,6 +116,100 @@ html, body {
   color: #4caf50;
 }
 
+/* Avatar strip — one circle per other editor currently connected. The
+ * background color is the user's deterministic-from-username palette
+ * entry; the initial inside is the first letter of their username. */
+.presence-strip {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 8px;
+}
+.presence-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  text-transform: uppercase;
+  border: 2px solid var(--bg-panel, #fff);
+  cursor: default;
+  position: relative;
+}
+.presence-avatar.on-other-slide {
+  opacity: 0.55;
+}
+.presence-avatar.self {
+  /* Outer green ring marks "this is you" without changing the letter color
+   * or fighting the per-user background color used by the inner circle. */
+  box-shadow: 0 0 0 1px var(--bg-panel, #fff), 0 0 0 3px #4caf50;
+}
+.presence-avatar-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+/* Selection ring an *other* user has on an element on the current slide. */
+.presence-ring {
+  position: absolute;
+  pointer-events: none;
+  border: 2px solid #888;
+  border-radius: 4px;
+  box-sizing: border-box;
+  z-index: 50;
+}
+.presence-ring-tag {
+  position: absolute;
+  top: -18px;
+  left: -2px;
+  font-size: 10px;
+  line-height: 14px;
+  padding: 0 5px;
+  border-radius: 3px 3px 3px 0;
+  color: #fff;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+/* Slide-rail thumbnails: tiny avatar stack showing who's currently on that
+ * slide. Same shape as the toolbar avatar but scaled down and slightly
+ * shifted so multiple avatars fan out instead of stacking flat. */
+.thumb-presence {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  gap: -4px;
+  z-index: 5;
+}
+.thumb-presence-avatar {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 600;
+  color: #fff;
+  text-transform: uppercase;
+  border: 2px solid #fff;
+  cursor: default;
+  position: relative;
+  margin-left: -4px;       /* slight overlap so 3+ avatars stay compact */
+  overflow: hidden;
+}
+.thumb-presence-avatar:first-child {
+  margin-left: 0;
+}
+
 .rail {
   grid-area: rail;
   background: var(--bg-panel);

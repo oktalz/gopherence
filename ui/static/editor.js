@@ -7,6 +7,12 @@ const state = {
   thumbHTML: {},        // id -> server-rendered html (for thumbs)
   currentID: null,
   currentSlide: null,
+  // The on-disk version we last synced with for the current slide. This is
+  // the value we send as If-Match on save. We keep it separate from
+  // currentSlide.version because the slide content can come from an undo
+  // snapshot (which carries an old version) while our actual sync point is
+  // the most recent server response we've seen.
+  currentSlideVersion: 0,
   selectedElID: null,         // primary (last-clicked) selection — drives inspector
   selectedIDs: new Set(),     // full multi-selection (always contains selectedElID)
   scale: 1,             // editor canvas scale
@@ -500,27 +506,400 @@ function renderAssetGrid() {
 const SLIDES_ORIGIN = 'ed-' + Math.random().toString(36).slice(2, 10) +
                        '-' + Date.now().toString(36);
 
+// In --no-admin mode there's no real auth and the server has no way to know
+// who's editing. To make presence avatars meaningful we ask the user once,
+// persist the answer in localStorage, and attach it to every request as
+// X-Slides-Username (and ?username= on SSE URLs since EventSource can't set
+// headers). The whole module is a no-op when --no-admin isn't on.
+const NoAdmin = {
+  ready: false,
+  active: false,    // true ⇒ no-admin mode, send X-Slides-Username
+  username: '',
+  // ensure() resolves once we've decided whether to prompt and stored the
+  // name. Safe to call repeatedly; subsequent calls return the cached value.
+  _promise: null,
+  ensure() {
+    if (this._promise) return this._promise;
+    this._promise = (async () => {
+      try {
+        const r = await fetch('/api/passcode/status');
+        if (!r.ok) { this.ready = true; return; }
+        const j = await r.json();
+        if (!j.noAdmin) { this.ready = true; return; }
+        this.active = true;
+        // Migrate any pre-email value if present: if it's not a valid email
+        // we'll re-prompt rather than carry an unusable string forward.
+        let email = (localStorage.getItem('slides.email') || '').trim().toLowerCase();
+        if (!/^\S+@\S+\.\S+$/.test(email)) {
+          email = await askEmailModal(email);
+        }
+        localStorage.setItem('slides.email', email);
+        this.username = email;
+      } catch {
+        // Network blip — leave NoAdmin off; presence will fall back to
+        // "anonymous" until the next page load.
+      } finally {
+        this.ready = true;
+      }
+    })();
+    return this._promise;
+  },
+  // urlWithName returns `url` with ?username=<name> appended when no-admin
+  // is active. Used for SSE endpoints.
+  urlWithName(url) {
+    if (!this.active || !this.username) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return url + sep + 'username=' + encodeURIComponent(this.username);
+  },
+};
+
+// parseConflictHeader decodes the compact X-Slides-Conflicts header into
+// { el, fields, slides, deckFields } — each an array of strings (possibly
+// empty). Returns null when no conflicts.
+function parseConflictHeader(raw) {
+  if (!raw) return null;
+  const out = { el: [], fields: [], slides: [], deckFields: [] };
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim();
+    const vals = part.slice(eq + 1).split(',').map(s => s.trim()).filter(Boolean);
+    if (key in out) out[key] = vals;
+  }
+  const total = out.el.length + out.fields.length + out.slides.length + out.deckFields.length;
+  return total ? out : null;
+}
+
 // Authed wrapper: every write/exec call goes through SlidesAuth.authedFetch so
 // the bearer token is added and the unlock dialog pops on 401. Also tags the
 // request with our origin id.
 const af = (input, init = {}) => {
   const headers = new Headers(init.headers || {});
   headers.set('X-Slides-Origin', SLIDES_ORIGIN);
+  if (NoAdmin.active && NoAdmin.username) {
+    headers.set('X-Slides-Username', NoAdmin.username);
+  }
   const next = { ...init, headers };
   return window.SlidesAuth ? SlidesAuth.authedFetch(input, next) : fetch(input, next);
 };
 const api = {
   file:        path     => fetch('/api/file?path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not found'); return r.text(); }),
   deck:        ()       => fetch('/api/deck').then(r => r.json()),
-  putDeck:     d        => af('/api/deck', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) }).then(r => r.json()),
+  // putDeck / putSlide return { ok, status, body, conflicts }. With server-
+  // side three-way merge in place, conflicts are surfaced via the
+  // X-Slides-Conflicts header on a 200 response (body = merged state). The
+  // older 409 path is kept for safety: if a server returns it, body is the
+  // current server state and the caller can show a "keep mine / take theirs"
+  // banner. 410 means the slide was deleted concurrently.
+  putDeck:     (d, expectedVersion = 0) => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (expectedVersion) headers['If-Match'] = String(expectedVersion);
+    return af('/api/deck', { method: 'PUT', headers, body: JSON.stringify(d) })
+      .then(async r => ({
+        ok: r.ok,
+        status: r.status,
+        body: await r.json().catch(() => null),
+        conflicts: parseConflictHeader(r.headers.get('X-Slides-Conflicts')),
+      }));
+  },
   slide:       id       => fetch('/api/slide?id=' + encodeURIComponent(id)).then(r => r.json()),
-  putSlide:    sl       => af('/api/slide?id=' + encodeURIComponent(sl.id), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sl) }).then(r => r.json()),
-  newSlide:    body     => af('/api/slide', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json()),
+  putSlide:    (sl, expectedVersion = 0) => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (expectedVersion) headers['If-Match'] = String(expectedVersion);
+    return af('/api/slide?id=' + encodeURIComponent(sl.id), { method: 'PUT', headers, body: JSON.stringify(sl) })
+      .then(async r => {
+        // 410 Gone = slide deleted concurrently; bodyless.
+        const body = r.status === 410 ? null : await r.json().catch(() => null);
+        return {
+          ok: r.ok,
+          status: r.status,
+          body,
+          conflicts: parseConflictHeader(r.headers.get('X-Slides-Conflicts')),
+        };
+      });
+  },
+  newSlide:    (body, after) => af('/api/slide' + (after ? '?after=' + encodeURIComponent(after) : ''), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json()),
   delSlide:    id       => af('/api/slide?id=' + encodeURIComponent(id), { method: 'DELETE' }),
   duplicate:   id       => af('/api/slide/duplicate?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.json()),
   move:        (id, to) => af('/api/slide/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, to }) }).then(r => r.json()),
   render:      id       => fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text()),
 };
+
+// ---------- Presence ----------
+//
+// Tracks who else is editing the deck and where they are. Heartbeats our own
+// {slideId, selection} every few seconds; subscribes to a server-side SSE
+// stream that fans out everyone's heartbeats. Each tab has its own session
+// (SLIDES_ORIGIN reused as sessionId), so two tabs of the same user appear
+// as two avatars but share a color.
+const presence = {
+  me: null,                       // { sessionId, username, color }
+  users: new Map(),               // sessionId -> { sessionId, username, color, slideId, selection[], lastSeen }
+  source: null,                   // EventSource for /api/presence/events
+  hbTimer: null,                  // debounced heartbeat scheduler
+  hbInterval: null,               // periodic-keepalive interval id
+};
+
+// colorFromIdentity hashes an identity string (in this codebase: an email)
+// into an HSL hex color. Deterministic so all of a user's tabs (and all
+// observers) pick the same color without round-tripping through the server.
+function colorFromIdentity(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) {
+    h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  }
+  const hue = h % 360;
+  // Fixed S/L for legibility against both light & dark toolbar backgrounds.
+  return hslToHex(hue, 65, 50);
+}
+
+// gravatarCache memoises sha256-of-email lookups since they're async and we
+// re-render presence frequently. Key = lowercased trimmed email; value =
+// fully-resolved Gravatar URL string. A null value marks "in flight" so
+// concurrent renders don't double-fetch.
+const gravatarCache = new Map();
+
+// gravatarURL returns a Gravatar URL for the given email, or null if we
+// haven't computed the SHA-256 yet (caller should fall back to the letter
+// avatar and re-render once the promise lands). Uses ?d=mp so users without
+// a Gravatar account still get a sensible silhouette image.
+function gravatarURL(email) {
+  if (!email || !email.includes('@')) return null;
+  const key = email.trim().toLowerCase();
+  if (gravatarCache.has(key)) return gravatarCache.get(key);
+  // Mark in-flight; kick off the digest. crypto.subtle is unavailable on
+  // insecure-origin contexts (e.g. http://192.168.x.x) — fall through to
+  // null and the renderer will use the letter fallback forever, no error.
+  gravatarCache.set(key, null);
+  if (!window.crypto || !window.crypto.subtle) return null;
+  const enc = new TextEncoder().encode(key);
+  window.crypto.subtle.digest('SHA-256', enc).then(buf => {
+    const hex = Array.from(new Uint8Array(buf))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+    const url = `https://www.gravatar.com/avatar/${hex}?s=48&d=mp`;
+    gravatarCache.set(key, url);
+    // Re-render presence so anyone who showed the letter fallback now picks
+    // up the image. Cheap; runs once per unique email in the session.
+    renderPresence();
+  }).catch(() => { /* leave in-flight; letter fallback persists */ });
+  return null;
+}
+
+function hslToHex(h, s, l) {
+  s /= 100; l /= 100;
+  const k = n => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = n => {
+    const c = l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    return Math.round(255 * c).toString(16).padStart(2, '0');
+  };
+  return '#' + f(0) + f(8) + f(4);
+}
+
+async function ensurePresence() {
+  if (presence.me) return;
+  try {
+    const meRes = await af('/api/me');
+    if (!meRes.ok) return;            // unauthenticated — silently skip
+    const { username } = await meRes.json();
+    presence.me = {
+      sessionId: SLIDES_ORIGIN,
+      username,
+      color: colorFromIdentity(username),
+    };
+  } catch {
+    return;
+  }
+
+  // Subscribe to the fan-out stream. Note this uses the cookie auth path;
+  // EventSource can't set Authorization headers, but slides_token cookie is
+  // set at login so it rides along with the request automatically. In
+  // no-admin mode we tack the chosen display name onto the URL since SSE
+  // can't carry custom headers and the server has no other way to learn it.
+  presence.source = new EventSource(NoAdmin.urlWithName('/api/presence/events'));
+  presence.source.addEventListener('presence', e => {
+    let ev = null;
+    try { ev = JSON.parse(e.data); } catch { return; }
+    if (!ev || !ev.state || !ev.state.sessionId) return;
+    if (ev.state.sessionId === presence.me.sessionId) return; // ignore our own echo
+    if (ev.kind === 'leave') {
+      presence.users.delete(ev.state.sessionId);
+    } else {
+      presence.users.set(ev.state.sessionId, ev.state);
+    }
+    renderPresence();
+  });
+  presence.source.onerror = () => { /* browser auto-reconnects */ };
+
+  // Send an initial heartbeat so others see us right away, then keep
+  // re-sending every 5s as a keepalive (server TTL is 10s).
+  sendPresenceHeartbeat();
+  presence.hbInterval = setInterval(sendPresenceHeartbeat, 5000);
+
+  // Best-effort tell-everyone-we-left on tab close. sendBeacon is fire-and-
+  // forget and survives the page unload that breaks normal fetch.
+  window.addEventListener('pagehide', () => {
+    if (!presence.me) return;
+    const body = JSON.stringify({ sessionId: presence.me.sessionId });
+    navigator.sendBeacon('/api/presence/leave', new Blob([body], { type: 'application/json' }));
+  });
+}
+
+// markPresenceDirty schedules a heartbeat after a short debounce so rapid
+// selection changes don't flood the server. Called from selection/slide-change
+// hooks throughout the editor.
+let presenceDebounce = null;
+function markPresenceDirty() {
+  if (!presence.me) return;
+  if (presenceDebounce) return;
+  presenceDebounce = setTimeout(() => {
+    presenceDebounce = null;
+    sendPresenceHeartbeat();
+  }, 150);
+}
+
+function sendPresenceHeartbeat() {
+  if (!presence.me) return;
+  const body = {
+    sessionId: presence.me.sessionId,
+    color: presence.me.color,
+    slideId: state.currentID || '',
+    selection: state.selectedIDs ? Array.from(state.selectedIDs) : [],
+  };
+  af('/api/presence/heartbeat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).catch(() => { /* best effort */ });
+}
+
+// renderPresence repaints the avatar strip and per-element/per-thumb badges.
+// Called on every presence event and after our own state changes.
+function renderPresence() {
+  const strip = $('presence-strip');
+  if (!strip) return;
+  strip.innerHTML = '';
+  // Show our own avatar first so the user sees how others see them. Built
+  // from presence.me + live state — never goes through the SSE roundtrip
+  // since we filter our own echoes out of presence.users.
+  const list = [];
+  if (presence.me) {
+    list.push({
+      sessionId: presence.me.sessionId,
+      username: presence.me.username,
+      color: presence.me.color,
+      slideId: state.currentID || '',
+      isSelf: true,
+    });
+  }
+  const others = Array.from(presence.users.values());
+  others.sort((a, b) => (a.username || '').localeCompare(b.username || ''));
+  list.push(...others);
+  for (const u of list) {
+    const a = document.createElement('span');
+    a.className = 'presence-avatar';
+    if (u.isSelf) a.classList.add('self');
+    if (!u.isSelf && u.slideId !== state.currentID) a.classList.add('on-other-slide');
+    a.style.background = u.color || '#888';
+    // Letter fallback always present underneath; if the Gravatar image
+    // loads successfully we layer it on top via an absolutely positioned
+    // <img>. If the image errors out (offline, CSP, no avatar) we just
+    // remove it and the letter shows through.
+    a.textContent = (u.username || '?').slice(0, 1);
+    const suffix = u.isSelf
+      ? ' (you)'
+      : u.slideId === state.currentID
+        ? ' (this slide)'
+        : u.slideId ? ' (another slide)' : '';
+    a.title = `${u.username || 'unknown'}${suffix}`;
+    const gURL = gravatarURL(u.username);
+    if (gURL) {
+      const img = document.createElement('img');
+      img.src = gURL;
+      img.alt = '';
+      img.className = 'presence-avatar-img';
+      img.onerror = () => img.remove();
+      a.appendChild(img);
+    }
+    strip.appendChild(a);
+  }
+  renderPresenceRings();
+  renderPresenceRailDots();
+}
+
+// renderPresenceRings draws a colored ring around every element other users
+// have selected on the current slide. The rings are absolutely positioned
+// inside the canvas-scaler so they share the canvas's transform.
+function renderPresenceRings() {
+  const scaler = $('canvas-scaler');
+  if (!scaler) return;
+  // Clear previous rings (they're reapplied every render).
+  scaler.querySelectorAll('.presence-ring').forEach(n => n.remove());
+  if (!state.currentSlide) return;
+  const elsByID = new Map(state.currentSlide.elements.map(e => [e.id, e]));
+  for (const u of presence.users.values()) {
+    if (u.slideId !== state.currentID) continue;
+    if (!Array.isArray(u.selection) || u.selection.length === 0) continue;
+    for (const eid of u.selection) {
+      const el = elsByID.get(eid);
+      if (!el) continue;
+      const ring = document.createElement('div');
+      ring.className = 'presence-ring';
+      ring.style.left = el.position.x + 'px';
+      ring.style.top = el.position.y + 'px';
+      ring.style.width = el.size.w + 'px';
+      ring.style.height = el.size.h + 'px';
+      ring.style.borderColor = u.color || '#888';
+      const tag = document.createElement('div');
+      tag.className = 'presence-ring-tag';
+      tag.style.background = u.color || '#888';
+      tag.textContent = u.username || '?';
+      ring.appendChild(tag);
+      scaler.appendChild(ring);
+    }
+  }
+}
+
+// renderPresenceRailDots paints a small dot per other-user on each slide
+// thumbnail so you can see "who's where" in the rail at a glance.
+function renderPresenceRailDots() {
+  // Group users by slideId.
+  const bySlide = new Map();
+  for (const u of presence.users.values()) {
+    if (!u.slideId) continue;
+    if (!bySlide.has(u.slideId)) bySlide.set(u.slideId, []);
+    bySlide.get(u.slideId).push(u);
+  }
+  document.querySelectorAll('.thumb').forEach(t => {
+    const old = t.querySelector('.thumb-presence');
+    if (old) old.remove();
+    const sid = t.dataset.id;
+    if (!sid || !bySlide.has(sid)) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'thumb-presence';
+    for (const u of bySlide.get(sid)) {
+      // Same letter+gravatar pattern as the toolbar strip, just smaller.
+      // Letter underneath shows immediately; gravatar layers on top once
+      // the SHA-256 digest resolves.
+      const av = document.createElement('span');
+      av.className = 'thumb-presence-avatar';
+      av.style.background = u.color || '#888';
+      av.textContent = (u.username || '?').slice(0, 1);
+      av.title = u.username || '?';
+      const gURL = gravatarURL(u.username);
+      if (gURL) {
+        const img = document.createElement('img');
+        img.src = gURL;
+        img.alt = '';
+        img.className = 'presence-avatar-img';
+        img.onerror = () => img.remove();
+        av.appendChild(img);
+      }
+      wrap.appendChild(av);
+    }
+    t.appendChild(wrap);
+  });
+}
 
 // Listen for deck-mutation events from other tabs and refresh accordingly.
 // Echoes of our own writes (matching SLIDES_ORIGIN) are dropped; everything
@@ -570,13 +949,21 @@ async function applyRemoteDeckChange() {
       state.currentID = next;
       state.currentSlide = null;
       if (next) await selectSlide(next);
-    } else if (reloadID && !state.dirty && reloadID === state.currentID) {
-      // Pull the updated slide content; preserves rail order independent of
-      // selection. Skip when the user has unsaved local edits.
-      state.currentSlide = await api.slide(reloadID);
-      resetHistoryToCurrent();
-      renderCanvas();
-      renderInspector();
+    } else if (reloadID && reloadID === state.currentID) {
+      if (!state.dirty) {
+        // Clean tab: pull the updated slide content directly.
+        state.currentSlide = await api.slide(reloadID);
+        state.currentSlideVersion = state.currentSlide.version || 0;
+        resetHistoryToCurrent();
+        renderCanvas();
+        renderInspector();
+      } else {
+        // Dirty tab: don't clobber the user's in-progress edits, but flag
+        // that the next save will hit a 409 so they aren't surprised.
+        const banner = $('dirty');
+        banner.textContent = '● unsaved · remote change pending';
+        banner.classList.remove('clean');
+      }
     }
     await refreshThumbs();
   } catch (e) {
@@ -646,7 +1033,11 @@ async function boot() {
   // Editor is gated: block boot until the user has unlocked. The dialog
   // detects whether to show "set" or "unlock" mode based on server state.
   if (window.SlidesAuth) await SlidesAuth.ensureToken();
+  // Settle no-admin display-name *before* anything else fires a request, so
+  // the very first /api/me call already carries X-Slides-Username.
+  await NoAdmin.ensure();
   ensureDeckEvents();
+  ensurePresence();
   state.deck = await api.deck();
   state.slideIDs = state.deck.slides || [];
   $('deck-title').value = state.deck.title || '';
@@ -756,6 +1147,11 @@ async function refreshThumbs() {
 function renderRail() {
   const rail = $('rail-list');
   rail.innerHTML = '';
+  // After the rail is rebuilt, presence rail dots need to be re-painted
+  // because they live as children of .thumb nodes that were just thrown out.
+  // We schedule the repaint on the next microtask so renderRail finishes
+  // first; renderPresenceRailDots is idempotent.
+  queueMicrotask(() => { try { renderPresenceRailDots(); } catch {} });
   state.slideIDs.forEach((id, i) => {
     const t = document.createElement('div');
     const hidden = !!state.slideHidden[id];
@@ -856,11 +1252,13 @@ function wireRailDrag(el) {
 async function selectSlide(id) {
   state.currentID = id;
   state.currentSlide = await api.slide(id);
+  state.currentSlideVersion = state.currentSlide.version || 0;
   selectOnly(null);
   resetHistoryToCurrent();
   renderRail();
   renderCanvas();
   renderInspector();
+  markPresenceDirty();
 }
 
 // Client-side renderer — mirrors render/render.go closely for WYSIWYG.
@@ -868,6 +1266,9 @@ async function selectSlide(id) {
 function renderCanvas(skipFit) {
   const scaler = $('canvas-scaler');
   const empty = $('canvas-empty');
+  // Re-paint other-user selection rings on the next microtask. Doing it after
+  // the canvas finishes its work keeps rings synced with element geometry.
+  queueMicrotask(() => { try { renderPresenceRings(); } catch {} });
   if (!state.currentID || !state.currentSlide) {
     scaler.innerHTML = '';
     scaler.style.display = 'none';
@@ -2568,9 +2969,10 @@ function expandGroups(ids) {
 
 function selectOnly(id, opts) {
   state.selectedElID = id;
-  if (!id) { state.selectedIDs = new Set(); return; }
+  if (!id) { state.selectedIDs = new Set(); markPresenceDirty(); return; }
   const ids = (opts && opts.skipGroup) ? [id] : groupPeers(id);
   state.selectedIDs = new Set(ids);
+  markPresenceDirty();
 }
 function selectToggle(id, opts) {
   // Toggle the whole group as a unit unless skipGroup.
@@ -2585,6 +2987,7 @@ function selectToggle(id, opts) {
     for (const p of peers) state.selectedIDs.add(p);
     state.selectedElID = id;
   }
+  markPresenceDirty();
 }
 
 function exitActiveContainer() {
@@ -3219,6 +3622,99 @@ function wireCellInspector(tableEl, ec) {
   $('cell-close').onclick = () => clearActiveCell();
 }
 
+// Canvas-size presets shown in the Deck inspector dropdown. The 16:9 family
+// (FHD/2K/4K) leads because that's the recommended path; 16:10 and A4 stay
+// as escape hatches. Keep in sync with model.CanvasPresets in model/canvas.go.
+const CANVAS_PRESETS = [
+  { w: 1920, h: 1080, label: 'FHD / 16:9 (1920×1080)' },
+  { w: 2560, h: 1440, label: '2K / 16:9 (2560×1440)' },
+  { w: 3840, h: 2160, label: '4K / 16:9 (3840×2160)' },
+  { w: 1600, h: 1200, label: '4:3 (1600×1200)' },
+  { w: 1620, h: 1080, label: '3:2 (1620×1080)' },
+  { w: 2560, h: 1080, label: 'Ultrawide / 21:9 (2560×1080)' },
+  { w: 1920, h: 1200, label: '16:10 (1920×1200)' },
+  { w: 2100, h: 2970, label: 'A4 Portrait (2100×2970)' },
+  { w: 2970, h: 2100, label: 'A4 Landscape (2970×2100)' },
+];
+
+// rescaleCanvasFromPicker is wired to the Deck-inspector canvas-size <select>.
+// It confirms with the user, flushes any pending edits (so the rescale isn't
+// racing the autosave), then asks the server to rewrite every slide's
+// coordinates and px-valued fields. On success we refresh local state from
+// the server's response — the editor's autosave path keeps treating the
+// (now rescaled) current slide as authoritative.
+async function rescaleCanvasFromPicker(d) {
+  const sel = $('d-canvas-size');
+  const parts = sel.value.split('x');
+  const w = parseInt(parts[0], 10), h = parseInt(parts[1], 10);
+  const oldW = d.canvas?.width || 0, oldH = d.canvas?.height || 0;
+  if (!w || !h || (w === oldW && h === oldH)) return;
+
+  const ok = confirm(
+    `Resize canvas from ${oldW}×${oldH} to ${w}×${h}?\n\n` +
+    `All element positions, sizes, and px-valued font sizes / paddings / strokes will be ` +
+    `rescaled across every slide so the layout fits the new canvas.\n\n` +
+    `OK = rescale\nCancel = keep ${oldW}×${oldH}`
+  );
+  if (!ok) {
+    sel.value = `${oldW}x${oldH}`;
+    return;
+  }
+
+  // Flush in-flight edits so the server has the latest slide JSON before it
+  // walks every slide on disk. saveNow is a no-op if nothing is dirty.
+  if (state.dirty) {
+    try { await saveNow(); } catch (e) { /* surfaced by saveNow's own UI */ }
+  }
+
+  let res;
+  try {
+    res = await af('/api/deck/canvas', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ width: w, height: h }),
+    });
+  } catch (e) {
+    alert('Canvas resize failed: ' + e.message);
+    sel.value = `${oldW}x${oldH}`;
+    return;
+  }
+  if (!res.ok) {
+    alert('Canvas resize failed: ' + res.status);
+    sel.value = `${oldW}x${oldH}`;
+    return;
+  }
+  state.deck = await res.json();
+  state.slideIDs = state.deck.slides || [];
+
+  // Reload the current slide so the inspector and canvas reflect rescaled
+  // coordinates instead of the pre-rescale snapshot in memory.
+  if (state.currentID) {
+    state.currentSlide = await api.slide(state.currentID);
+    state.currentSlideVersion = state.currentSlide.version || 0;
+    resetHistoryToCurrent();
+  }
+  fitCanvas();
+  renderCanvas();
+  renderInspector();
+  await refreshThumbs();
+}
+
+function canvasSizeOptionsHTML(canvas) {
+  const cw = canvas?.width, ch = canvas?.height;
+  const known = CANVAS_PRESETS.some(p => p.w === cw && p.h === ch);
+  const options = CANVAS_PRESETS.map(p => {
+    const sel = (cw === p.w && ch === p.h) ? 'selected' : '';
+    return `<option value="${p.w}x${p.h}" ${sel}>${p.label}</option>`;
+  });
+  // Surface custom sizes (e.g. legacy decks at 1920×1200 before the preset
+  // list changed) so the dropdown shows the truth.
+  if (!known && cw && ch) {
+    options.unshift(`<option value="${cw}x${ch}" selected>Custom (${cw}×${ch})</option>`);
+  }
+  return options.join('');
+}
+
 function slideInspectorHTML(sl) {
   const d = state.deck;
   return `
@@ -3246,7 +3742,8 @@ function slideInspectorHTML(sl) {
     <div class="row"><div style="flex:1">
       <label>Type</label>
       <select id="i-tr-type">
-        <option value="" ${!sl.transition?.type || sl.transition.type === 'none' ? 'selected' : ''}>None</option>
+        <option value="" ${!sl.transition?.type ? 'selected' : ''}>Default (deck)</option>
+        <option value="none" ${sl.transition?.type === 'none' ? 'selected' : ''}>Off (no transition)</option>
         <option value="fade" ${sl.transition?.type === 'fade' ? 'selected' : ''}>Fade</option>
         <option value="slide-left" ${sl.transition?.type === 'slide-left' ? 'selected' : ''}>Slide left</option>
         <option value="slide-right" ${sl.transition?.type === 'slide-right' ? 'selected' : ''}>Slide right</option>
@@ -3299,15 +3796,40 @@ function slideInspectorHTML(sl) {
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Canvas Format</label>
       <select id="d-canvas-size">
-        <option value="1920x1080" ${d.canvas?.width === 1920 && d.canvas?.height === 1080 ? 'selected' : ''}>FHD / 16:9 (1920×1080)</option>
-        <option value="1920x1200" ${d.canvas?.width === 1920 && d.canvas?.height === 1200 ? 'selected' : ''}>16:10 (1920×1200)</option>
-        <option value="2100x2970" ${d.canvas?.width === 2100 && d.canvas?.height === 2970 ? 'selected' : ''}>A4 Portrait (2100×2970)</option>
-        <option value="2970x2100" ${d.canvas?.width === 2970 && d.canvas?.height === 2100 ? 'selected' : ''}>A4 Landscape (2970×2100)</option>
+        ${canvasSizeOptionsHTML(d.canvas)}
       </select>
+      <div class="empty-msg">Changing this rescales every slide's coordinates and px-valued sizes to fit the new canvas.</div>
     </div></div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label><input type="checkbox" id="d-show-num" ${d.showSlideNumbers ? 'checked' : ''}> Show slide numbers</label>
     </div></div>
+    <h4 style="margin-top:12px">Default transition</h4>
+    <div class="empty-msg">Used for slides set to "Default (deck)". A per-slide transition still overrides this.</div>
+    <div class="row"><div style="flex:1">
+      <label>Type</label>
+      <select id="d-tr-type">
+        <option value="" ${!d.transition?.type || d.transition.type === 'none' ? 'selected' : ''}>None</option>
+        <option value="fade" ${d.transition?.type === 'fade' ? 'selected' : ''}>Fade</option>
+        <option value="slide-left" ${d.transition?.type === 'slide-left' ? 'selected' : ''}>Slide left</option>
+        <option value="slide-right" ${d.transition?.type === 'slide-right' ? 'selected' : ''}>Slide right</option>
+        <option value="zoom-in" ${d.transition?.type === 'zoom-in' ? 'selected' : ''}>Zoom in</option>
+        <option value="zoom-out" ${d.transition?.type === 'zoom-out' ? 'selected' : ''}>Zoom out</option>
+      </select>
+    </div></div>
+    <div id="d-tr-extra" style="display:${d.transition?.type && d.transition.type !== 'none' ? 'block' : 'none'}">
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Duration (ms)</label><input type="number" id="d-tr-dur" min="50" max="2000" step="50" value="${d.transition?.duration || 400}"></div>
+        <div><label>Easing</label>
+          <select id="d-tr-ease">
+            <option value="ease" ${(d.transition?.easing || 'ease') === 'ease' ? 'selected' : ''}>ease</option>
+            <option value="linear" ${d.transition?.easing === 'linear' ? 'selected' : ''}>linear</option>
+            <option value="ease-in" ${d.transition?.easing === 'ease-in' ? 'selected' : ''}>ease-in</option>
+            <option value="ease-out" ${d.transition?.easing === 'ease-out' ? 'selected' : ''}>ease-out</option>
+            <option value="ease-in-out" ${d.transition?.easing === 'ease-in-out' ? 'selected' : ''}>ease-in-out</option>
+          </select>
+        </div>
+      </div>
+    </div>
   `;
 }
 
@@ -3337,14 +3859,18 @@ function wireSlideInspector(sl) {
   $('i-tr-type').onchange = () => {
     const type = $('i-tr-type').value;
     if (!type) {
+      // "Default (deck)" — drop the slide override so the deck-wide default applies.
       delete sl.transition;
+    } else if (type === 'none') {
+      // Explicit off for this slide regardless of the deck default.
+      sl.transition = { type: 'none' };
     } else {
       sl.transition = sl.transition || {};
       sl.transition.type = type;
       if (!sl.transition.duration) sl.transition.duration = 400;
       if (!sl.transition.easing)   sl.transition.easing   = 'ease';
     }
-    $('i-tr-extra').style.display = type ? 'block' : 'none';
+    $('i-tr-extra').style.display = (type && type !== 'none') ? 'block' : 'none';
     markDirty();
   };
   $('i-tr-dur').oninput = () => {
@@ -3377,14 +3903,32 @@ function wireSlideInspector(sl) {
     }
     markDirty(); renderCanvas();
   };
-  $('d-canvas-size').onchange = () => {
-    const parts = $('d-canvas-size').value.split('x');
-    d.canvas = { width: parseInt(parts[0], 10), height: parseInt(parts[1], 10) };
-    fitCanvas();
-    renderCanvas();
+  $('d-canvas-size').onchange = () => rescaleCanvasFromPicker(d);
+  $('d-show-num').onchange = () => { d.showSlideNumbers = $('d-show-num').checked; markDirty(); };
+
+  $('d-tr-type').onchange = () => {
+    const type = $('d-tr-type').value;
+    if (!type) {
+      delete d.transition;
+    } else {
+      d.transition = d.transition || {};
+      d.transition.type = type;
+      if (!d.transition.duration) d.transition.duration = 400;
+      if (!d.transition.easing)   d.transition.easing   = 'ease';
+    }
+    $('d-tr-extra').style.display = type ? 'block' : 'none';
     markDirty();
   };
-  $('d-show-num').onchange = () => { d.showSlideNumbers = $('d-show-num').checked; markDirty(); };
+  $('d-tr-dur').oninput = () => {
+    d.transition = d.transition || {};
+    d.transition.duration = parseInt($('d-tr-dur').value, 10) || 400;
+    markDirty();
+  };
+  $('d-tr-ease').onchange = () => {
+    d.transition = d.transition || {};
+    d.transition.easing = $('d-tr-ease').value;
+    markDirty();
+  };
 }
 
 function elementInspectorHTML(el) {
@@ -5313,29 +5857,38 @@ function scheduleHistorySnapshot() {
 
 async function saveNow() {
   if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
-  // Capture editor-owned fields locally; the slide order on disk is the
-  // authoritative source for `slides` (it changes via slide CRUD endpoints,
-  // not via this editor's deck UI), so we never overwrite it here.
   state.deck.title = $('deck-title').value;
   const editorOwned = {
     title: state.deck.title,
     author: state.deck.author || '',
     canvas: state.deck.canvas,
     theme: state.deck.theme || {},
+    transition: state.deck.transition || null,
     showSlideNumbers: !!state.deck.showSlideNumbers,
   };
+
+  const staleConflicts = [];   // 409 with no merge possible
+  const mergeConflicts = [];   // 200 with X-Slides-Conflicts header
+  let slideGone = null;        // 410 — slide deleted concurrently
 
   const deckTask = (async () => {
     const fresh = await api.deck();
     const merged = { ...fresh, ...editorOwned };
-    // Keep `slides` from the fresh read.
     merged.slides = fresh.slides || [];
-    const written = await api.putDeck(merged);
-    state.deck = written;
-    state.slideIDs = written.slides || [];
-    // Reflect any new slides that landed out-of-band (e.g. another tab,
-    // direct API call) without nuking the user's selection.
-    if (written.slides && written.slides.length !== document.querySelectorAll('.thumb').length) {
+    // Server merges against fresh.version as the base; any slide-CRUD by
+    // another tab between fresh-read and put is reconciled there.
+    const res = await api.putDeck(merged, fresh.version || 0);
+    if (res.status === 409) {
+      staleConflicts.push({ kind: 'deck', current: res.body });
+      return;
+    }
+    if (!res.ok) throw new Error('deck save failed: ' + res.status);
+    state.deck = res.body;
+    state.slideIDs = res.body.slides || [];
+    if (res.conflicts) {
+      mergeConflicts.push({ kind: 'deck', conflicts: res.conflicts });
+    }
+    if (res.body.slides && res.body.slides.length !== document.querySelectorAll('.thumb').length) {
       await refreshThumbs();
     }
   })();
@@ -5343,21 +5896,162 @@ async function saveNow() {
   const tasks = [deckTask];
   if (state.currentSlide) {
     const id = state.currentSlide.id;
-    tasks.push(api.putSlide(state.currentSlide).then(async () => {
+    const expected = state.currentSlideVersion || 0;
+    const localCopy = state.currentSlide;
+    tasks.push((async () => {
+      const res = await api.putSlide(localCopy, expected);
+      if (res.status === 410) {
+        slideGone = id;
+        return;
+      }
+      if (res.status === 409) {
+        staleConflicts.push({ kind: 'slide', id, current: res.body, mine: localCopy });
+        return;
+      }
+      if (!res.ok) throw new Error('slide save failed: ' + res.status);
+      // Two cases for what the server wrote back:
+      //   (1) clean save — version bumped by exactly +1. Our local model
+      //       still matches what's on disk; just record the new version so
+      //       the *next* save's If-Match is correct, and leave the undo
+      //       stack alone.
+      //   (2) merge happened — server reconciled our edits with concurrent
+      //       changes from another editor. Local model is now diverged from
+      //       disk; replace it with the merged result and reset history (we
+      //       can't safely keep undo snapshots that don't reflect the
+      //       merged state).
+      if (state.currentSlide && state.currentSlide.id === id) {
+        const cleanSave = !res.conflicts && (res.body.version || 0) === expected + 1;
+        // Always advance the sync point — even on a merge, the server's
+        // current version is what our next save's If-Match must reference.
+        state.currentSlideVersion = res.body.version || 0;
+        if (!cleanSave) {
+          // Merge happened: server reconciled our edits with another
+          // editor's. Replace local model and reset history (old undo
+          // snapshots don't reflect the merged state).
+          state.currentSlide = res.body;
+          resetHistoryToCurrent();
+          renderCanvas();
+          renderInspector();
+        }
+      }
+      if (res.conflicts) {
+        mergeConflicts.push({ kind: 'slide', id, conflicts: res.conflicts });
+      }
       state.thumbHTML[id] = await api.render(id);
-      state.slideTitles[id] = state.currentSlide.title || '';
+      state.slideTitles[id] = res.body.title || '';
       renderRail();
-    }));
+    })());
   }
   await Promise.all(tasks);
+
+  if (slideGone) {
+    alert(`The slide "${slideGone}" was deleted by another editor while you were working. ` +
+          `Your in-progress edits are still in your browser; switch slides to discard them, ` +
+          `or duplicate the current state into a new slide to keep your work.`);
+    // Don't clear dirty — the user still holds local edits to a now-gone slide.
+    $('dirty').textContent = '⚠ slide deleted remotely';
+    $('dirty').classList.remove('clean');
+    return;
+  }
+
+  if (staleConflicts.length) {
+    showSaveConflict(staleConflicts);
+    return;
+  }
+
   state.dirty = false;
   $('dirty').textContent = '✓ saved';
   $('dirty').classList.add('clean');
+
+  if (mergeConflicts.length) {
+    showMergeOverrideToast(mergeConflicts);
+  }
+}
+
+// showMergeOverrideToast tells the user that some of their edits were
+// overridden by another editor's concurrent change. Non-blocking — the save
+// already succeeded and their unconflicted edits are saved.
+function showMergeOverrideToast(items) {
+  const lines = [];
+  for (const it of items) {
+    const c = it.conflicts;
+    if (it.kind === 'slide') {
+      const counts = [];
+      if (c.el.length) counts.push(`${c.el.length} element${c.el.length === 1 ? '' : 's'}`);
+      if (c.fields.length) counts.push(c.fields.join('/'));
+      lines.push(`Slide: ${counts.join(', ')} overridden by another editor`);
+    } else if (it.kind === 'deck') {
+      const counts = [];
+      if (c.deckFields.length) counts.push(c.deckFields.join('/'));
+      if (c.slides.length) counts.push(`${c.slides.length} slide${c.slides.length === 1 ? '' : 's'}`);
+      lines.push(`Deck: ${counts.join(', ')} overridden by another editor`);
+    }
+  }
+  // Cheap, visible, dismissable — alert is acceptable for v1; a proper toast
+  // component can replace this in Phase 4 polish.
+  console.warn('merge override:', items);
+  const banner = $('dirty');
+  banner.textContent = '⚠ merged · ' + lines[0];
+  banner.classList.remove('clean');
+  banner.title = lines.join('\n');
+  // Clear after the user makes their next edit; markDirty resets the text.
+}
+
+// Surface a save conflict. For each conflicted entity (deck or slide) the
+// user can either "Keep mine" (force-save with the server's new version as
+// If-Match — overwriting whatever the other tab wrote) or "Take theirs"
+// (discard local changes, snapshot to undo first so it's recoverable).
+function showSaveConflict(conflicts) {
+  const banner = $('dirty');
+  banner.textContent = '⚠ conflict — click to resolve';
+  banner.classList.remove('clean');
+  banner.onclick = async () => {
+    banner.onclick = null;
+    for (const c of conflicts) {
+      const choice = await promptConflictChoice(c);
+      if (choice === 'mine') {
+        if (c.kind === 'slide') {
+          state.currentSlideVersion = c.current ? c.current.version || 0 : 0;
+        } else if (c.kind === 'deck') {
+          state.deck.version = c.current ? c.current.version : 0;
+        }
+      } else if (choice === 'theirs') {
+        if (c.kind === 'slide') {
+          // Snapshot to undo first so the user can recover their edits.
+          scheduleHistorySnapshot();
+          state.currentSlide = c.current;
+          state.currentSlideVersion = c.current.version || 0;
+          resetHistoryToCurrent();
+          renderCanvas();
+          renderInspector();
+        } else if (c.kind === 'deck') {
+          state.deck = c.current;
+          state.slideIDs = c.current.slides || [];
+          await refreshThumbs();
+        }
+      }
+    }
+    // Retry the save with whatever the user decided to keep.
+    saveNow();
+  };
+}
+
+// Minimal blocking prompt — `confirm()` is enough for v1 of the conflict UI.
+// Returns 'mine' | 'theirs' | 'cancel'.
+function promptConflictChoice(c) {
+  const label = c.kind === 'slide' ? `slide "${c.current?.title || c.id}"` : 'deck';
+  const ok = confirm(
+    `Conflict on ${label}: another editor saved while you were working.\n\n` +
+    `OK = keep your changes (overwrite theirs)\n` +
+    `Cancel = take their changes (discard yours; can be undone)`
+  );
+  return Promise.resolve(ok ? 'mine' : 'theirs');
 }
 
 // ---------- Slide CRUD ----------
 
 async function addSlide() {
+  const after = state.currentSlide && state.currentSlide.id;
   const created = await api.newSlide({
     background: { color: '#ffffff' },
     elements: [{
@@ -5370,7 +6064,7 @@ async function addSlide() {
       z: 1,
       content: { markdown: 'New slide', fontSize: '96px', color: '#222' },
     }],
-  });
+  }, after);
   state.deck = await api.deck();
   state.slideIDs = state.deck.slides;
   await refreshThumbs();
@@ -5968,6 +6662,48 @@ function uiConfirm(title, msg, okText = 'OK') {
   });
 }
 
+// askEmailModal pops the welcome modal and resolves with a valid email.
+// Used in --no-admin mode for the presence/Gravatar identity. Closing the
+// modal isn't allowed (no cancel button, Escape disabled) — boot needs an
+// answer before it can continue.
+function askEmailModal(prefill = '') {
+  return new Promise(resolve => {
+    const m = $('email-modal');
+    const input = $('email-input');
+    const err = $('email-err');
+    const okBtn = $('email-ok');
+    input.value = prefill;
+    err.textContent = '';
+    m.hidden = false;
+    setTimeout(() => input.focus(), 30);
+
+    function trySubmit() {
+      const v = input.value.trim().toLowerCase();
+      if (!/^\S+@\S+\.\S+$/.test(v)) {
+        err.textContent = 'Please enter a valid email address.';
+        input.focus();
+        return;
+      }
+      cleanup();
+      m.hidden = true;
+      resolve(v);
+    }
+    function onKey(e) {
+      if (e.key === 'Enter') { e.preventDefault(); trySubmit(); }
+      // Escape ignored on purpose — the user must enter a name.
+    }
+    function cleanup() {
+      okBtn.onclick = null;
+      input.onkeydown = null;
+      document.removeEventListener('keydown', onKey);
+    }
+
+    okBtn.onclick = trySubmit;
+    input.onkeydown = onKey;
+    document.addEventListener('keydown', onKey);
+  });
+}
+
 async function deleteAsset(a) {
   // Find out how many slides reference it so the confirm prompt is honest.
   let refs = 0;
@@ -5997,6 +6733,7 @@ async function deleteAsset(a) {
   if (updatedSlides > 0) {
     if (state.currentID) {
       state.currentSlide = await api.slide(state.currentID);
+      state.currentSlideVersion = state.currentSlide.version || 0;
       resetHistoryToCurrent();
       renderCanvas();
       renderInspector();
@@ -6031,6 +6768,7 @@ async function startRenameAsset(a) {
   if (result.updatedSlides > 0) {
     if (state.currentID) {
       state.currentSlide = await api.slide(state.currentID);
+      state.currentSlideVersion = state.currentSlide.version || 0;
       resetHistoryToCurrent();
       renderCanvas();
       renderInspector();

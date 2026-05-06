@@ -19,8 +19,14 @@ const (
 	passcodeFile = ".passcode.json"
 	slidesDir    = "slides"
 	assetsDir    = "assets"
+	historyDir   = ".history" // sibling of slides/, holds versioned snapshots
 	deckPerm     = 0o644
 	deckDPerm    = 0o755
+
+	// historyKeep is the number of past versions retained per entity (slide or
+	// deck). Older versions are pruned after each write. Slides are small JSON,
+	// so 20 is cheap and gives merge a useful base window.
+	historyKeep = 20
 )
 
 // Passcode is the on-disk shape of .passcode.json, a sidecar to deck.json that
@@ -32,7 +38,43 @@ type Passcode struct {
 	Hash     string `json:"hash"` // bcrypt
 }
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound         = errors.New("not found")
+	ErrVersionMismatch  = errors.New("version mismatch")
+)
+
+// readSlideVersion returns the on-disk Version field for id, or 0 if the file
+// is missing or unparseable. Used by If-Match checks where we only need the
+// version, not the whole slide. Caller must hold the per-id lock.
+func (s *Store) readSlideVersion(id string) int64 {
+	b, err := os.ReadFile(s.slidePath(id))
+	if err != nil {
+		return 0
+	}
+	var probe struct {
+		Version int64 `json:"version"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return 0
+	}
+	return probe.Version
+}
+
+// readDeckVersion returns the on-disk Version field of deck.json, or 0 if the
+// file is missing or unparseable. Caller must hold the @deck lock.
+func (s *Store) readDeckVersion() int64 {
+	b, err := os.ReadFile(filepath.Join(s.root, deckFile))
+	if err != nil {
+		return 0
+	}
+	var probe struct {
+		Version int64 `json:"version"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return 0
+	}
+	return probe.Version
+}
 
 type Store struct {
 	root string
@@ -50,7 +92,7 @@ func Open(root string) (*Store, error) {
 	}
 	s := &Store{root: root, locks: map[string]*sync.Mutex{}}
 	if _, err := os.Stat(filepath.Join(root, deckFile)); errors.Is(err, os.ErrNotExist) {
-		if err := s.WriteDeck(model.Deck{
+		if _, err := s.WriteDeck(model.Deck{
 			Title:  filepath.Base(root),
 			Canvas: model.DefaultCanvas(),
 			Slides: []string{},
@@ -103,7 +145,7 @@ func (s *Store) reconcileDeck() error {
 	}
 	dropped := len(deck.Slides) - len(kept)
 	deck.Slides = append(kept, orphans...)
-	if err := s.WriteDeck(deck); err != nil {
+	if _, err := s.WriteDeck(deck); err != nil {
 		return err
 	}
 	if len(orphans) > 0 || dropped > 0 {
@@ -204,17 +246,50 @@ func (s *Store) ReadDeck() (model.Deck, error) {
 	return d, nil
 }
 
-func (s *Store) WriteDeck(d model.Deck) error {
+func (s *Store) WriteDeck(d model.Deck) (model.Deck, error) {
 	m := s.lockFor("@deck")
 	m.Lock()
 	defer m.Unlock()
+	return s.writeDeckLocked(d)
+}
+
+// WriteDeckIfMatch writes the deck only if the on-disk version equals
+// expected. Returns ErrVersionMismatch when stale. expected==0 means "no
+// version check" (legacy clients).
+func (s *Store) WriteDeckIfMatch(d model.Deck, expected int64) (model.Deck, error) {
+	m := s.lockFor("@deck")
+	m.Lock()
+	defer m.Unlock()
+	if expected != 0 {
+		current := s.readDeckVersion()
+		if current != expected {
+			return d, ErrVersionMismatch
+		}
+	}
+	return s.writeDeckLocked(d)
+}
+
+// writeDeckLocked is the inner write — caller must hold @deck lock. Bumps
+// Version monotonically (incoming Version is ignored; server is authoritative).
+// Returns the deck as written so callers can echo the new Version back.
+func (s *Store) writeDeckLocked(d model.Deck) (model.Deck, error) {
 	if d.Canvas.Width == 0 || d.Canvas.Height == 0 {
 		d.Canvas = model.DefaultCanvas()
 	}
 	if d.Slides == nil {
 		d.Slides = []string{}
 	}
-	return writeJSONAtomic(filepath.Join(s.root, deckFile), d)
+	d.Version = s.readDeckVersion() + 1
+	if err := writeJSONAtomic(filepath.Join(s.root, deckFile), d); err != nil {
+		return d, err
+	}
+	// History snapshot: best-effort. A failure here means the merge code may
+	// later fall back to "no base available → conflict" for this version, but
+	// the primary write already succeeded so we don't surface the error.
+	if err := s.snapshotDeck(d); err != nil {
+		log.Printf("warn: deck history snapshot v%d failed: %v", d.Version, err)
+	}
+	return d, nil
 }
 
 func (s *Store) ReadSlide(id string) (model.Slide, error) {
@@ -238,20 +313,158 @@ func (s *Store) ReadSlide(id string) (model.Slide, error) {
 	return sl, nil
 }
 
-func (s *Store) WriteSlide(sl model.Slide) error {
+func (s *Store) WriteSlide(sl model.Slide) (model.Slide, error) {
 	if !validID(sl.ID) {
-		return fmt.Errorf("invalid id")
+		return sl, fmt.Errorf("invalid id")
 	}
 	if err := model.ValidateNoNestedContainers(sl.Elements); err != nil {
-		return fmt.Errorf("invalid slide: %w", err)
+		return sl, fmt.Errorf("invalid slide: %w", err)
 	}
 	m := s.lockFor(sl.ID)
 	m.Lock()
 	defer m.Unlock()
+	return s.writeSlideLocked(sl)
+}
+
+// WriteSlideIfMatch writes the slide only if the on-disk version equals
+// expected. Returns ErrVersionMismatch when stale. expected==0 means "no
+// version check" (legacy clients or first-time writes).
+func (s *Store) WriteSlideIfMatch(sl model.Slide, expected int64) (model.Slide, error) {
+	if !validID(sl.ID) {
+		return sl, fmt.Errorf("invalid id")
+	}
+	if err := model.ValidateNoNestedContainers(sl.Elements); err != nil {
+		return sl, fmt.Errorf("invalid slide: %w", err)
+	}
+	m := s.lockFor(sl.ID)
+	m.Lock()
+	defer m.Unlock()
+	if expected != 0 {
+		current := s.readSlideVersion(sl.ID)
+		if current != expected {
+			return sl, ErrVersionMismatch
+		}
+	}
+	return s.writeSlideLocked(sl)
+}
+
+// writeSlideLocked is the inner write — caller must hold the per-id lock.
+// Bumps Version monotonically (incoming Version is ignored). Returns the slide
+// as written (with the new Version) so callers can echo it back to clients.
+func (s *Store) writeSlideLocked(sl model.Slide) (model.Slide, error) {
 	if sl.Elements == nil {
 		sl.Elements = []model.Element{}
 	}
-	return writeJSONAtomic(s.slidePath(sl.ID), sl)
+	sl.Version = s.readSlideVersion(sl.ID) + 1
+	if err := writeJSONAtomic(s.slidePath(sl.ID), sl); err != nil {
+		return sl, err
+	}
+	if err := s.snapshotSlide(sl); err != nil {
+		log.Printf("warn: slide %s history snapshot v%d failed: %v", sl.ID, sl.Version, err)
+	}
+	return sl, nil
+}
+
+// snapshotSlide writes sl into .history/slides/<id>/<version>.json and prunes
+// the oldest snapshots above historyKeep. Best-effort — caller must hold the
+// per-id write lock so the snapshot reflects the just-written file.
+func (s *Store) snapshotSlide(sl model.Slide) error {
+	dir := filepath.Join(s.root, historyDir, slidesDir, sl.ID)
+	if err := os.MkdirAll(dir, deckDPerm); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("%020d.json", sl.Version)
+	if err := writeJSONAtomic(filepath.Join(dir, name), sl); err != nil {
+		return err
+	}
+	return pruneHistory(dir, historyKeep)
+}
+
+// snapshotDeck writes d into .history/deck/<version>.json and prunes.
+func (s *Store) snapshotDeck(d model.Deck) error {
+	dir := filepath.Join(s.root, historyDir, "deck")
+	if err := os.MkdirAll(dir, deckDPerm); err != nil {
+		return err
+	}
+	name := fmt.Sprintf("%020d.json", d.Version)
+	if err := writeJSONAtomic(filepath.Join(dir, name), d); err != nil {
+		return err
+	}
+	return pruneHistory(dir, historyKeep)
+}
+
+// pruneHistory deletes the oldest .json files in dir, keeping keep newest.
+// Snapshot filenames are zero-padded versions so lexical sort == version sort.
+func pruneHistory(dir string, keep int) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	if len(names) <= keep {
+		return nil
+	}
+	sort.Strings(names)
+	for _, n := range names[:len(names)-keep] {
+		if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReadSlideAtVersion returns the historical snapshot at version v. Returns
+// (zero, false, nil) when the snapshot has been pruned out — callers must
+// treat that as "no base available, fall back to conflict-on-overlap."
+func (s *Store) ReadSlideAtVersion(id string, v int64) (model.Slide, bool, error) {
+	var sl model.Slide
+	if !validID(id) || v <= 0 {
+		return sl, false, nil
+	}
+	path := filepath.Join(s.root, historyDir, slidesDir, id, fmt.Sprintf("%020d.json", v))
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return sl, false, nil
+	}
+	if err != nil {
+		return sl, false, err
+	}
+	if err := json.Unmarshal(b, &sl); err != nil {
+		return sl, false, fmt.Errorf("decode slide history %s v%d: %w", id, v, err)
+	}
+	if sl.Elements == nil {
+		sl.Elements = []model.Element{}
+	}
+	return sl, true, nil
+}
+
+// ReadDeckAtVersion returns the historical deck snapshot at version v.
+func (s *Store) ReadDeckAtVersion(v int64) (model.Deck, bool, error) {
+	var d model.Deck
+	if v <= 0 {
+		return d, false, nil
+	}
+	path := filepath.Join(s.root, historyDir, "deck", fmt.Sprintf("%020d.json", v))
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return d, false, nil
+	}
+	if err != nil {
+		return d, false, err
+	}
+	if err := json.Unmarshal(b, &d); err != nil {
+		return d, false, fmt.Errorf("decode deck history v%d: %w", v, err)
+	}
+	if d.Slides == nil {
+		d.Slides = []string{}
+	}
+	return d, true, nil
 }
 
 func (s *Store) DeleteSlide(id string) error {
@@ -289,7 +502,7 @@ func (s *Store) RewriteAssetRefs(oldName, newName string) (int, error) {
 		}
 		changed := rewriteSlideAssetRefs(&sl, oldName, newName)
 		if changed {
-			if err := s.WriteSlide(sl); err != nil {
+			if _, err := s.WriteSlide(sl); err != nil {
 				return updated, fmt.Errorf("write slide %s: %w", id, err)
 			}
 			updated++

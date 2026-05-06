@@ -1150,8 +1150,12 @@ async function showCurrent(opts = {}) {
     fetch('/api/slide/render?id=' + encodeURIComponent(id) + '&live=1', { method: 'POST' }).then(r => r.text()),
   ]);
 
-  // Determine transition parameters.
-  const tr = slideData.transition;
+  // Determine transition parameters. Slide-level wins; otherwise fall back
+  // to the deck-wide default. A slide explicitly set to "none" disables
+  // transitions for that slide regardless of the deck default.
+  const slTr = slideData.transition;
+  const deckTr = deck && deck.transition;
+  const tr = (slTr && slTr.type) ? slTr : deckTr;
   const trType = (tr && tr.type && tr.type !== 'none') ? tr.type : null;
   const trDur  = (tr && tr.duration) ? tr.duration : 400;
   const trEase = (tr && tr.easing)   ? tr.easing   : 'ease';

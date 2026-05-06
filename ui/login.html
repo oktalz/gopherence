@@ -59,8 +59,8 @@
   <h1 id="title">Unlock Deck</h1>
   <p id="sub">This deck requires a passcode to access the editor.</p>
   
-  <label for="user">Username</label>
-  <input type="text" id="user" placeholder="Any username (for audit)">
+  <label for="user">Email</label>
+  <input type="email" id="user" autocomplete="email" placeholder="you@example.com">
   
   <label for="pass">Passcode</label>
   <input type="password" id="pass" placeholder="••••••••">
@@ -96,10 +96,14 @@
   }
 
   $('btn').onclick = async () => {
-    const username = $('user').value.trim();
+    const username = $('user').value.trim().toLowerCase();
     const passcode = $('pass').value;
     if (!username || !passcode) {
-      $('err').textContent = 'Username and passcode are required.';
+      $('err').textContent = 'Email and passcode are required.';
+      return;
+    }
+    if (!/^\S+@\S+\.\S+$/.test(username)) {
+      $('err').textContent = 'Please enter a valid email address.';
       return;
     }
 

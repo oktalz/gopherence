@@ -36,8 +36,9 @@
         <h2 id="auth-title" style="margin:0 0 4px;font-size:18px;">Unlock</h2>
         <p id="auth-sub" style="margin:0 0 16px;color:#aaa;font-size:13px;"></p>
         <label style="display:block;margin-bottom:8px;color:#aaa;font-size:12px;
-               text-transform:uppercase;letter-spacing:0.5px;">Username</label>
-        <input id="auth-user" type="text" autocomplete="username"
+               text-transform:uppercase;letter-spacing:0.5px;">Email</label>
+        <input id="auth-user" type="email" autocomplete="email"
+               placeholder="you@example.com"
                style="width:100%;box-sizing:border-box;background:#111;color:#eee;
                       border:1px solid #444;border-radius:4px;padding:8px;
                       font:inherit;margin-bottom:12px;">
@@ -98,7 +99,7 @@
     const setMode = state.set;
     $('auth-title').textContent = setMode ? 'Set passcode' : 'Unlock';
     $('auth-sub').textContent = setMode
-      ? 'No passcode is configured for this deck yet. Choose a username and passcode now — it will gate edits, runs, and file writes from here on.'
+      ? 'No passcode is configured for this deck yet. Enter your email and a passcode now — your email is used for the avatar (Gravatar) and labelling collaborator presence.'
       : 'This deck requires a passcode to edit, run terminals, or save files.';
     $('auth-pass2-row').style.display = setMode ? 'block' : 'none';
     $('auth-user').value = state.username || sessionStorage.getItem(USER_KEY) || '';
@@ -115,10 +116,11 @@
 
   async function submitModal() {
     const $ = id => modalEl.querySelector('#' + id);
-    const username = $('auth-user').value.trim();
+    const username = $('auth-user').value.trim().toLowerCase();
     const passcode = $('auth-pass').value;
     const setMode = $('auth-pass2-row').style.display !== 'none';
-    if (!username) { showError('Username is required.'); return; }
+    if (!username) { showError('Email is required.'); return; }
+    if (!/^\S+@\S+\.\S+$/.test(username)) { showError('Please enter a valid email address.'); return; }
     if (!passcode)  { showError('Passcode is required.'); return; }
     if (setMode) {
       if (passcode.length < 4) { showError('Passcode must be at least 4 characters.'); return; }
