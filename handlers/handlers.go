@@ -1641,7 +1641,15 @@ func (d *deps) renderSlide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, render.Slide(deck, sl))
+	// `live=1` returns the slide with actions intact (initActions applied as
+	// the base state, data-actions emitted) — used by the viewer so the
+	// runtime can play animations. The default form collapses all actions to
+	// their end state, which is what thumbnails and the print view want.
+	if r.URL.Query().Get("live") == "1" {
+		_, _ = io.WriteString(w, render.Slide(deck, sl))
+		return
+	}
+	_, _ = io.WriteString(w, render.SlideForPrint(deck, sl))
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

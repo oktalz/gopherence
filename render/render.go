@@ -114,6 +114,14 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.QRCodeContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderQRCode(b, el, style, c)
+	case "container":
+		var c model.ContainerContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderContainer(b, d, el, c)
+	case "table":
+		var c model.TableContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderTable(b, d, el, style, c)
 	default:
 		fmt.Fprintf(b, `<div class="el el-unknown" style="%s">[unknown:%s]</div>`,
 			style, html.EscapeString(el.Type))
@@ -278,18 +286,50 @@ func renderImage(b *strings.Builder, el model.Element, style string, c model.Ima
 		animAttrs(el), style, html.EscapeString(c.Src), html.EscapeString(fit))
 }
 
+// shapePolygons maps a shape name to a viewBox="0 0 100 100" polygon points string.
+// Shapes that aren't polygons (rect, ellipse, line, heart) are handled separately.
+var shapePolygons = map[string]string{
+	"triangle":      "50,0 100,100 0,100",
+	"diamond":       "50,0 100,50 50,100 0,50",
+	"pentagon":      "50,0 100,38 82,100 18,100 0,38",
+	"hexagon":       "25,0 75,0 100,50 75,100 25,100 0,50",
+	"octagon":       "30,0 70,0 100,30 100,70 70,100 30,100 0,70 0,30",
+	"star":          "50,0 61,35 98,35 68,57 79,91 50,70 21,91 32,57 2,35 39,35",
+	"arrow-right":   "0,30 60,30 60,10 100,50 60,90 60,70 0,70",
+	"arrow-left":    "100,30 40,30 40,10 0,50 40,90 40,70 100,70",
+	"arrow-up":      "30,100 30,40 10,40 50,0 90,40 70,40 70,100",
+	"arrow-down":    "30,0 30,60 10,60 50,100 90,60 70,60 70,0",
+	"parallelogram": "20,0 100,0 80,100 0,100",
+	"trapezoid":     "20,0 80,0 100,100 0,100",
+	"cross":         "35,0 65,0 65,35 100,35 100,65 65,65 65,100 35,100 35,65 0,65 0,35 35,35",
+	"chevron-right": "0,0 50,0 100,50 50,100 0,100 50,50",
+}
+
+// heartPath is a heart shape rendered in viewBox="0 0 100 100".
+const heartPath = "M50,90 C50,90 10,60 10,35 C10,18 22,8 35,8 C42,8 47,12 50,18 C53,12 58,8 65,8 C78,8 90,18 90,35 C90,60 50,90 50,90 Z"
+
 func renderShape(b *strings.Builder, el model.Element, style string, c model.ShapeContent) {
 	fmt.Fprintf(b, `<div class="el el-shape"%s style="%s">`, animAttrs(el), style)
+	fill := html.EscapeString(orDef(c.Fill, "#cccccc"))
+	stroke := html.EscapeString(orDef(c.Stroke, "none"))
 	switch c.Shape {
 	case "ellipse":
 		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><ellipse cx="50%%" cy="50%%" rx="50%%" ry="50%%" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-			html.EscapeString(orDef(c.Fill, "#cccccc")), html.EscapeString(orDef(c.Stroke, "none")), c.StrokeWidth)
+			fill, stroke, c.StrokeWidth)
 	case "line":
 		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><line x1="0" y1="50%%" x2="100%%" y2="50%%" stroke="%s" stroke-width="%d"/></svg>`,
 			html.EscapeString(orDef(c.Stroke, "#000")), orInt(c.StrokeWidth, 2))
+	case "heart":
+		fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="%s" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+			heartPath, fill, stroke, c.StrokeWidth)
 	default:
-		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><rect x="0" y="0" width="100%%" height="100%%" rx="%d" ry="%d" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-			c.Radius, c.Radius, html.EscapeString(orDef(c.Fill, "#cccccc")), html.EscapeString(orDef(c.Stroke, "none")), c.StrokeWidth)
+		if pts, ok := shapePolygons[c.Shape]; ok {
+			fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 100 100" preserveAspectRatio="none"><polygon points="%s" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+				pts, fill, stroke, c.StrokeWidth)
+		} else {
+			fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><rect x="0" y="0" width="100%%" height="100%%" rx="%d" ry="%d" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+				c.Radius, c.Radius, fill, stroke, c.StrokeWidth)
+		}
 	}
 	b.WriteString(`</div>`)
 }
@@ -378,6 +418,211 @@ func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string
 	} else {
 		fmt.Fprintf(b, `<pre style="%s"><code class="language-%s">%s</code></pre>`,
 			preStyle.String(), html.EscapeString(lang), html.EscapeString(source))
+	}
+	b.WriteString(`</div>`)
+}
+
+func renderTable(b *strings.Builder, d model.Deck, el model.Element, style string, c model.TableContent) {
+	border := model.TableBorder{}
+	if c.Border != nil {
+		border = *c.Border
+	}
+	pad := c.CellPadding
+	if pad < 0 {
+		pad = 0
+	}
+	// Outer wrapper inherits absolute positioning + transform from elementStyle.
+	fmt.Fprintf(b, `<div class="el el-table"%s style="%s">`, animAttrs(el), style)
+
+	var inner strings.Builder
+	inner.WriteString(`width:100%;height:100%;border-collapse:collapse;table-layout:fixed;`)
+	if c.FontSize != "" {
+		fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(c.FontSize))
+	}
+	if c.FontFamily != "" {
+		fmt.Fprintf(&inner, "font-family:%s;", html.EscapeString(c.FontFamily))
+	}
+	if c.Color != "" {
+		fmt.Fprintf(&inner, "color:%s;", html.EscapeString(c.Color))
+	}
+	fmt.Fprintf(b, `<table style="%s">`, inner.String())
+
+	// Column widths via <colgroup>; nil/zero/missing widths fall back to auto.
+	if len(c.Columns) > 0 {
+		b.WriteString(`<colgroup>`)
+		for _, col := range c.Columns {
+			if col.Width != nil && *col.Width > 0 {
+				fmt.Fprintf(b, `<col style="width:%dpx">`, *col.Width)
+			} else {
+				b.WriteString(`<col>`)
+			}
+		}
+		b.WriteString(`</colgroup>`)
+	}
+
+	cellBorder := ""
+	if border.Width > 0 {
+		col := orDef(border.Color, "#cccccc")
+		cellBorder = fmt.Sprintf("border:%dpx solid %s;", border.Width, html.EscapeString(col))
+	}
+	cellPad := fmt.Sprintf("padding:%dpx;", pad)
+
+	// Element-level Align is applied as the table-wide default for cell
+	// content. Per-cell align overrides it (cell.Align takes precedence).
+	tableHAlign := "left"
+	switch el.Align.H {
+	case "center":
+		tableHAlign = "center"
+	case "right":
+		tableHAlign = "right"
+	}
+	tableVAlign := "top"
+	switch el.Align.V {
+	case "middle":
+		tableVAlign = "middle"
+	case "bottom":
+		tableVAlign = "bottom"
+	}
+
+	for ri, row := range c.Rows {
+		isHeader := c.HeaderRow && ri == 0
+		if row.Height != nil && *row.Height > 0 {
+			fmt.Fprintf(b, `<tr style="height:%dpx">`, *row.Height)
+		} else {
+			b.WriteString(`<tr>`)
+		}
+		for _, cell := range row.Cells {
+			tag := "td"
+			if isHeader {
+				tag = "th"
+			}
+
+			if cell.IsContainerCell() {
+				// Container-mode cell: act as a positioned ancestor so its
+				// child elements (absolute positions in cell-local coords)
+				// resolve against this cell's content box. We use an inner
+				// <div> for the relative-positioning frame because the
+				// browser may collapse padding-box semantics on a TD; the
+				// inner div is a clean block that absolute children can
+				// resolve to.
+				cellStyle := cellBorder + "padding:0;vertical-align:top;overflow:hidden;"
+				if cell.Background != "" {
+					cellStyle += "background:" + html.EscapeString(cell.Background) + ";"
+				}
+				clip := true
+				if cell.ClipOverflow != nil {
+					clip = *cell.ClipOverflow
+				}
+				innerOverflow := "hidden"
+				if !clip {
+					innerOverflow = "visible"
+				}
+				innerStyle := fmt.Sprintf(
+					"position:relative;width:100%%;height:100%%;overflow:%s;",
+					innerOverflow,
+				)
+				fmt.Fprintf(b, `<%s style="%s"><div class="el-table-cell-container" style="%s">`,
+					tag, cellStyle, innerStyle)
+				for _, child := range cell.Elements {
+					if child.Type == "container" || child.Type == "table" {
+						continue // defensive: write-time validator should reject these
+					}
+					renderElement(b, d, child)
+				}
+				fmt.Fprintf(b, `</div></%s>`, tag)
+				continue
+			}
+
+			// Markdown cell — current behavior.
+			align := cell.Align
+			switch align {
+			case "left", "center", "right":
+			default:
+				align = tableHAlign
+			}
+			vAlign := tableVAlign
+			switch cell.VAlign {
+			case "top":
+				vAlign = "top"
+			case "middle":
+				vAlign = "middle"
+			case "bottom":
+				vAlign = "bottom"
+			}
+			cellStyle := cellBorder + cellPad +
+				"vertical-align:" + vAlign + ";text-align:" + align + ";" +
+				"overflow:hidden;word-wrap:break-word;"
+			if cell.Color != "" {
+				cellStyle += "color:" + html.EscapeString(cell.Color) + ";"
+			}
+			if cell.Background != "" {
+				cellStyle += "background:" + html.EscapeString(cell.Background) + ";"
+			}
+			if cell.FontSize != "" {
+				cellStyle += "font-size:" + html.EscapeString(cell.FontSize) + ";"
+			}
+			if cell.FontFamily != "" {
+				cellStyle += "font-family:" + html.EscapeString(cell.FontFamily) + ";"
+			}
+			if isHeader {
+				cellStyle += "font-weight:700;"
+			}
+			fmt.Fprintf(b, `<%s style="%s">%s</%s>`, tag, cellStyle, renderMarkdown(cell.Markdown), tag)
+		}
+		b.WriteString(`</tr>`)
+	}
+
+	b.WriteString(`</table></div>`)
+}
+
+func renderContainer(b *strings.Builder, d model.Deck, el model.Element, c model.ContainerContent) {
+	// Containers want their own positioning + transform from elementStyle, but
+	// not the flex/text-align inheritance that would leak into child text — so
+	// build a minimal style block here instead of reusing elementStyle.
+	var s strings.Builder
+	fmt.Fprintf(&s, "position:absolute;left:%dpx;top:%dpx;width:%dpx;height:%dpx;z-index:%d;",
+		el.Position.X, el.Position.Y, el.Size.W, el.Size.H, el.Z)
+	sx, sy := el.Transform.Scale.X, el.Transform.Scale.Y
+	if sx == 0 {
+		sx = 1
+	}
+	if sy == 0 {
+		sy = 1
+	}
+	fmt.Fprintf(&s, "transform:rotate(%ddeg) scale(%g,%g) skew(%ddeg,%ddeg);transform-origin:center center;",
+		el.Transform.Rotate, sx, sy, el.Transform.Skew.X, el.Transform.Skew.Y)
+	if el.Opacity != nil {
+		fmt.Fprintf(&s, "opacity:%g;", *el.Opacity)
+	}
+	clip := true
+	if c.ClipOverflow != nil {
+		clip = *c.ClipOverflow
+	}
+	if clip {
+		s.WriteString("overflow:hidden;")
+	}
+	if c.Shape == "ellipse" {
+		s.WriteString("border-radius:50%;")
+	}
+	if c.Background != nil {
+		if c.Background.Color != "" {
+			fmt.Fprintf(&s, "background-color:%s;", html.EscapeString(c.Background.Color))
+		}
+		if c.Background.Image != "" {
+			fmt.Fprintf(&s, "background-image:url('%s');background-size:cover;background-position:center;",
+				html.EscapeString(c.Background.Image))
+		}
+	}
+	if css := sanitizeCustomCSS(el.CustomCSS); css != "" {
+		s.WriteString(css)
+	}
+	fmt.Fprintf(b, `<div class="el el-container"%s style="%s">`, animAttrs(el), s.String())
+	for _, child := range c.Children {
+		if child.Type == "container" {
+			// Defensive: should be blocked at write time; skip silently.
+			continue
+		}
+		renderElement(b, d, child)
 	}
 	b.WriteString(`</div>`)
 }

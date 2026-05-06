@@ -1132,7 +1132,7 @@ async function showCurrent(opts = {}) {
   // Fetch slide JSON (for transition config + notes) and rendered HTML in parallel.
   const [slideData, html] = await Promise.all([
     fetch('/api/slide?id=' + encodeURIComponent(id)).then(r => r.json()),
-    fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text()),
+    fetch('/api/slide/render?id=' + encodeURIComponent(id) + '&live=1', { method: 'POST' }).then(r => r.text()),
   ]);
 
   // Determine transition parameters.

@@ -242,6 +242,9 @@ func (s *Store) WriteSlide(sl model.Slide) error {
 	if !validID(sl.ID) {
 		return fmt.Errorf("invalid id")
 	}
+	if err := model.ValidateNoNestedContainers(sl.Elements); err != nil {
+		return fmt.Errorf("invalid slide: %w", err)
+	}
 	m := s.lockFor(sl.ID)
 	m.Lock()
 	defer m.Unlock()

@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 const (
 	CanvasWidth  = 1920
@@ -66,6 +69,7 @@ type Element struct {
 	Z         int             `json:"z"`
 	Opacity   *float64        `json:"opacity,omitempty"`
 	GroupID   string          `json:"groupId,omitempty"`
+	LockRatio bool            `json:"lockRatio,omitempty"` // when true, user resize preserves w/h ratio. Actions/init actions still set sizes freely.
 	Animation   *Animation      `json:"animation,omitempty"` // legacy; preserved for read-compat
 	Actions     []Action        `json:"actions,omitempty"`
 	InitActions []ActionTo      `json:"initActions,omitempty"` // applied at load time as instant property writes; logically part of the element's base state
@@ -154,6 +158,145 @@ type CodeContent struct {
 
 type EmbedContent struct {
 	HTML string `json:"html"`
+}
+
+// TableContent is a data-table grid of cells. v1 cells hold markdown only;
+// the cell shape is reserved (TableCell.Elements is unused in v1) so a
+// future "layout grid" feature can put arbitrary elements in a cell without
+// migrating existing decks.
+type TableContent struct {
+	Rows        []TableRow    `json:"rows"`
+	Columns     []TableColumn `json:"columns,omitempty"`
+	HeaderRow   bool          `json:"headerRow,omitempty"`
+	Border      *TableBorder  `json:"border,omitempty"`
+	CellPadding int           `json:"cellPadding,omitempty"`
+	FontSize    string        `json:"fontSize,omitempty"`
+	FontFamily  string        `json:"fontFamily,omitempty"`
+	Color       string        `json:"color,omitempty"`
+}
+
+type TableRow struct {
+	Cells  []TableCell `json:"cells"`
+	Height *int        `json:"height,omitempty"` // nil = auto-fit; pixels = pinned
+}
+
+type TableCell struct {
+	// Mode selects how the cell renders. Empty / "markdown" → Markdown is
+	// rendered (default). "container" → cell behaves like a Container
+	// element: children live in cell.Elements with positions relative to
+	// the cell's content box.
+	Mode       string `json:"mode,omitempty"`
+	Markdown   string `json:"markdown,omitempty"`
+	Align      string `json:"align,omitempty"`      // left | center | right (overrides table default)
+	VAlign     string `json:"vAlign,omitempty"`     // top | middle | bottom (overrides table default)
+	Color      string `json:"color,omitempty"`      // text color override
+	Background string `json:"background,omitempty"` // cell fill
+	FontSize   string `json:"fontSize,omitempty"`   // overrides table fontSize
+	FontFamily string `json:"fontFamily,omitempty"` // overrides table fontFamily
+	// Elements: only consulted when Mode == "container". Children with
+	// positions relative to the cell's content box (top-left after padding).
+	// Containers and tables are rejected as children at write time.
+	Elements     []Element `json:"elements,omitempty"`
+	ClipOverflow *bool     `json:"clipOverflow,omitempty"` // container mode; default true
+}
+
+// IsContainerCell reports whether the cell renders child Elements instead
+// of Markdown. Centralised so renderers and validators stay consistent.
+func (c TableCell) IsContainerCell() bool {
+	return c.Mode == "container"
+}
+
+type TableColumn struct {
+	Width *int `json:"width,omitempty"` // nil = auto/equal share
+}
+
+type TableBorder struct {
+	Color string `json:"color,omitempty"`
+	Width int    `json:"width,omitempty"`
+}
+
+// ContainerContent groups other elements. Children's Position is interpreted
+// relative to the container's top-left in canvas pixels. Children outside the
+// container box are clipped (overflow:hidden). Containers may not be nested.
+//
+// Shape controls the container's visual bounds. "" / "rect" (default) is the
+// rectangular container box; "ellipse" rounds the box into an ellipse (full
+// circle when W==H), affecting both background painting and child clipping.
+type ContainerContent struct {
+	Children     []Element   `json:"children"`
+	Background   *Background `json:"background,omitempty"`
+	ClipOverflow *bool       `json:"clipOverflow,omitempty"` // default true
+	Shape        string      `json:"shape,omitempty"`        // "" | "rect" | "ellipse"
+}
+
+// ContainerChildren returns the parsed children of a container element, or
+// nil for non-container elements / parse errors. The returned slice is
+// freshly allocated; mutating it does not affect el.Content.
+func ContainerChildren(el Element) []Element {
+	if el.Type != "container" || len(el.Content) == 0 {
+		return nil
+	}
+	var c ContainerContent
+	if err := json.Unmarshal(el.Content, &c); err != nil {
+		return nil
+	}
+	return c.Children
+}
+
+// TableCells parses a table element's cells into a flat slice of
+// (rowIndex, colIndex, cell) tuples. Returns nil for non-table elements
+// or parse failures.
+func TableCells(el Element) []TableCell {
+	if el.Type != "table" || len(el.Content) == 0 {
+		return nil
+	}
+	var c TableContent
+	if err := json.Unmarshal(el.Content, &c); err != nil {
+		return nil
+	}
+	out := make([]TableCell, 0)
+	for _, row := range c.Rows {
+		out = append(out, row.Cells...)
+	}
+	return out
+}
+
+// ValidateNoNestedContainers enforces flatness across both Container
+// elements and container-mode table cells:
+//   - A Container's children may not include another Container.
+//   - A container-cell's elements may not include a Container or a Table.
+//   - A Container's children may not include a Table (mirrors the cell rule
+//     so users can't smuggle a table inside a container that the editor
+//     would later refuse to nest).
+func ValidateNoNestedContainers(elements []Element) error {
+	for _, el := range elements {
+		switch el.Type {
+		case "container":
+			for _, ch := range ContainerChildren(el) {
+				if ch.Type == "container" {
+					return fmt.Errorf("container %s contains nested container %s", el.ID, ch.ID)
+				}
+				if ch.Type == "table" {
+					return fmt.Errorf("container %s contains table %s; tables can't be nested inside containers", el.ID, ch.ID)
+				}
+			}
+		case "table":
+			for _, cell := range TableCells(el) {
+				if !cell.IsContainerCell() {
+					continue
+				}
+				for _, ch := range cell.Elements {
+					if ch.Type == "container" {
+						return fmt.Errorf("table %s contains container cell with nested container %s", el.ID, ch.ID)
+					}
+					if ch.Type == "table" {
+						return fmt.Errorf("table %s contains container cell with nested table %s", el.ID, ch.ID)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 type MermaidContent struct {

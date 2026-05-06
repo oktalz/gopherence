@@ -272,6 +272,39 @@ html, body {
   outline-style: dashed;
 }
 
+.canvas-scaler .el.el-container {
+  outline: 1px dashed #888;
+  outline-offset: -1px;
+}
+
+.canvas-scaler .el.el-container.active-container {
+  outline: 2px dashed #ff8c00;
+  outline-offset: -2px;
+}
+
+.canvas-scaler .el-table td.cell-active,
+.canvas-scaler .el-table th.cell-active {
+  outline: 2px dashed #ff8c00;
+  outline-offset: -2px;
+}
+
+.canvas-scaler .el-table td.container-cell-active,
+.canvas-scaler .el-table th.container-cell-active {
+  outline: 2px dashed #ff8c00;
+  outline-offset: -2px;
+}
+
+.canvas-scaler .tbl-divider {
+  background: transparent;
+  transition: background 80ms ease;
+  pointer-events: auto;
+}
+.canvas-scaler .tbl-divider.tbl-divider-col { cursor: col-resize !important; }
+.canvas-scaler .tbl-divider.tbl-divider-row { cursor: row-resize !important; }
+.canvas-scaler .tbl-divider:hover {
+  background: rgba(0, 122, 204, 0.4);
+}
+
 .canvas-scaler .marquee {
   position: absolute;
   border: 1px dashed #007acc;

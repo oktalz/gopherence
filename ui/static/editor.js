@@ -14,7 +14,226 @@ const state = {
   history: { stack: [], cursor: -1 }, // per-slide undo stack; reset on slide select
   clipboard: null,      // last-copied element (in-process)
   showEndState: localStorage.getItem('slides.showEndState') === '1', // view-only: render elements at their post-action state
+  activeContainerID: null, // when set, click/drag operates on this container's children
+  // While a table cell is the active cell, the inspector swaps to per-cell
+  // controls (markdown textarea + alignment + colors + font). Set by
+  // double-click on a cell, cleared by click outside the table or Esc.
+  activeCell: null, // { tableID, row, col }
+  // When entered into a container-mode cell (so child elements are picked
+  // and dragged individually), this points at it. Mirrors activeContainerID
+  // but for table cells; mutually exclusive with it.
+  activeContainerCell: null, // { tableID, row, col }
 };
+
+// ---------- Container helpers ----------
+
+// findContainer returns the live container element by id, or null. Walks slide
+// root only — containers don't nest.
+function findContainer(id) {
+  if (!id) return null;
+  const sl = state.currentSlide;
+  if (!sl) return null;
+  const c = sl.elements.find(e => e.id === id && e.type === 'container');
+  return c || null;
+}
+
+// containerChildren returns a live reference to a container element's children
+// array, creating it if missing. Mutating the returned array mutates the model.
+function containerChildren(c) {
+  if (!c) return null;
+  if (!c.content) c.content = { children: [] };
+  if (!Array.isArray(c.content.children)) c.content.children = [];
+  return c.content.children;
+}
+
+// tableContainerCells iterates every container-mode cell of a table element
+// and yields { row, col, cell, elements } where `elements` is a live array.
+// Used by walk helpers to reach into table cells without each call site
+// re-implementing the lookup.
+function tableContainerCells(tableEl) {
+  const out = [];
+  if (!tableEl || tableEl.type !== 'table') return out;
+  const rows = tableEl.content?.rows;
+  if (!Array.isArray(rows)) return out;
+  rows.forEach((row, ri) => {
+    if (!Array.isArray(row?.cells)) return;
+    row.cells.forEach((cell, ci) => {
+      if (!cell || cell.mode !== 'container') return;
+      if (!Array.isArray(cell.elements)) cell.elements = [];
+      out.push({ row: ri, col: ci, cell, elements: cell.elements });
+    });
+  });
+  return out;
+}
+
+// findContainerCell locates a specific container-mode cell by (tableID, row,
+// col). Returns { tableEl, row, col, cell, elements } or null.
+function findContainerCell(ref) {
+  if (!ref) return null;
+  const sl = state.currentSlide;
+  if (!sl) return null;
+  const tableEl = sl.elements.find(e => e.id === ref.tableID && e.type === 'table');
+  if (!tableEl) return null;
+  const cell = tableEl.content?.rows?.[ref.row]?.cells?.[ref.col];
+  if (!cell || cell.mode !== 'container') return null;
+  if (!Array.isArray(cell.elements)) cell.elements = [];
+  return { tableEl, row: ref.row, col: ref.col, cell, elements: cell.elements };
+}
+
+// cellRectInCanvas reads the DOM to discover a cell's rendered position and
+// size in canvas-coordinate space (pre-scale). Returns null if the table or
+// cell isn't in the DOM yet (e.g. between renders). Children of container
+// cells use this to translate cell-local positions to canvas-absolute coords.
+function cellRectInCanvas(tableID, ri, ci) {
+  const scaler = document.getElementById('canvas-scaler');
+  if (!scaler) return null;
+  const sel = `[data-id="${CSS.escape(tableID)}"] td[data-row="${ri}"][data-col="${ci}"], [data-id="${CSS.escape(tableID)}"] th[data-row="${ri}"][data-col="${ci}"]`;
+  const td = scaler.querySelector(sel);
+  if (!td) return null;
+  const sRect = scaler.getBoundingClientRect();
+  const tRect = td.getBoundingClientRect();
+  const s = state.scale || 1;
+  return {
+    x: (tRect.left - sRect.left) / s,
+    y: (tRect.top - sRect.top) / s,
+    w: tRect.width / s,
+    h: tRect.height / s,
+  };
+}
+
+// findElementAndOwner walks the slide and returns { el, owner, container,
+// cellRef }. `owner` is the live array containing `el`. The element's parent
+// is encoded in exactly one of `container` (the parent Container element) or
+// `cellRef` ({ tableID, row, col } when the parent is a container-mode cell).
+// Slide-root elements have both null.
+function findElementAndOwner(id) {
+  const sl = state.currentSlide;
+  if (!sl || !id) return null;
+  for (const e of sl.elements) {
+    if (e.id === id) return { el: e, owner: sl.elements, container: null, cellRef: null };
+    if (e.type === 'container') {
+      const kids = containerChildren(e);
+      const ch = kids.find(k => k.id === id);
+      if (ch) return { el: ch, owner: kids, container: e, cellRef: null };
+    }
+    if (e.type === 'table') {
+      for (const cc of tableContainerCells(e)) {
+        const ch = cc.elements.find(k => k.id === id);
+        if (ch) {
+          return {
+            el: ch,
+            owner: cc.elements,
+            container: null,
+            cellRef: { tableID: e.id, row: cc.row, col: cc.col },
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// elementContainer returns the parent container of `id`, or null if at root.
+function elementContainer(id) {
+  const r = findElementAndOwner(id);
+  return r ? r.container : null;
+}
+
+// targetCollection returns the array a newly-added element should be
+// appended to: the active container-cell's elements when entered, the
+// active container's children otherwise, or the slide root.
+function targetCollection() {
+  const sl = state.currentSlide;
+  const acc = findContainerCell(state.activeContainerCell);
+  if (acc) return acc.elements;
+  const ac = findContainer(state.activeContainerID);
+  if (ac) return containerChildren(ac);
+  return sl.elements;
+}
+
+// removeElementsByID removes every element whose id is in `ids` from the
+// slide root, from every container's children, and from every container
+// cell's elements. In-place.
+function removeElementsByID(ids) {
+  const sl = state.currentSlide;
+  if (!sl || !ids || !ids.size) return;
+  sl.elements = sl.elements.filter(x => !ids.has(x.id));
+  for (const e of sl.elements) {
+    if (e.type === 'container') {
+      const kids = containerChildren(e);
+      const kept = kids.filter(k => !ids.has(k.id));
+      if (kept.length !== kids.length) e.content.children = kept;
+    } else if (e.type === 'table') {
+      for (const cc of tableContainerCells(e)) {
+        const kept = cc.elements.filter(k => !ids.has(k.id));
+        if (kept.length !== cc.elements.length) cc.cell.elements = kept;
+      }
+    }
+  }
+}
+
+// allElements yields every editable element on the slide: slide-root,
+// container children, and container-cell children. Each entry includes
+// `container` (when nested in a Container element) and `cellRef` (when
+// nested in a container-mode table cell) — at most one is set.
+function allElements() {
+  const sl = state.currentSlide;
+  const out = [];
+  if (!sl) return out;
+  for (const e of sl.elements) {
+    out.push({ el: e, container: null, cellRef: null });
+    if (e.type === 'container') {
+      for (const ch of containerChildren(e)) {
+        if (ch.type === 'container') continue;
+        out.push({ el: ch, container: e, cellRef: null });
+      }
+    } else if (e.type === 'table') {
+      for (const cc of tableContainerCells(e)) {
+        for (const ch of cc.elements) {
+          if (ch.type === 'container' || ch.type === 'table') continue;
+          out.push({
+            el: ch,
+            container: null,
+            cellRef: { tableID: e.id, row: cc.row, col: cc.col },
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// absPos returns an element's position in canvas-absolute coords. Adds the
+// parent's top-left when the element lives inside a Container, or the live
+// rendered cell rect's origin when it lives inside a container-mode cell.
+function absPos(el) {
+  const r = findElementAndOwner(el.id);
+  const p = visiblePos(el);
+  if (!r) return p;
+  if (r.container) {
+    const cp = visiblePos(r.container);
+    return { x: cp.x + p.x, y: cp.y + p.y };
+  }
+  if (r.cellRef) {
+    const rect = cellRectInCanvas(r.cellRef.tableID, r.cellRef.row, r.cellRef.col);
+    if (rect) return { x: rect.x + p.x, y: rect.y + p.y };
+    return p;
+  }
+  return p;
+}
+
+// parentOriginInCanvas returns the canvas-absolute top-left of an element's
+// parent (Container or container cell), or {0,0} when at slide root. Used by
+// handle/snap math to translate cell-local positions into canvas coords.
+function parentOriginInCanvas(ownerInfo) {
+  if (!ownerInfo) return { x: 0, y: 0 };
+  if (ownerInfo.container) return visiblePos(ownerInfo.container);
+  if (ownerInfo.cellRef) {
+    const rect = cellRectInCanvas(ownerInfo.cellRef.tableID, ownerInfo.cellRef.row, ownerInfo.cellRef.col);
+    if (rect) return { x: rect.x, y: rect.y };
+  }
+  return { x: 0, y: 0 };
+}
 
 const HISTORY_MAX = 100;
 const SNAP_DIST = 8;  // canvas-px tolerance for snap
@@ -77,11 +296,34 @@ function redo() {
 
 function applyHistorySnapshot(snap) {
   state.currentSlide = JSON.parse(snap);
-  // Drop selections that no longer reference live elements.
-  const ids = new Set(state.currentSlide.elements.map(x => x.id));
+  // Drop selections that no longer reference live elements anywhere
+  // (slide root, containers, or container-mode cells).
+  const ids = new Set();
+  for (const e of state.currentSlide.elements) {
+    ids.add(e.id);
+    if (e.type === 'container') {
+      for (const k of containerChildren(e)) ids.add(k.id);
+    } else if (e.type === 'table') {
+      for (const cc of tableContainerCells(e)) {
+        for (const k of cc.elements) ids.add(k.id);
+      }
+    }
+  }
   state.selectedIDs = new Set([...state.selectedIDs].filter(id => ids.has(id)));
   if (!ids.has(state.selectedElID)) {
     state.selectedElID = state.selectedIDs.size ? [...state.selectedIDs][0] : null;
+  }
+  if (state.activeContainerID && !findContainer(state.activeContainerID)) {
+    state.activeContainerID = null;
+  }
+  if (state.activeContainerCell && !findContainerCell(state.activeContainerCell)) {
+    state.activeContainerCell = null;
+  }
+  if (state.activeCell) {
+    const t = state.currentSlide.elements.find(e => e.id === state.activeCell.tableID);
+    const valid = t && t.type === 'table' &&
+      t.content?.rows?.[state.activeCell.row]?.cells?.[state.activeCell.col];
+    if (!valid) state.activeCell = null;
   }
   markDirty();
   renderCanvas();
@@ -431,6 +673,22 @@ async function boot() {
   // Click-empty-canvas to deselect (or start marquee).
   $('canvas-area').addEventListener('mousedown', e => {
     if (e.target === $('canvas-area') || e.target === $('canvas-scaler') || e.target.classList.contains('canvas-stage')) {
+      // If a table cell is active, clicking outside any element clears it.
+      if (state.activeCell) {
+        clearActiveCell();
+        return;
+      }
+      // If we're entered into a container cell, exit it first.
+      if (state.activeContainerCell) {
+        exitActiveContainerCell();
+        return;
+      }
+      // If we're inside a container, an empty-canvas click first exits the
+      // container (one click = leave; second click = start marquee).
+      if (state.activeContainerID) {
+        exitActiveContainer();
+        return;
+      }
       startMarquee(e);
     }
   });
@@ -612,7 +870,8 @@ function renderCanvas(skipFit) {
     scaler.appendChild(buildElementNode(view));
   }
   if (state.selectedElID && !state.showEndState) {
-    const sel = sl.elements.find(e => e.id === state.selectedElID);
+    const r = findElementAndOwner(state.selectedElID);
+    const sel = r ? r.el : null;
     if (sel) {
       // Action ghosts and selection handles operate on the *base* element —
       // dragging mutates el.position directly. Inits aren't applied here, so
@@ -621,7 +880,11 @@ function renderCanvas(skipFit) {
       // init values from the inspector to move it visually.
       const ghosts = buildActionGhosts(sel);
       for (const g of ghosts) scaler.appendChild(g);
-      scaler.appendChild(buildHandles(sel));
+      // For elements inside a container or container-cell the handles still
+      // render in canvas-absolute coords (the scaler is the canvas root), so
+      // we add the parent's top-left as an offset.
+      const offset = parentOriginInCanvas(r);
+      scaler.appendChild(buildHandles(sel, offset));
     }
   }
   // Step-order badges: one per click-trigger action across all elements.
@@ -691,7 +954,11 @@ function buildElementNode(el) {
   const node = document.createElement('div');
   const sel = state.selectedIDs.has(el.id);
   const primary = el.id === state.selectedElID;
-  node.className = 'el el-' + el.type + (sel ? ' selected' : '') + (primary && state.selectedIDs.size > 1 ? ' primary' : '');
+  const active = el.id === state.activeContainerID;
+  node.className = 'el el-' + el.type
+    + (sel ? ' selected' : '')
+    + (primary && state.selectedIDs.size > 1 ? ' primary' : '')
+    + (active ? ' active-container' : '');
   node.dataset.id = el.id;
   applyElementStyle(node, el);
   switch (el.type) {
@@ -704,13 +971,359 @@ function buildElementNode(el) {
     case 'terminal': fillTerminal(node, el); break;
     case 'mermaid': fillMermaid(node, el); break;
     case 'qrcode': fillQRCode(node, el); break;
+    case 'container': fillContainer(node, el); break;
+    case 'table': fillTable(node, el); break;
     default:       node.textContent = '[unknown:' + el.type + ']';
   }
   node.addEventListener('mousedown', e => onElementMouseDown(e, el));
+  if (el.type === 'container') {
+    node.addEventListener('dblclick', e => onContainerDoubleClick(e, el));
+  }
   if (el.type === 'text') {
     node.addEventListener('dblclick', e => startTextEdit(e, el));
   }
   return node;
+}
+
+function fillContainer(node, el) {
+  const c = el.content || {};
+  if (c.background) {
+    if (c.background.color) node.style.backgroundColor = c.background.color;
+    if (c.background.image) {
+      node.style.backgroundImage = `url('${c.background.image}')`;
+      node.style.backgroundSize = 'cover';
+      node.style.backgroundPosition = 'center';
+    }
+  }
+  // Reset flex/text-align so child styling isn't inherited from the container
+  // (applyElementStyle sets flex + text-align based on container's own align,
+  // which would leak into text children).
+  node.style.display = 'block';
+  node.style.alignItems = '';
+  node.style.justifyContent = '';
+  node.style.textAlign = '';
+  // overflow defaults to hidden via applyElementStyle; honor clipOverflow=false
+  if (c.clipOverflow === false) node.style.overflow = 'visible';
+  if (c.shape === 'ellipse') node.style.borderRadius = '50%';
+  else node.style.borderRadius = '';
+  const children = Array.isArray(c.children) ? c.children : [];
+  const sorted = [...children].sort((a, b) => (a.z || 0) - (b.z || 0));
+  for (const child of sorted) {
+    if (child.type === 'container') continue; // defensive: no nesting
+    const view = state.showEndState ? collapseElementToEndState(child) : applyInitsJS(child);
+    node.appendChild(buildElementNode(view));
+  }
+}
+
+function fillTable(node, el) {
+  const c = el.content || {};
+  // Reset the flex/text-align that applyElementStyle sets — table layout
+  // needs the wrapper to be a plain block so the <table> fills it cleanly.
+  node.style.display = 'block';
+  node.style.alignItems = '';
+  node.style.justifyContent = '';
+  node.style.textAlign = '';
+
+  const rows = Array.isArray(c.rows) ? c.rows : [];
+  const cols = Array.isArray(c.columns) ? c.columns : [];
+  const border = c.border || { color: '#cccccc', width: 0 };
+  const pad = Number.isFinite(c.cellPadding) ? c.cellPadding : 8;
+
+  const table = document.createElement('table');
+  table.style.width = '100%';
+  table.style.height = '100%';
+  table.style.borderCollapse = 'collapse';
+  table.style.tableLayout = 'fixed';
+  if (c.fontSize) table.style.fontSize = c.fontSize;
+  if (c.fontFamily) table.style.fontFamily = c.fontFamily;
+  if (c.color) table.style.color = c.color;
+
+  if (cols.length) {
+    const cg = document.createElement('colgroup');
+    for (const col of cols) {
+      const co = document.createElement('col');
+      if (col && Number.isFinite(col.width) && col.width > 0) {
+        co.style.width = col.width + 'px';
+      }
+      cg.appendChild(co);
+    }
+    table.appendChild(cg);
+  }
+
+  const cellBorder = (border.width > 0)
+    ? `${border.width}px solid ${border.color || '#cccccc'}`
+    : '';
+
+  // Element-level alignment is applied as the table-wide default for cell
+  // content. A per-cell `align` overrides this default.
+  const tableHAlign = (el.align?.h === 'center' || el.align?.h === 'right') ? el.align.h : 'left';
+  const tableVAlign = el.align?.v === 'middle' ? 'middle' :
+                      el.align?.v === 'bottom' ? 'bottom' : 'top';
+
+  const isActive = (ri, ci) =>
+    state.activeCell &&
+    state.activeCell.tableID === el.id &&
+    state.activeCell.row === ri &&
+    state.activeCell.col === ci;
+
+  const isActiveContainerCell = (ri, ci) =>
+    state.activeContainerCell &&
+    state.activeContainerCell.tableID === el.id &&
+    state.activeContainerCell.row === ri &&
+    state.activeContainerCell.col === ci;
+
+  rows.forEach((row, ri) => {
+    const tr = document.createElement('tr');
+    if (row && Number.isFinite(row.height) && row.height > 0) {
+      tr.style.height = row.height + 'px';
+    }
+    const isHeader = !!c.headerRow && ri === 0;
+    const cells = Array.isArray(row.cells) ? row.cells : [];
+    cells.forEach((cell, ci) => {
+      const td = document.createElement(isHeader ? 'th' : 'td');
+      td.dataset.row = ri;
+      td.dataset.col = ci;
+      if (cellBorder) td.style.border = cellBorder;
+      if (isActive(ri, ci)) td.classList.add('cell-active');
+
+      if (cell && cell.mode === 'container') {
+        // Container cell: render children absolutely inside an inner block.
+        td.style.padding = '0';
+        td.style.verticalAlign = 'top';
+        td.style.overflow = 'hidden';
+        if (cell.background) td.style.background = cell.background;
+        if (isActiveContainerCell(ri, ci)) td.classList.add('container-cell-active');
+        const inner = document.createElement('div');
+        inner.className = 'el-table-cell-container';
+        inner.style.position = 'relative';
+        inner.style.width = '100%';
+        inner.style.height = '100%';
+        inner.style.overflow = (cell.clipOverflow === false) ? 'visible' : 'hidden';
+        const children = Array.isArray(cell.elements) ? cell.elements : [];
+        const sorted = [...children].sort((a, b) => (a.z || 0) - (b.z || 0));
+        for (const child of sorted) {
+          if (child.type === 'container' || child.type === 'table') continue;
+          const view = state.showEndState ? collapseElementToEndState(child) : applyInitsJS(child);
+          inner.appendChild(buildElementNode(view));
+        }
+        td.appendChild(inner);
+        tr.appendChild(td);
+        return;
+      }
+
+      // Markdown cell.
+      td.style.padding = pad + 'px';
+      td.style.verticalAlign = (cell && (cell.vAlign === 'top' || cell.vAlign === 'middle' || cell.vAlign === 'bottom'))
+        ? cell.vAlign : tableVAlign;
+      td.style.overflow = 'hidden';
+      td.style.wordWrap = 'break-word';
+      td.style.textAlign = (cell && (cell.align === 'center' || cell.align === 'right' || cell.align === 'left'))
+        ? cell.align : tableHAlign;
+      if (cell && cell.color) td.style.color = cell.color;
+      if (cell && cell.background) td.style.background = cell.background;
+      if (cell && cell.fontSize) td.style.fontSize = cell.fontSize;
+      if (cell && cell.fontFamily) td.style.fontFamily = cell.fontFamily;
+      if (isHeader) td.style.fontWeight = '700';
+      td.innerHTML = inlineMd((cell && cell.markdown) || '');
+      tr.appendChild(td);
+    });
+    table.appendChild(tr);
+  });
+
+  node.appendChild(table);
+  // Cell editing is wired via the manual dblclick detector in
+  // onElementMouseDown — see lastClick handling. We don't attach a DOM
+  // 'dblclick' listener here because re-rendering on the first click would
+  // destroy the node before the browser could fire it.
+
+  // Install row/column divider drag-strips after the browser lays out the
+  // table so we can read each cell's rendered rect. Strips are absolutely
+  // positioned within the table-element wrapper (`node`), overlapping the
+  // boundary line so users can grab them. Only shown when the table is the
+  // primary selection — keeps the canvas uncluttered otherwise.
+  if (state.selectedElID === el.id && !state.showEndState) {
+    requestAnimationFrame(() => installTableDividerStrips(node, table, el));
+  }
+}
+
+function installTableDividerStrips(wrapper, table, el) {
+  if (!wrapper.isConnected || !table.isConnected) return;
+  // Remove any leftover strips from a previous render.
+  wrapper.querySelectorAll('.tbl-divider').forEach(d => d.remove());
+
+  const c = el.content || {};
+  const rows = Array.isArray(c.rows) ? c.rows : [];
+  if (!rows.length) return;
+  const cols = Array.isArray(c.columns) ? c.columns : [];
+  const colCount = cols.length || (rows[0]?.cells?.length || 0);
+  const STRIP = 8; // px, hit zone
+
+  // Use offset* properties so coords are in wrapper-local layout pixels —
+  // unaffected by the canvas-scaler / element-transform scale chain (which
+  // would double-apply if we used getBoundingClientRect).
+  const tableLeft = table.offsetLeft;
+  const tableTop = table.offsetTop;
+  const tableWidth = table.offsetWidth;
+  const tableHeight = table.offsetHeight;
+
+  const firstRow = table.querySelector('tr');
+  if (!firstRow) return;
+  const firstRowCells = firstRow.querySelectorAll('td,th');
+
+  // Column dividers — at the right edge of each cell except the last.
+  for (let ci = 0; ci < colCount - 1; ci++) {
+    const td = firstRowCells[ci];
+    if (!td) continue;
+    // td.offsetLeft is relative to its offsetParent (usually the <table>),
+    // so add tableLeft to get wrapper-local x.
+    const x = tableLeft + td.offsetLeft + td.offsetWidth;
+    const strip = document.createElement('div');
+    strip.className = 'tbl-divider tbl-divider-col';
+    strip.style.cssText = `position:absolute;left:${x - STRIP / 2}px;top:${tableTop}px;width:${STRIP}px;height:${tableHeight}px;z-index:9990;`;
+    strip.addEventListener('mousedown', e => startColResize(e, el, ci));
+    wrapper.appendChild(strip);
+  }
+
+  // Row dividers — at the bottom of each row except the last.
+  const trList = table.querySelectorAll('tr');
+  for (let ri = 0; ri < rows.length - 1; ri++) {
+    const tr = trList[ri];
+    if (!tr) continue;
+    const y = tableTop + tr.offsetTop + tr.offsetHeight;
+    const strip = document.createElement('div');
+    strip.className = 'tbl-divider tbl-divider-row';
+    strip.style.cssText = `position:absolute;left:${tableLeft}px;top:${y - STRIP / 2}px;width:${tableWidth}px;height:${STRIP}px;z-index:9990;`;
+    strip.addEventListener('mousedown', e => startRowResize(e, el, ri));
+    wrapper.appendChild(strip);
+  }
+}
+
+function startColResize(ev, el, ci) {
+  ev.stopPropagation();
+  ev.preventDefault();
+  pushHistory();
+  const c = el.content || {};
+  if (!Array.isArray(c.columns)) c.columns = [];
+  while (c.columns.length <= ci + 1) c.columns.push({});
+  // Starting widths come from the live DOM so dragging from an "auto"
+  // state pins the current pixel width.
+  const td = document.querySelector(`[data-id="${CSS.escape(el.id)}"] td[data-col="${ci}"], [data-id="${CSS.escape(el.id)}"] th[data-col="${ci}"]`);
+  const tdNext = document.querySelector(`[data-id="${CSS.escape(el.id)}"] td[data-col="${ci + 1}"], [data-id="${CSS.escape(el.id)}"] th[data-col="${ci + 1}"]`);
+  if (!td) return;
+  const s = state.scale || 1;
+  const startW = td.getBoundingClientRect().width / s;
+  const startNextW = tdNext ? tdNext.getBoundingClientRect().width / s : 0;
+  const startX = ev.clientX;
+  function move(e) {
+    const dx = (e.clientX - startX) / s;
+    const nw = Math.max(20, Math.round(startW + dx));
+    c.columns[ci].width = nw;
+    // Pin neighbour too so the table doesn't reflow other columns.
+    if (tdNext) {
+      const nnw = Math.max(20, Math.round(startNextW - dx));
+      c.columns[ci + 1].width = nnw;
+    }
+    renderCanvas(true);
+    renderInspector();
+  }
+  function up() {
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+    commitDirty();
+    renderCanvas();
+  }
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+}
+
+function startRowResize(ev, el, ri) {
+  ev.stopPropagation();
+  ev.preventDefault();
+  pushHistory();
+  const c = el.content || {};
+  if (!Array.isArray(c.rows) || !c.rows[ri]) return;
+  const tr = document.querySelectorAll(`[data-id="${CSS.escape(el.id)}"] tr`)[ri];
+  if (!tr) return;
+  const s = state.scale || 1;
+  const startH = tr.getBoundingClientRect().height / s;
+  const startY = ev.clientY;
+  function move(e) {
+    const dy = (e.clientY - startY) / s;
+    const nh = Math.max(20, Math.round(startH + dy));
+    c.rows[ri].height = nh;
+    renderCanvas(true);
+    renderInspector();
+  }
+  function up() {
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+    commitDirty();
+    renderCanvas();
+  }
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+}
+
+// activateCell makes the given cell the "active cell" for the inspector.
+// All editing of cell content/style happens via the inspector — no inline
+// contentEditable. The active cell is highlighted by fillTable.
+function activateCell(el, ri, ci) {
+  if (!el || el.type !== 'table' || !el.content || !Array.isArray(el.content.rows)) return;
+  const row = el.content.rows[ri];
+  if (!row || !Array.isArray(row.cells)) return;
+  if (!row.cells[ci]) row.cells[ci] = { markdown: '' };
+  state.activeCell = { tableID: el.id, row: ri, col: ci };
+  renderCanvas();
+  renderInspector();
+}
+
+function clearActiveCell() {
+  if (!state.activeCell) return;
+  state.activeCell = null;
+  renderCanvas();
+  renderInspector();
+}
+
+// enterContainerCell switches the editor into "inside cell" mode. While set,
+// child elements of the cell become individually selectable on the canvas;
+// new + Element drops land in the cell. Mirrors entering a Container element.
+function enterContainerCell(tableEl, ri, ci) {
+  if (!tableEl || tableEl.type !== 'table') return;
+  const cell = tableEl.content?.rows?.[ri]?.cells?.[ci];
+  if (!cell || cell.mode !== 'container') return;
+  if (!Array.isArray(cell.elements)) cell.elements = [];
+  // Mutually exclusive with the other "active" modes.
+  state.activeContainerID = null;
+  state.activeCell = null;
+  state.activeContainerCell = { tableID: tableEl.id, row: ri, col: ci };
+  // Drop selection so the cell inspector takes over. Selecting a child of
+  // the cell later swaps in the per-element inspector via renderInspector.
+  state.selectedElID = null;
+  state.selectedIDs = new Set();
+  renderCanvas();
+  renderInspector();
+}
+
+function exitActiveContainerCell() {
+  if (!state.activeContainerCell) return;
+  state.activeContainerCell = null;
+  state.selectedElID = null;
+  state.selectedIDs = new Set();
+  renderCanvas();
+  renderInspector();
+}
+
+function onContainerDoubleClick(ev, el) {
+  ev.stopPropagation();
+  if (el.type !== 'container') return;
+  if (state.activeContainerID === el.id) return;
+  state.activeContainerID = el.id;
+  // Don't carry the container into the next selection — clear so child clicks
+  // start fresh.
+  state.selectedElID = null;
+  state.selectedIDs = new Set();
+  renderCanvas();
+  renderInspector();
 }
 
 function applyElementStyle(node, el) {
@@ -785,6 +1398,25 @@ function fillImage(node, el) {
   node.appendChild(img);
 }
 
+// Polygon point definitions in a 0..100 viewBox; kept in sync with render.go.
+const SHAPE_POLYGONS = {
+  'triangle':      '50,0 100,100 0,100',
+  'diamond':       '50,0 100,50 50,100 0,50',
+  'pentagon':      '50,0 100,38 82,100 18,100 0,38',
+  'hexagon':       '25,0 75,0 100,50 75,100 25,100 0,50',
+  'octagon':       '30,0 70,0 100,30 100,70 70,100 30,100 0,70 0,30',
+  'star':          '50,0 61,35 98,35 68,57 79,91 50,70 21,91 32,57 2,35 39,35',
+  'arrow-right':   '0,30 60,30 60,10 100,50 60,90 60,70 0,70',
+  'arrow-left':    '100,30 40,30 40,10 0,50 40,90 40,70 100,70',
+  'arrow-up':      '30,100 30,40 10,40 50,0 90,40 70,40 70,100',
+  'arrow-down':    '30,0 30,60 10,60 50,100 90,60 70,60 70,0',
+  'parallelogram': '20,0 100,0 80,100 0,100',
+  'trapezoid':     '20,0 80,0 100,100 0,100',
+  'cross':         '35,0 65,0 65,35 100,35 100,65 65,65 65,100 35,100 35,65 0,65 0,35 35,35',
+  'chevron-right': '0,0 50,0 100,50 50,100 0,100 50,50',
+};
+const HEART_PATH = 'M50,90 C50,90 10,60 10,35 C10,18 22,8 35,8 C42,8 47,12 50,18 C53,12 58,8 65,8 C78,8 90,18 90,35 C90,60 50,90 50,90 Z';
+
 function fillShape(node, el) {
   const c = el.content || {};
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -805,6 +1437,14 @@ function fillShape(node, el) {
     shape.setAttribute('y1', '50%');
     shape.setAttribute('x2', '100%');
     shape.setAttribute('y2', '50%');
+  } else if (c.shape === 'heart') {
+    svg.setAttribute('viewBox', '0 0 100 100');
+    shape = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    shape.setAttribute('d', HEART_PATH);
+  } else if (SHAPE_POLYGONS[c.shape]) {
+    svg.setAttribute('viewBox', '0 0 100 100');
+    shape = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+    shape.setAttribute('points', SHAPE_POLYGONS[c.shape]);
   } else {
     shape = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
     shape.setAttribute('x', '0');
@@ -1254,15 +1894,34 @@ function renderInlineJS(s) {
 // plus guide lines to draw.
 function snapPosition(el, nx, ny) {
   const sl = state.currentSlide;
-  const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
   const sz = visibleSize(el);
   const w = sz.w, h = sz.h;
 
-  // candidate snap lines, in canvas-pixel coords. Use *visible* (init-aware)
-  // geometry of peer elements so snap targets match what the user sees.
-  const xLines = [0, cw / 2, cw];
-  const yLines = [0, ch / 2, ch];
-  for (const o of sl.elements) {
+  // Snap targets depend on the dragged element's frame: a slide-root element
+  // snaps to canvas edges and other root elements; a container child snaps to
+  // the container's interior box and its sibling children. (Coordinates are
+  // expressed in the dragged element's own frame, since `nx`/`ny` are in that
+  // frame.)
+  const owner = findElementAndOwner(el.id);
+  let xLines, yLines, peers;
+  if (owner && owner.container) {
+    const csz = visibleSize(owner.container);
+    xLines = [0, csz.w / 2, csz.w];
+    yLines = [0, csz.h / 2, csz.h];
+    peers = owner.owner;
+  } else if (owner && owner.cellRef) {
+    const rect = cellRectInCanvas(owner.cellRef.tableID, owner.cellRef.row, owner.cellRef.col);
+    const cw = rect ? rect.w : 0, ch = rect ? rect.h : 0;
+    xLines = [0, cw / 2, cw];
+    yLines = [0, ch / 2, ch];
+    peers = owner.owner;
+  } else {
+    const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
+    xLines = [0, cw / 2, cw];
+    yLines = [0, ch / 2, ch];
+    peers = sl.elements;
+  }
+  for (const o of peers) {
     if (o.id === el.id) continue;
     if (o.transform && (o.transform.rotate || 0) !== 0) continue; // skip rotated for sanity
     const op = visiblePos(o), os = visibleSize(o);
@@ -1298,15 +1957,19 @@ function snapPosition(el, nx, ny) {
   }
 
   const guides = [];
+  // Convert local-frame snap-line coords back to canvas-absolute for drawing.
+  const parentOrigin = parentOriginInCanvas(owner);
+  const offX = parentOrigin.x;
+  const offY = parentOrigin.y;
   if (bestX && bestDx <= SNAP_DIST) {
     const shift = bestX.ln - bestX.c.val;
     nx += shift;
-    guides.push({ axis: 'x', at: bestX.ln });
+    guides.push({ axis: 'x', at: bestX.ln + offX });
   }
   if (bestY && bestDy <= SNAP_DIST) {
     const shift = bestY.ln - bestY.c.val;
     ny += shift;
-    guides.push({ axis: 'y', at: bestY.ln });
+    guides.push({ axis: 'y', at: bestY.ln + offY });
   }
   return { x: Math.round(nx), y: Math.round(ny), guides };
 }
@@ -1394,13 +2057,15 @@ function writeVisibleSize(el, w, h) {
   el.size.h = h;
 }
 
-function buildHandles(el) {
+function buildHandles(el, offset) {
   const wrap = document.createElement('div');
   const p = visiblePos(el);
   const sz = visibleSize(el);
+  const ox = offset ? offset.x : 0;
+  const oy = offset ? offset.y : 0;
   wrap.style.position = 'absolute';
-  wrap.style.left = p.x + 'px';
-  wrap.style.top = p.y + 'px';
+  wrap.style.left = (p.x + ox) + 'px';
+  wrap.style.top = (p.y + oy) + 'px';
   wrap.style.width = sz.w + 'px';
   wrap.style.height = sz.h + 'px';
   wrap.style.pointerEvents = 'none';
@@ -1855,10 +2520,152 @@ function selectToggle(id, opts) {
   }
 }
 
+function exitActiveContainer() {
+  if (!state.activeContainerID) return;
+  state.activeContainerID = null;
+  state.selectedElID = null;
+  state.selectedIDs = new Set();
+  renderCanvas();
+  renderInspector();
+}
+
+// Manual double-click tracking. We can't rely on the DOM 'dblclick' event for
+// containers because the first mousedown causes a re-render that destroys the
+// node, and the browser only fires dblclick if both clicks land on the same
+// surviving element. Track last (id, time, wasSelected) and if a second
+// mousedown on the same id arrives within DBLCLICK_MS, treat it as a
+// double-click. wasSelected captures the selection state *before* the prior
+// click so we can require "select-first then dblclick" for tables.
+const DBLCLICK_MS = 350;
+let lastClick = { id: null, t: 0, wasSelected: false };
+
 function onElementMouseDown(ev, el) {
   if (ev.target.closest('.handle')) return;
   if (ev.target.classList.contains('editing-text')) return;
   ev.stopPropagation();
+
+  // Snapshot the selection state *before* this click handles selection,
+  // so the manual dblclick detector can distinguish "select-first then
+  // dblclick" (table cell edit) from a freshly placed table getting two
+  // accidental clicks.
+  const wasSelectedBefore = state.selectedElID === el.id;
+
+  // Container double-click detection (manual — see comment on lastClick).
+  // Only triggers when the same container is clicked twice in a row, not
+  // already entered, and the second click lands on the container's own body.
+  const now = Date.now();
+  if (
+    el.type === 'container' &&
+    state.activeContainerID !== el.id &&
+    lastClick.id === el.id &&
+    now - lastClick.t < DBLCLICK_MS
+  ) {
+    lastClick = { id: null, t: 0, wasSelected: false };
+    onContainerDoubleClick(ev, el);
+    return;
+  }
+  // Table cell activation: same manual double-click trick. The table must
+  // have already been the primary selection at the time of the *previous*
+  // click (select-first-then-edit), and this click must land on a cell.
+  // - Markdown cell → activate cell editor (per-cell inspector).
+  // - Container cell → enter the cell so child elements become individually
+  //   selectable on the canvas (mirrors Container element behavior).
+  if (
+    el.type === 'table' &&
+    lastClick.id === el.id &&
+    lastClick.wasSelected &&
+    now - lastClick.t < DBLCLICK_MS
+  ) {
+    const td = ev.target.closest('td,th');
+    if (td) {
+      lastClick = { id: null, t: 0, wasSelected: false };
+      ev.preventDefault();
+      const ri = parseInt(td.dataset.row, 10);
+      const ci = parseInt(td.dataset.col, 10);
+      if (Number.isFinite(ri) && Number.isFinite(ci)) {
+        const cellModel = el.content?.rows?.[ri]?.cells?.[ci];
+        if (cellModel?.mode === 'container') {
+          enterContainerCell(el, ri, ci);
+        } else {
+          activateCell(el, ri, ci);
+        }
+      }
+      return;
+    }
+  }
+  lastClick = { id: el.id, t: now, wasSelected: wasSelectedBefore };
+
+  // Active-cell cross-table behavior: clicking another element clears the
+  // active cell. Clicking a *different* cell of the same table switches
+  // the active cell directly (no second double-click needed).
+  if (state.activeCell) {
+    if (state.activeCell.tableID === el.id && el.type === 'table') {
+      const td = ev.target.closest('td,th');
+      if (td) {
+        const ri = parseInt(td.dataset.row, 10);
+        const ci = parseInt(td.dataset.col, 10);
+        if (Number.isFinite(ri) && Number.isFinite(ci) &&
+            (ri !== state.activeCell.row || ci !== state.activeCell.col)) {
+          ev.preventDefault();
+          activateCell(el, ri, ci);
+          return;
+        }
+      }
+    } else if (state.activeCell.tableID !== el.id) {
+      state.activeCell = null;
+    }
+  }
+
+  // Container-mode hit-test rules:
+  //   - If we're inside container A and the click landed on A itself (its
+  //     body, not a child): keep entered, deselect, and don't drag — A's
+  //     events fire when no child caught the click first.
+  //   - If we're inside A and the click landed on a different root element
+  //     (not a child of A), exit container mode and select that element.
+  //   - Children of A always get normal selection.
+  const ownerInfo = findElementAndOwner(el.id);
+  if (state.activeContainerID) {
+    if (el.id === state.activeContainerID) {
+      // Click on the container's own body — don't start a drag (would move
+      // the container while we're trying to edit children). Just deselect
+      // any child selection.
+      state.selectedElID = null;
+      state.selectedIDs = new Set();
+      renderCanvas();
+      renderInspector();
+      return;
+    }
+    if (!ownerInfo || ownerInfo.container?.id !== state.activeContainerID) {
+      // Root-level (or different container) — exit and fall through to
+      // normal selection on the clicked element.
+      state.activeContainerID = null;
+    }
+  }
+
+  // Same rules but for an active container-cell. The "container's own body"
+  // here is the table itself when no child caught the click first.
+  if (state.activeContainerCell) {
+    const acc = state.activeContainerCell;
+    if (el.type === 'table' && el.id === acc.tableID) {
+      // Click on the table itself (not on a child of the entered cell) —
+      // stay entered, drop child selection so the cell inspector reappears,
+      // and don't start a drag.
+      state.selectedElID = null;
+      state.selectedIDs = new Set();
+      renderCanvas();
+      renderInspector();
+      return;
+    }
+    const insideThisCell = ownerInfo && ownerInfo.cellRef &&
+      ownerInfo.cellRef.tableID === acc.tableID &&
+      ownerInfo.cellRef.row === acc.row &&
+      ownerInfo.cellRef.col === acc.col;
+    if (!insideThisCell) {
+      // Click landed outside the entered cell — exit and fall through.
+      state.activeContainerCell = null;
+    }
+  }
+
   // Alt/Option drills into a group — selects just the clicked element.
   const skipGroup = ev.altKey;
   if (ev.shiftKey || ev.metaKey || ev.ctrlKey) {
@@ -1878,9 +2685,11 @@ function startDrag(ev, el) {
   pushHistory();
   const startX = ev.clientX, startY = ev.clientY;
   // Snapshot original *visible* positions so the group moves together
-  // even when some members have init-overridden positions.
-  const sl = state.currentSlide;
-  const group = sl.elements.filter(x => state.selectedIDs.has(x.id));
+  // even when some members have init-overridden positions. Use allElements
+  // so container children are reachable by id alongside slide-root elements.
+  const group = allElements()
+    .filter(x => state.selectedIDs.has(x.el.id))
+    .map(x => x.el);
   const originals = group.map(g => {
     const p = visiblePos(g);
     return { id: g.id, x: p.x, y: p.y };
@@ -1965,12 +2774,27 @@ function startResize(ev, el, dir) {
     if (dir.includes('b')) { nh = Math.max(10, oh + local.y); centerShiftLocalY =  (nh - oh) / 2; }
     if (dir.includes('t')) { nh = Math.max(10, oh - local.y); centerShiftLocalY = -(nh - oh) / 2; }
 
-    if (e.shiftKey && (dir === 'tl' || dir === 'tr' || dir === 'bl' || dir === 'br')) {
+    // Lock ratio if either (a) Shift is held on a corner handle, or
+    // (b) el.lockRatio is set. With (b), edge handles also lock — the orthogonal
+    // axis is scaled proportionally and centered on the locked edge.
+    const corner = (dir === 'tl' || dir === 'tr' || dir === 'bl' || dir === 'br');
+    const lock = (e.shiftKey && corner) || (el.lockRatio && oh > 0 && ow > 0);
+    if (lock) {
       const ratio = ow / oh;
-      // pick the dominant axis
-      if (Math.abs(local.x / ow) > Math.abs(local.y / oh)) nh = nw / ratio;
-      else nw = nh * ratio;
-      // recompute center shift in dominant directions
+      if (corner) {
+        // pick the dominant axis based on pointer travel
+        if (Math.abs(local.x / ow) > Math.abs(local.y / oh)) nh = nw / ratio;
+        else nw = nh * ratio;
+      } else if (dir === 'l' || dir === 'r') {
+        // width-driven; height adjusts and the OPPOSITE-axis center stays put
+        nh = nw / ratio;
+        centerShiftLocalY = 0;
+      } else {
+        // 't' or 'b' — height-driven
+        nw = nh * ratio;
+        centerShiftLocalX = 0;
+      }
+      // recompute center shift on the dominant directions for corners
       if (dir.includes('r')) centerShiftLocalX =  (nw - ow) / 2;
       if (dir.includes('l')) centerShiftLocalX = -(nw - ow) / 2;
       if (dir.includes('b')) centerShiftLocalY =  (nh - oh) / 2;
@@ -2071,7 +2895,44 @@ function renderInspector() {
     return;
   }
   const sl = state.currentSlide;
-  const sel = sl.elements.find(e => e.id === state.selectedElID);
+
+  // When a table cell is the active cell (markdown editor), replace the
+  // whole inspector with cell-only controls.
+  if (state.activeCell) {
+    const tableEl = sl.elements.find(e => e.id === state.activeCell.tableID);
+    if (tableEl && tableEl.type === 'table') {
+      ins.innerHTML = cellInspectorHTML(tableEl, state.activeCell);
+      wireCellInspector(tableEl, state.activeCell);
+      return;
+    }
+    // Stale activeCell (table deleted, etc.) — clear and fall through.
+    state.activeCell = null;
+  }
+
+  // When entered into a container cell, the inspector shows cell context by
+  // default (mode toggle, background, clip). Selecting a child element of
+  // that cell takes precedence and shows the child's inspector instead.
+  if (state.activeContainerCell) {
+    const acc = findContainerCell(state.activeContainerCell);
+    if (acc) {
+      const r = findElementAndOwner(state.selectedElID);
+      const childSelected = r && r.cellRef &&
+        r.cellRef.tableID === acc.tableEl.id &&
+        r.cellRef.row === acc.row &&
+        r.cellRef.col === acc.col;
+      if (!childSelected) {
+        ins.innerHTML = cellInspectorHTML(acc.tableEl, state.activeContainerCell);
+        wireCellInspector(acc.tableEl, state.activeContainerCell);
+        return;
+      }
+      // child selected → fall through to per-element inspector below.
+    } else {
+      state.activeContainerCell = null;
+    }
+  }
+
+  const r = findElementAndOwner(state.selectedElID);
+  const sel = r ? r.el : null;
   if (sel) {
     const multi = state.selectedIDs.size > 1
       ? `<div class="multi-banner">${state.selectedIDs.size} selected — inspector shows the primary; align/distribute applies to all.</div>`
@@ -2082,6 +2943,208 @@ function renderInspector() {
     ins.innerHTML = slideInspectorHTML(sl);
     wireSlideInspector(sl);
   }
+}
+
+function cellInspectorHTML(tableEl, ec) {
+  const row = tableEl.content?.rows?.[ec.row];
+  const cell = row?.cells?.[ec.col] || {};
+  const isContainer = cell.mode === 'container';
+  // Mode toggle is always enabled. Switching preserves whatever the other
+  // mode held in the JSON (markdown text is kept when switching to
+  // container, child elements are kept when switching to markdown) — they
+  // just stop being rendered until you switch back.
+  const modeBlock = `
+    <h3>Cell <span class="muted" style="font-weight:normal">(row ${ec.row + 1}, col ${ec.col + 1})</span></h3>
+    <label>Mode</label>
+    <div class="btn-group" id="cell-mode-grp">
+      <button data-mode="markdown"  ${!isContainer ? 'class=active' : ''}>Markdown</button>
+      <button data-mode="container" ${isContainer ? 'class=active' : ''}>Container</button>
+    </div>
+  `;
+
+  if (isContainer) {
+    const clip = cell.clipOverflow !== false;
+    return `
+      ${modeBlock}
+      <div class="muted" style="font-size:12px;margin:6px 0 8px">
+        Container cell. Double-click the cell on the canvas to enter it and
+        place child elements; click outside or press Esc to exit.
+      </div>
+      <div style="margin-top:8px">
+        <label>Background color</label>
+        ${colorPickerHTML('cell-bg', cell.background || '', 'None')}
+      </div>
+      <div style="margin-top:8px">
+        <label><input type="checkbox" id="cell-clip" ${clip ? 'checked' : ''}> Clip children to cell box</label>
+      </div>
+      <div style="margin-top:12px">
+        <button id="cell-reset" style="width:100%;padding:6px;border-radius:3px;cursor:pointer">Reset cell styling</button>
+      </div>
+      <div style="margin-top:8px">
+        <button id="cell-close" style="width:100%;padding:6px;border-radius:3px;cursor:pointer">Close cell editor</button>
+      </div>
+    `;
+  }
+
+  const h = cell.align || '';
+  const v = cell.vAlign || '';
+  return `
+    ${modeBlock}
+    <div class="muted" style="font-size:12px;margin:6px 0 8px">
+      Edit cell markdown and styling here. Click outside the table or press Esc to return to the table inspector.
+    </div>
+    <label>Markdown</label>
+    <textarea id="cell-md" style="min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(cell.markdown || '')}</textarea>
+
+    <label style="margin-top:8px">Horizontal align</label>
+    <div class="btn-group" id="cell-h-grp">
+      <button data-v=""       ${!h ? 'class=active' : ''}>Default</button>
+      <button data-v="left"   ${h === 'left' ? 'class=active' : ''}>Left</button>
+      <button data-v="center" ${h === 'center' ? 'class=active' : ''}>Center</button>
+      <button data-v="right"  ${h === 'right' ? 'class=active' : ''}>Right</button>
+    </div>
+
+    <label style="margin-top:8px">Vertical align</label>
+    <div class="btn-group" id="cell-v-grp">
+      <button data-v=""       ${!v ? 'class=active' : ''}>Default</button>
+      <button data-v="top"    ${v === 'top' ? 'class=active' : ''}>Top</button>
+      <button data-v="middle" ${v === 'middle' ? 'class=active' : ''}>Middle</button>
+      <button data-v="bottom" ${v === 'bottom' ? 'class=active' : ''}>Bottom</button>
+    </div>
+
+    <div class="grid-2" style="margin-top:8px">
+      <div><label>Font size</label><input type="text" id="cell-fs" value="${escAttr(cell.fontSize || '')}" placeholder="default"></div>
+      <div><label>Text color</label>${colorPickerHTML('cell-col', cell.color || '', 'Default')}</div>
+    </div>
+    <div style="margin-top:8px">
+      <label>Font family</label>
+      ${fontFamilyPickerHTML('cell-ff', cell.fontFamily || '')}
+    </div>
+    <div style="margin-top:8px">
+      <label>Background color</label>
+      ${colorPickerHTML('cell-bg', cell.background || '', 'None')}
+    </div>
+
+    <div style="margin-top:12px">
+      <button id="cell-reset" style="width:100%;padding:6px;border-radius:3px;cursor:pointer">Reset to table defaults</button>
+    </div>
+    <div style="margin-top:8px">
+      <button id="cell-close" style="width:100%;padding:6px;border-radius:3px;cursor:pointer">Close cell editor</button>
+    </div>
+  `;
+}
+
+function wireCellInspector(tableEl, ec) {
+  const row = tableEl.content?.rows?.[ec.row];
+  if (!row || !Array.isArray(row.cells)) return;
+  const cell = row.cells[ec.col] || (row.cells[ec.col] = { markdown: '' });
+  const isContainer = cell.mode === 'container';
+
+  // Mode toggle: switching is always allowed. The other mode's data is
+  // retained in the JSON (cell.markdown when in container mode, cell.elements
+  // when in markdown mode) so toggling back restores it without prompting.
+  $('cell-mode-grp').querySelectorAll('button').forEach(b => {
+    b.onclick = () => {
+      const next = b.dataset.mode;
+      if (next === 'container') {
+        cell.mode = 'container';
+        if (!Array.isArray(cell.elements)) cell.elements = [];
+      } else {
+        delete cell.mode;
+      }
+      markDirty();
+      renderCanvas();
+      renderInspector();
+    };
+  });
+
+  if (isContainer) {
+    wireColorPicker('cell-bg', val => {
+      if (val) cell.background = val; else delete cell.background;
+      markDirty();
+      renderCanvas();
+    });
+    $('cell-clip').onchange = () => {
+      cell.clipOverflow = $('cell-clip').checked;
+      markDirty();
+      renderCanvas();
+    };
+    $('cell-reset').onclick = () => {
+      delete cell.background;
+      delete cell.clipOverflow;
+      markDirty();
+      renderCanvas();
+      renderInspector();
+    };
+    $('cell-close').onclick = () => clearActiveCell();
+    return;
+  }
+
+  // Markdown-mode wiring (unchanged from before).
+  $('cell-md').oninput = () => {
+    cell.markdown = $('cell-md').value;
+    markDirty();
+    renderCanvas();
+  };
+
+  $('cell-h-grp').querySelectorAll('button').forEach(b => {
+    b.onclick = () => {
+      const v = b.dataset.v;
+      if (v) cell.align = v; else delete cell.align;
+      markDirty();
+      renderCanvas();
+      renderInspector();
+    };
+  });
+
+  $('cell-v-grp').querySelectorAll('button').forEach(b => {
+    b.onclick = () => {
+      const v = b.dataset.v;
+      if (v) cell.vAlign = v; else delete cell.vAlign;
+      markDirty();
+      renderCanvas();
+      renderInspector();
+    };
+  });
+
+  $('cell-fs').oninput = () => {
+    const v = $('cell-fs').value;
+    if (v) cell.fontSize = v; else delete cell.fontSize;
+    markDirty();
+    renderCanvas();
+  };
+
+  wireColorPicker('cell-col', val => {
+    if (val) cell.color = val; else delete cell.color;
+    markDirty();
+    renderCanvas();
+  });
+
+  wireFontFamilyPicker('cell-ff', val => {
+    if (val) cell.fontFamily = val; else delete cell.fontFamily;
+    markDirty();
+    renderCanvas();
+  });
+
+  wireColorPicker('cell-bg', val => {
+    if (val) cell.background = val; else delete cell.background;
+    markDirty();
+    renderCanvas();
+  });
+
+  $('cell-reset').onclick = () => {
+    delete cell.align;
+    delete cell.vAlign;
+    delete cell.color;
+    delete cell.background;
+    delete cell.fontSize;
+    delete cell.fontFamily;
+    markDirty();
+    renderCanvas();
+    renderInspector();
+  };
+
+  $('cell-close').onclick = () => clearActiveCell();
 }
 
 function slideInspectorHTML(sl) {
@@ -2262,6 +3325,9 @@ function elementInspectorHTML(el) {
       <div><label>Y</label><input type="number" id="i-y" value="${el.position.y}"></div>
       <div><label>W</label><input type="number" id="i-w" value="${el.size.w}"></div>
       <div><label>H</label><input type="number" id="i-h" value="${el.size.h}"></div>
+    </div>
+    <div style="margin-top:6px">
+      <label><input type="checkbox" id="i-lock-ratio" ${el.lockRatio ? 'checked' : ''}> Lock w/h ratio (resize only)</label>
     </div>
     <div style="margin-top:6px">
       <label>Opacity (${Math.round((el.opacity !== undefined && el.opacity !== null ? el.opacity : 1) * 100)}%)</label>
@@ -2550,20 +3616,31 @@ function contentEditorHTML(el) {
         <button id="c-fit-cover" ${c.fit === 'cover' ? 'class=active' : ''}>Cover</button>
       </div>
     `;
-    case 'shape': return `
-      <label>Shape</label>
-      <div class="btn-group">
-        <button id="c-sh-rect" ${(!c.shape || c.shape === 'rect') ? 'class=active' : ''}>Rect</button>
-        <button id="c-sh-ellipse" ${c.shape === 'ellipse' ? 'class=active' : ''}>Ellipse</button>
-        <button id="c-sh-line" ${c.shape === 'line' ? 'class=active' : ''}>Line</button>
-      </div>
-      <div class="grid-2" style="margin-top:6px">
-        <div><label>Fill</label>${colorPickerHTML('c-fill', c.fill || '#cccccc')}</div>
-        <div><label>Stroke</label>${colorPickerHTML('c-stroke', c.stroke || '#000000')}</div>
-        <div><label>Stroke W</label><input type="number" id="c-sw" value="${c.strokeWidth || 0}"></div>
-        <div><label>Radius</label><input type="number" id="c-rad" value="${c.radius || 0}"></div>
-      </div>
-    `;
+    case 'shape': {
+      const shapes = [
+        ['rect', 'Rect'], ['ellipse', 'Ellipse'], ['line', 'Line'],
+        ['triangle', 'Triangle'], ['diamond', 'Diamond'],
+        ['pentagon', 'Pentagon'], ['hexagon', 'Hexagon'], ['octagon', 'Octagon'],
+        ['star', 'Star'], ['heart', 'Heart'],
+        ['arrow-right', 'Arrow →'], ['arrow-left', 'Arrow ←'],
+        ['arrow-up', 'Arrow ↑'], ['arrow-down', 'Arrow ↓'],
+        ['chevron-right', 'Chevron'], ['cross', 'Cross/Plus'],
+        ['parallelogram', 'Parallelogram'], ['trapezoid', 'Trapezoid'],
+      ];
+      const cur = c.shape || 'rect';
+      const opts = shapes.map(([v, l]) =>
+        `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`).join('');
+      return `
+        <label>Shape</label>
+        <select id="c-shape-sel">${opts}</select>
+        <div class="grid-2" style="margin-top:6px">
+          <div><label>Fill</label>${colorPickerHTML('c-fill', c.fill || '#cccccc')}</div>
+          <div><label>Stroke</label>${colorPickerHTML('c-stroke', c.stroke || '#000000')}</div>
+          <div><label>Stroke W</label><input type="number" id="c-sw" value="${c.strokeWidth || 0}"></div>
+          <div><label>Radius</label><input type="number" id="c-rad" value="${c.radius || 0}"></div>
+        </div>
+      `;
+    }
     case 'code': return `
       <label>Name (referenced by terminal "Use code")</label>
       <input type="text" id="c-name" value="${escAttr(c.name || '')}" placeholder="e.g. main">
@@ -2711,6 +3788,95 @@ function contentEditorHTML(el) {
       <div style="margin-top:8px"><button id="c-run" style="width:100%;background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:6px;border-radius:3px;cursor:pointer">▶ Test run</button></div>
       <pre id="c-run-out" style="margin-top:6px;max-height:200px;overflow:auto;background:#111;color:#ddd;padding:8px;border-radius:3px;font-size:12px;display:none;white-space:pre-wrap;"></pre>
     `;
+    case 'table': {
+      const rows = Array.isArray(c.rows) ? c.rows : [];
+      const cols = Array.isArray(c.columns) ? c.columns : [];
+      const border = c.border || { color: '#cccccc', width: 0 };
+      const pad = Number.isFinite(c.cellPadding) ? c.cellPadding : 8;
+      return `
+      <div class="muted" style="font-size:12px;margin-bottom:6px">
+        ${rows.length} row${rows.length === 1 ? '' : 's'} ×
+        ${cols.length || (rows[0]?.cells?.length || 0)} col${(cols.length || (rows[0]?.cells?.length || 0)) === 1 ? '' : 's'}.
+        Click to select; double-click a cell to edit (markdown).
+      </div>
+      <div class="grid-2">
+        <div><label>Rows</label><input type="number" id="c-tbl-rows" min="1" value="${rows.length}"></div>
+        <div><label>Cols</label><input type="number" id="c-tbl-cols" min="1" value="${cols.length || (rows[0]?.cells?.length || 0)}"></div>
+      </div>
+      <div class="btn-group" style="margin-top:6px;flex-wrap:wrap">
+        <button id="c-tbl-add-row">+ Row</button>
+        <button id="c-tbl-del-row">− Row</button>
+        <button id="c-tbl-add-col">+ Col</button>
+        <button id="c-tbl-del-col">− Col</button>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-tbl-hdr" ${c.headerRow ? 'checked' : ''}> Header row</label>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Border color</label>${colorPickerHTML('c-tbl-bcol', border.color || '#cccccc')}</div>
+        <div><label>Border width</label><input type="number" id="c-tbl-bw" min="0" value="${border.width || 0}"></div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Cell padding</label><input type="number" id="c-tbl-pad" min="0" value="${pad}"></div>
+        <div><label>Font size</label><input type="text" id="c-tbl-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 32px"></div>
+      </div>
+      <div style="margin-top:6px">
+        <label>Font family</label>
+        ${fontFamilyPickerHTML('c-tbl-ff', c.fontFamily)}
+      </div>
+      <div style="margin-top:6px">
+        <label>Text color</label>
+        ${colorPickerHTML('c-tbl-col', c.color || '#222222')}
+      </div>
+
+      <h3 style="margin-top:12px">Row heights <span class="muted" style="font-weight:normal;font-size:11px">(empty = auto)</span></h3>
+      <div id="c-tbl-rowh-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:4px">
+        ${rows.map((r, ri) => `
+          <label style="font-size:11px;display:flex;flex-direction:column;gap:2px">
+            <span class="muted">R${ri + 1}</span>
+            <input type="number" data-rowh="${ri}" min="0" placeholder="auto" value="${(r && Number.isFinite(r.height) && r.height > 0) ? r.height : ''}">
+          </label>
+        `).join('')}
+      </div>
+
+      <h3 style="margin-top:12px">Column widths <span class="muted" style="font-weight:normal;font-size:11px">(empty = auto)</span></h3>
+      <div id="c-tbl-colw-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(72px,1fr));gap:4px">
+        ${(cols.length ? cols : new Array(rows[0]?.cells?.length || 0).fill({})).map((co, ci) => `
+          <label style="font-size:11px;display:flex;flex-direction:column;gap:2px">
+            <span class="muted">C${ci + 1}</span>
+            <input type="number" data-colw="${ci}" min="0" placeholder="auto" value="${(co && Number.isFinite(co.width) && co.width > 0) ? co.width : ''}">
+          </label>
+        `).join('')}
+      </div>
+      `;
+    }
+    case 'container': {
+      const bg = c.background || {};
+      const childCount = Array.isArray(c.children) ? c.children.length : 0;
+      const shape = c.shape === 'ellipse' ? 'ellipse' : 'rect';
+      return `
+      <div class="muted" style="font-size:12px;margin-bottom:6px">
+        ${childCount} child${childCount === 1 ? '' : 'ren'}. Double-click the container to edit children.
+      </div>
+      <label>Shape</label>
+      <div class="btn-group" id="c-shape-grp">
+        <button data-v="rect"    ${shape === 'rect'    ? 'class=active' : ''}>Rectangle</button>
+        <button data-v="ellipse" ${shape === 'ellipse' ? 'class=active' : ''}>Ellipse / Circle</button>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Background color</label>${colorPickerHTML('c-bg-col', bg.color || '', 'None')}</div>
+        <div><label>Background image (path/URL)</label>
+          <div class="inline-pick">
+            <input type="text" id="c-bg-img" value="${escAttr(bg.image || '')}">
+            <button id="c-bg-img-browse" type="button" title="Pick from assets/">Browse…</button>
+          </div>
+        </div>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-clip" ${c.clipOverflow !== false ? 'checked' : ''}> Clip children to container box</label>
+      </div>
+      `;
+    }
     default: return '<div class="empty-msg">Unknown type.</div>';
   }
 }
@@ -3414,8 +4580,36 @@ function wireElementInspector(el) {
   // their effect, but the base values stay independently editable up here.
   num('i-x',  v => el.position.x = v);
   num('i-y',  v => el.position.y = v);
-  num('i-w',  v => el.size.w = v);
-  num('i-h',  v => el.size.h = v);
+  // W/H honour the lock-ratio flag: editing one input scales the other so the
+  // base ratio is preserved. The ratio is captured BEFORE applying the new value.
+  if ($('i-w')) {
+    $('i-w').oninput = () => {
+      const newW = parseFloat($('i-w').value) || 0;
+      if (el.lockRatio && el.size.w > 0 && el.size.h > 0 && newW > 0) {
+        const ratio = el.size.w / el.size.h;
+        el.size.h = Math.max(1, Math.round(newW / ratio));
+      }
+      el.size.w = newW;
+      markDirty(); renderCanvas(); renderInspector();
+    };
+  }
+  if ($('i-h')) {
+    $('i-h').oninput = () => {
+      const newH = parseFloat($('i-h').value) || 0;
+      if (el.lockRatio && el.size.w > 0 && el.size.h > 0 && newH > 0) {
+        const ratio = el.size.w / el.size.h;
+        el.size.w = Math.max(1, Math.round(newH * ratio));
+      }
+      el.size.h = newH;
+      markDirty(); renderCanvas(); renderInspector();
+    };
+  }
+  if ($('i-lock-ratio')) {
+    $('i-lock-ratio').onchange = () => {
+      el.lockRatio = $('i-lock-ratio').checked;
+      markDirty();
+    };
+  }
   num('i-sx', v => { el.transform.scale.x = v; });
   num('i-sy', v => { el.transform.scale.y = v; });
   num('i-rot',v => el.transform.rotate = v);
@@ -3452,7 +4646,7 @@ function wireElementInspector(el) {
   $('i-back').onclick = () => changeOrder('backwd');
   $('i-bottom').onclick = () => changeOrder('bottom');
   $('i-del').onclick = () => {
-    state.currentSlide.elements = state.currentSlide.elements.filter(x => x.id !== el.id);
+    removeElementsByID(new Set([el.id]));
     state.selectedIDs.delete(el.id);
     if (state.selectedElID === el.id) state.selectedElID = state.selectedIDs.size ? [...state.selectedIDs][0] : null;
     markDirty(); renderCanvas(); renderInspector();
@@ -3497,9 +4691,7 @@ function wireElementInspector(el) {
       $('c-fit-cover').onclick = () => { el.content.fit = 'cover'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'shape':
-      $('c-sh-rect').onclick = () => { el.content.shape = 'rect'; markDirty(); renderCanvas(); renderInspector(); };
-      $('c-sh-ellipse').onclick = () => { el.content.shape = 'ellipse'; markDirty(); renderCanvas(); renderInspector(); };
-      $('c-sh-line').onclick = () => { el.content.shape = 'line'; markDirty(); renderCanvas(); renderInspector(); };
+      $('c-shape-sel').onchange = () => { el.content.shape = $('c-shape-sel').value; markDirty(); renderCanvas(); renderInspector(); };
       wireColorPicker('c-fill', val => { el.content.fill = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-stroke', val => { el.content.stroke = val; markDirty(); renderCanvas(); });
       $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 0; markDirty(); renderCanvas(); };
@@ -3619,6 +4811,156 @@ function wireElementInspector(el) {
         });
       };
       break;
+    case 'table': {
+      const c = el.content;
+      c.rows = Array.isArray(c.rows) ? c.rows : [];
+      c.columns = Array.isArray(c.columns) ? c.columns : [];
+      c.border = c.border || { color: '#cccccc', width: 0 };
+
+      const colCount = () => c.columns.length || (c.rows[0]?.cells?.length || 0);
+      const rowCount = () => c.rows.length;
+
+      function makeCell() { return { markdown: '' }; }
+      function setRowCount(n) {
+        n = Math.max(1, Math.floor(n));
+        const cc = colCount() || 1;
+        while (c.rows.length < n) {
+          const cells = [];
+          for (let i = 0; i < cc; i++) cells.push(makeCell());
+          c.rows.push({ cells });
+        }
+        if (c.rows.length > n) c.rows.length = n;
+      }
+      function setColCount(n) {
+        n = Math.max(1, Math.floor(n));
+        // Sync columns array.
+        while (c.columns.length < n) c.columns.push({ width: null });
+        if (c.columns.length > n) c.columns.length = n;
+        // Sync each row's cells.
+        for (const r of c.rows) {
+          if (!Array.isArray(r.cells)) r.cells = [];
+          while (r.cells.length < n) r.cells.push(makeCell());
+          if (r.cells.length > n) r.cells.length = n;
+        }
+      }
+
+      $('c-tbl-rows').oninput = () => {
+        const v = parseInt($('c-tbl-rows').value, 10);
+        if (!Number.isFinite(v) || v < 1) return;
+        setRowCount(v);
+        commitDirty(); renderCanvas(); renderInspector();
+      };
+      $('c-tbl-cols').oninput = () => {
+        const v = parseInt($('c-tbl-cols').value, 10);
+        if (!Number.isFinite(v) || v < 1) return;
+        setColCount(v);
+        commitDirty(); renderCanvas(); renderInspector();
+      };
+      $('c-tbl-add-row').onclick = () => { setRowCount(rowCount() + 1); commitDirty(); renderCanvas(); renderInspector(); };
+      $('c-tbl-del-row').onclick = () => { setRowCount(Math.max(1, rowCount() - 1)); commitDirty(); renderCanvas(); renderInspector(); };
+      $('c-tbl-add-col').onclick = () => { setColCount(colCount() + 1); commitDirty(); renderCanvas(); renderInspector(); };
+      $('c-tbl-del-col').onclick = () => { setColCount(Math.max(1, colCount() - 1)); commitDirty(); renderCanvas(); renderInspector(); };
+
+      $('c-tbl-hdr').onchange = () => { c.headerRow = $('c-tbl-hdr').checked; markDirty(); renderCanvas(); };
+      wireColorPicker('c-tbl-bcol', val => { c.border.color = val; markDirty(); renderCanvas(); });
+      $('c-tbl-bw').oninput = () => {
+        const v = parseInt($('c-tbl-bw').value, 10);
+        c.border.width = Number.isFinite(v) && v >= 0 ? v : 0;
+        markDirty(); renderCanvas();
+      };
+      $('c-tbl-pad').oninput = () => {
+        const v = parseInt($('c-tbl-pad').value, 10);
+        c.cellPadding = Number.isFinite(v) && v >= 0 ? v : 0;
+        markDirty(); renderCanvas();
+      };
+      $('c-tbl-fs').oninput = () => { c.fontSize = $('c-tbl-fs').value; markDirty(); renderCanvas(); };
+      wireFontFamilyPicker('c-tbl-ff', val => { c.fontFamily = val; markDirty(); renderCanvas(); });
+      wireColorPicker('c-tbl-col', val => { c.color = val; markDirty(); renderCanvas(); });
+
+      // Per-row height inputs. Empty value clears the override (row reverts
+      // to auto-fit). Wired with 'change' so we don't snapshot history on
+      // every keystroke; canvas updates live via 'input'.
+      const rowhGrid = $('c-tbl-rowh-grid');
+      if (rowhGrid) {
+        rowhGrid.querySelectorAll('input[data-rowh]').forEach(inp => {
+          const ri = parseInt(inp.dataset.rowh, 10);
+          const apply = () => {
+            if (!c.rows[ri]) return;
+            const raw = inp.value.trim();
+            if (raw === '') {
+              delete c.rows[ri].height;
+            } else {
+              const v = parseInt(raw, 10);
+              if (Number.isFinite(v) && v > 0) c.rows[ri].height = v;
+              else delete c.rows[ri].height;
+            }
+            markDirty(); renderCanvas();
+          };
+          inp.oninput = apply;
+        });
+      }
+
+      // Per-column width inputs. Same shape as row heights.
+      const colwGrid = $('c-tbl-colw-grid');
+      if (colwGrid) {
+        colwGrid.querySelectorAll('input[data-colw]').forEach(inp => {
+          const ci = parseInt(inp.dataset.colw, 10);
+          const apply = () => {
+            // Ensure columns array is long enough to hold this index.
+            while (c.columns.length <= ci) c.columns.push({});
+            const raw = inp.value.trim();
+            if (raw === '') {
+              delete c.columns[ci].width;
+            } else {
+              const v = parseInt(raw, 10);
+              if (Number.isFinite(v) && v > 0) c.columns[ci].width = v;
+              else delete c.columns[ci].width;
+            }
+            markDirty(); renderCanvas();
+          };
+          inp.oninput = apply;
+        });
+      }
+      break;
+    }
+    case 'container':
+      el.content.background = el.content.background || {};
+      if ($('c-shape-grp')) {
+        $('c-shape-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
+          if (b.dataset.v === 'ellipse') el.content.shape = 'ellipse';
+          else delete el.content.shape;
+          markDirty(); renderCanvas(); renderInspector();
+        });
+      }
+      wireColorPicker('c-bg-col', val => {
+        el.content.background.color = val;
+        if (!val && !el.content.background.image) delete el.content.background;
+        markDirty(); renderCanvas();
+      });
+      if ($('c-bg-img')) {
+        $('c-bg-img').oninput = () => {
+          el.content.background = el.content.background || {};
+          el.content.background.image = $('c-bg-img').value;
+          if (!el.content.background.image && !el.content.background.color) delete el.content.background;
+          markDirty(); renderCanvas();
+        };
+      }
+      if ($('c-bg-img-browse')) {
+        $('c-bg-img-browse').onclick = async () => {
+          const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
+          if (picked) {
+            el.content.background = el.content.background || {};
+            el.content.background.image = picked;
+            $('c-bg-img').value = picked;
+            commitDirty(); renderCanvas();
+          }
+        };
+      }
+      $('c-clip').onchange = () => {
+        el.content.clipOverflow = $('c-clip').checked;
+        markDirty(); renderCanvas();
+      };
+      break;
   }
 }
 
@@ -3627,22 +4969,56 @@ function wireElementInspector(el) {
 function addElement(type) {
   const sl = state.currentSlide;
   if (!sl) return;
+
+  // Refuse forbidden nesting:
+  //   - container/table inside another container
+  //   - container/table inside a container cell
+  let acc = findContainerCell(state.activeContainerCell);
+  if (acc && (type === 'container' || type === 'table')) {
+    state.activeContainerCell = null;
+    acc = null;
+  }
+  let ac = findContainer(state.activeContainerID);
+  if (ac && (type === 'container' || type === 'table')) {
+    state.activeContainerID = null;
+    ac = null;
+  }
+
+  // Determine owner array + content-frame size.
+  let owner, frameW, frameH;
+  if (acc) {
+    owner = acc.elements;
+    const rect = cellRectInCanvas(acc.tableEl.id, acc.row, acc.col);
+    frameW = rect ? Math.round(rect.w) : 400;
+    frameH = rect ? Math.round(rect.h) : 200;
+  } else if (ac) {
+    owner = containerChildren(ac);
+    frameW = ac.size.w;
+    frameH = ac.size.h;
+  } else {
+    owner = sl.elements;
+    frameW = state.deck.canvas.width;
+    frameH = state.deck.canvas.height;
+  }
+
   const id = 'e' + Math.random().toString(36).slice(2, 8);
-  const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
-  const w = (type === 'shape' || type === 'qrcode') ? 320 : 800;
-  const h = (type === 'shape' || type === 'qrcode') ? 320 : 200;
-  const maxZ = sl.elements.reduce((m, e) => Math.max(m, e.z || 0), 0);
+  let w = (type === 'shape' || type === 'qrcode') ? 320 : 800;
+  let h = (type === 'shape' || type === 'qrcode') ? 320 : 200;
+  if (type === 'container') { w = 800; h = 600; }
+  if (w > frameW) w = Math.max(40, Math.floor(frameW * 0.8));
+  if (h > frameH) h = Math.max(40, Math.floor(frameH * 0.8));
+  const maxZ = owner.reduce((m, e) => Math.max(m, e.z || 0), 0);
   const el = {
     id,
     type,
-    position: { x: Math.round((cw - w) / 2), y: Math.round((ch - h) / 2) },
+    position: { x: Math.round((frameW - w) / 2), y: Math.round((frameH - h) / 2) },
     size: { w, h },
     transform: { scale: { x: 1, y: 1 }, rotate: 0, skew: { x: 0, y: 0 } },
     align: { h: 'center', v: 'middle' },
     z: maxZ + 1,
     content: defaultContent(type),
   };
-  sl.elements.push(el);
+  owner.push(el);
   selectOnly(id);
   markDirty();
   renderCanvas();
@@ -3678,6 +5054,22 @@ function defaultContent(type) {
       background: '#ffffff',
       foreground: '#000000',
       margin: 4,
+    };
+    case 'container': return {
+      children: [],
+      clipOverflow: true,
+    };
+    case 'table': return {
+      rows: [
+        { cells: [{ markdown: 'Header A' }, { markdown: 'Header B' }] },
+        { cells: [{ markdown: 'Cell 1' }, { markdown: 'Cell 2' }] },
+      ],
+      columns: [{ width: null }, { width: null }],
+      headerRow: true,
+      cellPadding: 8,
+      fontSize: '32px',
+      color: '#222',
+      border: { color: '#cccccc', width: 0 },
     };
   }
   return {};
@@ -4016,8 +5408,7 @@ function cutSelection() {
   if (!sl || !state.selectedIDs.size) return;
   copySelection();
   pushHistory();
-  const removed = state.selectedIDs;
-  sl.elements = sl.elements.filter(x => !removed.has(x.id));
+  removeElementsByID(state.selectedIDs);
   state.selectedIDs = new Set();
   state.selectedElID = null;
   commitDirty(); renderCanvas(); renderInspector();
@@ -4144,7 +5535,26 @@ function fitCanvas() {
 // ---------- Keys ----------
 
 function onKeyDown(e) {
+  // Esc inside the cell-markdown textarea exits the cell editor.
+  if (e.key === 'Escape' && state.activeCell &&
+      e.target && e.target.id === 'cell-md') {
+    e.preventDefault();
+    clearActiveCell();
+    return;
+  }
   if (e.target.matches('input, textarea, [contenteditable=true]')) return;
+  // Esc with no input focus exits the active cell editor or container-cell
+  // (in addition to deselecting elements via the existing handler below).
+  if (e.key === 'Escape' && state.activeCell) {
+    e.preventDefault();
+    clearActiveCell();
+    return;
+  }
+  if (e.key === 'Escape' && state.activeContainerCell) {
+    e.preventDefault();
+    exitActiveContainerCell();
+    return;
+  }
   const cmd = e.metaKey || e.ctrlKey;
   if (cmd && e.key.toLowerCase() === 's') {
     e.preventDefault(); saveNow(); return;
@@ -4205,8 +5615,9 @@ function onKeyDown(e) {
     return;
   }
   if (state.selectedIDs.size) {
-    const sl = state.currentSlide;
-    const group = sl.elements.filter(x => state.selectedIDs.has(x.id));
+    const group = allElements()
+      .filter(x => state.selectedIDs.has(x.el.id))
+      .map(x => x.el);
     if (!group.length) return;
     const step = e.shiftKey ? 10 : 1;
     let handled = true;
@@ -4217,7 +5628,7 @@ function onKeyDown(e) {
       case 'ArrowDown':  group.forEach(g => g.position.y += step); break;
       case 'Delete':
       case 'Backspace':
-        sl.elements = sl.elements.filter(x => !state.selectedIDs.has(x.id));
+        removeElementsByID(state.selectedIDs);
         selectOnly(null);
         break;
       case 'Escape':
