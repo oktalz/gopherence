@@ -15,11 +15,29 @@ import (
 // The returned string is a <div class="slide-canvas"> ... </div> with absolutely-positioned
 // element children. Caller is responsible for the outer scaling wrapper.
 func Slide(d model.Deck, sl model.Slide) string {
+	return slideHTML(d, sl, false)
+}
+
+// SlideForPrint renders the slide with all property-delta actions
+// pre-applied, so each element appears at its post-animation end state.
+// Animation data attributes are omitted because nothing should animate
+// (or be hidden) in print output.
+func SlideForPrint(d model.Deck, sl model.Slide) string {
+	return slideHTML(d, sl, true)
+}
+
+func slideHTML(d model.Deck, sl model.Slide, forPrint bool) string {
 	var b strings.Builder
 	bg := slideBackground(d, sl)
 	fmt.Fprintf(&b, `<div class="slide-canvas" data-slide-id="%s" style="width:%dpx;height:%dpx;%s">`,
 		html.EscapeString(sl.ID), d.Canvas.Width, d.Canvas.Height, bg)
 	for _, el := range sl.Elements {
+		if forPrint {
+			// CollapseActionsForPrint already applies InitActions internally.
+			el = model.CollapseActionsForPrint(el)
+		} else {
+			el = model.ApplyInits(el)
+		}
 		renderElement(&b, d, el)
 	}
 	b.WriteString(`</div>`)
@@ -92,40 +110,68 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.MermaidContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderMermaid(b, el, style, c)
+	case "qrcode":
+		var c model.QRCodeContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderQRCode(b, el, style, c)
 	default:
 		fmt.Fprintf(b, `<div class="el el-unknown" style="%s">[unknown:%s]</div>`,
 			style, html.EscapeString(el.Type))
 	}
 }
 
-// animAttrs returns the data-* attributes for animation and element identity.
-// These are emitted on every element's outer div so that the viewer can wire
-// auto-trigger CSS animations and build the click-trigger step queue.
+// animAttrs returns the data-* attributes for element identity and animation.
+// Emits two things on every element's outer div:
+//
+//   - data-actions: JSON array of all actions (the new runtime reads this).
+//   - data-anim-*:  legacy single-animation attributes derived from the first
+//                   canned-type action, kept so the T2/T3 runtime keeps
+//                   working until A2 switches it over to data-actions.
+//
+// Both legacy element.animation and modern element.actions are funneled
+// through model.NormalizeActions so callers see a single list.
 func animAttrs(el model.Element) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, ` data-el-id="%s"`, html.EscapeString(el.ID))
-	a := el.Animation
-	if a == nil {
+	actions := model.NormalizeActions(el)
+	if len(actions) == 0 {
 		return s.String()
 	}
-	trigger := a.Trigger
+	if b, err := json.Marshal(actions); err == nil {
+		fmt.Fprintf(&s, ` data-actions="%s"`, html.EscapeString(string(b)))
+	}
+	// Legacy data-anim-* attrs: derived from the first canned-type action so
+	// the existing viewer runtime (which reads data-anim-trigger / -type /
+	// -duration / -delay / -direction / -loop) keeps working. Property-delta
+	// actions don't fit this shape and are left for the new runtime.
+	first := actions[0]
+	if first.To != nil {
+		return s.String()
+	}
+	trigger := first.Trigger
 	if trigger != "auto" && trigger != "click" {
 		return s.String()
 	}
-	animType := a.Type
+	if first.Type == "wait" {
+		// "wait" is a no-op pause handled by the modern data-actions runtime.
+		// The legacy single-animation path has no equivalent and would emit a
+		// nonexistent CSS class — skip it.
+		return s.String()
+	}
+	animType := first.Type
 	if animType == "" {
 		animType = "fade-in"
 	}
-	dur := a.Duration
+	dur := first.Duration
 	if dur <= 0 {
 		dur = 500
 	}
 	fmt.Fprintf(&s, ` data-anim-trigger="%s" data-anim-type="%s" data-anim-duration="%d" data-anim-delay="%d"`,
-		html.EscapeString(trigger), html.EscapeString(animType), dur, a.Delay)
-	if a.Direction != "" {
-		fmt.Fprintf(&s, ` data-anim-direction="%s"`, html.EscapeString(a.Direction))
+		html.EscapeString(trigger), html.EscapeString(animType), dur, first.Delay)
+	if first.Direction != "" {
+		fmt.Fprintf(&s, ` data-anim-direction="%s"`, html.EscapeString(first.Direction))
 	}
-	if a.Loop {
+	if first.Loop {
 		s.WriteString(` data-anim-loop="1"`)
 	}
 	return s.String()
@@ -159,7 +205,28 @@ func elementStyle(el model.Element) string {
 	default:
 		s.WriteString("text-align:left;align-items:flex-start;")
 	}
+	if css := sanitizeCustomCSS(el.CustomCSS); css != "" {
+		s.WriteString(css)
+	}
 	return s.String()
+}
+
+// sanitizeCustomCSS prepares a user-authored CSS-declaration block to be
+// concatenated into an inline style attribute. It strips characters that would
+// let the value escape the attribute (`"`, `<`, `>`) and ensures the result
+// ends with `;` so the next style segment cannot accidentally merge into it.
+// Selectors / @-rules are not supported — this is a declaration list only.
+func sanitizeCustomCSS(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	r := strings.NewReplacer(`"`, "", `<`, "", `>`, "")
+	s = r.Replace(s)
+	if !strings.HasSuffix(s, ";") {
+		s += ";"
+	}
+	return s
 }
 
 func vJustify(align string) string {
@@ -335,6 +402,28 @@ func renderMermaid(b *strings.Builder, el model.Element, style string, c model.M
 			`<div class="el-mermaid-render" style="width:100%%;height:100%%;display:flex;align-items:center;justify-content:center;overflow:hidden;"></div>`+
 			`</div>`,
 		animAttrs(el), html.EscapeString(theme), style, bg, html.EscapeString(c.Source))
+}
+
+func renderQRCode(b *strings.Builder, el model.Element, style string, c model.QRCodeContent) {
+	ec := c.ErrorCorrection
+	switch ec {
+	case "L", "M", "Q", "H":
+	default:
+		ec = "M"
+	}
+	bg := orDef(c.Background, "#ffffff")
+	fg := orDef(c.Foreground, "#000000")
+	margin := c.Margin
+	if margin < 0 {
+		margin = 0
+	}
+	fmt.Fprintf(b,
+		`<div class="el el-qrcode"%s data-text="%s" data-ec="%s" data-bg="%s" data-fg="%s" data-margin="%d" `+
+			`style="%sbackground:%s;">`+
+			`<div class="el-qrcode-render" style="width:100%%;height:100%%;display:flex;align-items:center;justify-content:center;overflow:hidden;"></div>`+
+			`</div>`,
+		animAttrs(el), html.EscapeString(c.Text), ec, html.EscapeString(bg), html.EscapeString(fg), margin,
+		style, html.EscapeString(bg))
 }
 
 func renderURL(b *strings.Builder, el model.Element, style string, c model.URLContent) {

@@ -456,7 +456,7 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 			cw, ch, preserve)
 		fmt.Fprintf(&body, `<foreignObject x="0" y="0" width="%d" height="%d">`, cw, ch)
 		body.WriteString(`<div xmlns="http://www.w3.org/1999/xhtml" style="width:100%;height:100%;">`)
-		body.WriteString(render.Slide(deck, sl))
+		body.WriteString(render.SlideForPrint(deck, sl))
 		body.WriteString(`</div>`)
 		body.WriteString(`</foreignObject></svg>`)
 		if deck.ShowSlideNumbers {

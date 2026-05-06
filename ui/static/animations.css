@@ -1,0 +1,69 @@
+/* Element animations — shared between viewer and editor preview.
+   Duration / delay / direction are passed via inline CSS custom properties
+   (--anim-dur, --anim-delay, --anim-dir-x, --anim-dir-y, --anim-wipe-from,
+   --anim-iter). The animation class (anim-fade-in, anim-fly-in, ...) is
+   added by JS to start the animation. */
+
+.anim-fade-in {
+  animation: el-fade-in var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+.anim-fade-out {
+  animation: el-fade-out var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-fade-out {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+
+.anim-fly-in {
+  animation: el-fly-in var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-fly-in {
+  from { opacity: 0; transform: translate(var(--anim-dir-x, 0px), var(--anim-dir-y, 0px)); }
+  to   { opacity: 1; transform: translate(0, 0); }
+}
+
+.anim-zoom-in {
+  animation: el-zoom-in var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-zoom-in {
+  from { opacity: 0; transform: scale(0.5); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+.anim-wipe {
+  animation: el-wipe var(--anim-dur, 500ms) var(--anim-ease, ease) var(--anim-delay, 0ms) both;
+}
+@keyframes el-wipe {
+  from { clip-path: var(--anim-wipe-from, inset(0 100% 0 0)); }
+  to   { clip-path: inset(0 0 0 0); }
+}
+
+.anim-spin {
+  animation: el-spin var(--anim-dur, 1000ms) linear var(--anim-delay, 0ms) var(--anim-iter, 1);
+}
+@keyframes el-spin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+
+/* Suppress all transitions and animations in print */
+@media print {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Respect reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

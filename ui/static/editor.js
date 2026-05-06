@@ -13,6 +13,7 @@ const state = {
   saveTimer: null,
   history: { stack: [], cursor: -1 }, // per-slide undo stack; reset on slide select
   clipboard: null,      // last-copied element (in-process)
+  showEndState: localStorage.getItem('slides.showEndState') === '1', // view-only: render elements at their post-action state
 };
 
 const HISTORY_MAX = 100;
@@ -509,6 +510,7 @@ function renderRail() {
     frame.innerHTML = state.thumbHTML[id] || '';
     fitThumb(frame);
     renderMermaidsIn(frame);
+    renderQRCodesIn(frame);
     t.onclick = ev => {
       if (ev.target.closest('button')) return;
       selectSlide(id);
@@ -606,11 +608,73 @@ function renderCanvas(skipFit) {
   const els = [...sl.elements].sort((a, b) => (a.z || 0) - (b.z || 0));
   scaler.innerHTML = '';
   for (const el of els) {
-    scaler.appendChild(buildElementNode(el));
+    const view = state.showEndState ? collapseElementToEndState(el) : applyInitsJS(el);
+    scaler.appendChild(buildElementNode(view));
   }
-  if (state.selectedElID) {
+  if (state.selectedElID && !state.showEndState) {
     const sel = sl.elements.find(e => e.id === state.selectedElID);
-    if (sel) scaler.appendChild(buildHandles(sel));
+    if (sel) {
+      // Action ghosts and selection handles operate on the *base* element —
+      // dragging mutates el.position directly. Inits aren't applied here, so
+      // when an element has init actions, the handles draw at the base
+      // position (which may differ from the rendered position). Edit the
+      // init values from the inspector to move it visually.
+      const ghosts = buildActionGhosts(sel);
+      for (const g of ghosts) scaler.appendChild(g);
+      scaler.appendChild(buildHandles(sel));
+    }
+  }
+  // Step-order badges: one per click-trigger action across all elements.
+  // Walk slide-element order, then within each element walk action order;
+  // each `click` action is its own step. `after-previous` actions inherit
+  // the same step as the click that started the cluster (shown as 1.1, 1.2).
+  // Skipped in end-state view — the badges describe the action timeline,
+  // which doesn't apply when looking at the post-action snapshot.
+  if (state.showEndState) {
+    const guides = document.createElement('div');
+    guides.id = 'guide-layer';
+    guides.style.position = 'absolute';
+    guides.style.inset = '0';
+    guides.style.pointerEvents = 'none';
+    guides.style.zIndex = 9999;
+    scaler.appendChild(guides);
+    if (!skipFit) fitCanvas();
+    return;
+  }
+  let step = 0;
+  for (const el of sl.elements) {
+    const actions = readActions(el);
+    let subStep = 0;
+    for (let i = 0; i < actions.length; i++) {
+      const a = actions[i];
+      let label = '';
+      if (a.trigger === 'click') {
+        step++;
+        subStep = 0;
+        label = String(step);
+      } else if ((a.trigger === 'after-previous' || a.trigger === 'with-previous') && step > 0) {
+        subStep++;
+        label = step + '.' + subStep;
+      } else {
+        continue;
+      }
+      const badge = document.createElement('div');
+      badge.className = 'step-badge';
+      badge.textContent = label;
+      // Stack multi-action badges with a small horizontal offset. Pin to the
+      // element's visible (init-aware) position so the badge follows the box.
+      const xOff = subStep * 28;
+      const bp = visiblePos(el);
+      badge.style.cssText =
+        `position:absolute;left:${bp.x + xOff}px;top:${bp.y}px;` +
+        `transform:translate(-50%,-50%);min-width:28px;height:28px;` +
+        `padding:0 6px;display:flex;align-items:center;justify-content:center;` +
+        `background:${a.trigger === 'click' ? '#ff8c00' : '#ffb060'};color:#fff;` +
+        `font-weight:700;font-size:13px;` +
+        `border:2px solid #fff;border-radius:14px;z-index:9000;` +
+        `pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,0.4);`;
+      scaler.appendChild(badge);
+    }
   }
   // re-attach the guide layer (cleared by innerHTML reset above)
   const guides = document.createElement('div');
@@ -639,6 +703,7 @@ function buildElementNode(el) {
     case 'url':    fillURL(node, el);    break;
     case 'terminal': fillTerminal(node, el); break;
     case 'mermaid': fillMermaid(node, el); break;
+    case 'qrcode': fillQRCode(node, el); break;
     default:       node.textContent = '[unknown:' + el.type + ']';
   }
   node.addEventListener('mousedown', e => onElementMouseDown(e, el));
@@ -678,6 +743,11 @@ function applyElementStyle(node, el) {
     case 'middle': s.justifyContent = 'center'; break;
     case 'bottom': s.justifyContent = 'flex-end'; break;
     default:       s.justifyContent = 'flex-start';
+  }
+  if (el.customCSS) {
+    let css = el.customCSS.trim();
+    if (css && !css.endsWith(';')) css += ';';
+    node.style.cssText += css;
   }
 }
 
@@ -878,6 +948,79 @@ function fillMermaid(node, el) {
   host.style.pointerEvents = 'none';
   node.appendChild(host);
   renderMermaidInto(host, c.source, c.theme);
+}
+
+function renderQRCodeInto(host, text, opts) {
+  if (typeof qrcode !== 'function') {
+    host.textContent = '[qrcode library not loaded]';
+    return;
+  }
+  const ec = (opts && opts.ec) || 'M';
+  const bg = (opts && opts.bg) || '#ffffff';
+  const fg = (opts && opts.fg) || '#000000';
+  const margin = opts && Number.isFinite(opts.margin) ? opts.margin : 4;
+  host.innerHTML = '';
+  const data = (text == null || text === '') ? ' ' : text;
+  try {
+    const qr = qrcode(0, ec);
+    qr.addData(data);
+    qr.make();
+    const svgStr = qr.createSvgTag({ cellSize: 1, margin, scalable: true });
+    host.innerHTML = svgStr;
+    const svg = host.querySelector('svg');
+    if (svg) {
+      svg.style.width = '100%';
+      svg.style.height = '100%';
+      svg.style.display = 'block';
+      // Recolor: lib emits white background rect + black path. Replace fills.
+      svg.querySelectorAll('rect').forEach(r => { r.setAttribute('fill', bg); });
+      svg.querySelectorAll('path').forEach(p => { p.setAttribute('fill', fg); });
+    }
+  } catch (err) {
+    host.textContent = 'QR error: ' + (err && err.message || err);
+    host.style.color = '#c00';
+    host.style.whiteSpace = 'pre-wrap';
+  }
+}
+
+// Process server-rendered qrcode elements (used by rail thumbs).
+function renderQRCodesIn(root) {
+  if (!root) return;
+  const nodes = root.querySelectorAll('.el-qrcode');
+  nodes.forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    const host = node.querySelector('.el-qrcode-render');
+    if (!host) return;
+    renderQRCodeInto(host, node.dataset.text || '', {
+      ec: node.dataset.ec,
+      bg: node.dataset.bg,
+      fg: node.dataset.fg,
+      margin: parseInt(node.dataset.margin || '4', 10),
+    });
+  });
+}
+
+function fillQRCode(node, el) {
+  const c = el.content || {};
+  const bg = c.background || '#ffffff';
+  node.style.background = bg;
+  const host = document.createElement('div');
+  host.className = 'el-qrcode-render';
+  host.style.width = '100%';
+  host.style.height = '100%';
+  host.style.display = 'flex';
+  host.style.alignItems = 'center';
+  host.style.justifyContent = 'center';
+  host.style.overflow = 'hidden';
+  host.style.pointerEvents = 'none';
+  node.appendChild(host);
+  renderQRCodeInto(host, c.text || '', {
+    ec: c.errorCorrection,
+    bg,
+    fg: c.foreground,
+    margin: Number.isFinite(c.margin) ? c.margin : 4,
+  });
 }
 
 function fillTerminal(node, el) {
@@ -1112,16 +1255,19 @@ function renderInlineJS(s) {
 function snapPosition(el, nx, ny) {
   const sl = state.currentSlide;
   const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
-  const w = el.size.w, h = el.size.h;
+  const sz = visibleSize(el);
+  const w = sz.w, h = sz.h;
 
-  // candidate snap lines, in canvas-pixel coords
+  // candidate snap lines, in canvas-pixel coords. Use *visible* (init-aware)
+  // geometry of peer elements so snap targets match what the user sees.
   const xLines = [0, cw / 2, cw];
   const yLines = [0, ch / 2, ch];
   for (const o of sl.elements) {
     if (o.id === el.id) continue;
     if (o.transform && (o.transform.rotate || 0) !== 0) continue; // skip rotated for sanity
-    xLines.push(o.position.x, o.position.x + o.size.w / 2, o.position.x + o.size.w);
-    yLines.push(o.position.y, o.position.y + o.size.h / 2, o.position.y + o.size.h);
+    const op = visiblePos(o), os = visibleSize(o);
+    xLines.push(op.x, op.x + os.w / 2, op.x + os.w);
+    yLines.push(op.y, op.y + os.h / 2, op.y + os.h);
   }
 
   // For each candidate target line, see which side of `el` snaps to it.
@@ -1191,13 +1337,72 @@ function drawGuides(guides) {
 
 // ---------- Selection / drag / resize / rotate ----------
 
+// Geometry accessors that follow init overrides. When an element has an
+// init action that sets position or size, the visible (rendered) geometry
+// comes from that init — drag/resize handles, snap targets, and ghost
+// previews must follow it so "what you see is what you edit."
+//
+// Multiple inits with the same key: the *last* one wins (later inits
+// override earlier in render order), so we walk from the end.
+function visiblePos(el) {
+  const inits = el.initActions;
+  if (Array.isArray(inits)) {
+    for (let i = inits.length - 1; i >= 0; i--) {
+      if (inits[i].position) return inits[i].position;
+    }
+  }
+  return el.position;
+}
+function visibleSize(el) {
+  const inits = el.initActions;
+  if (Array.isArray(inits)) {
+    for (let i = inits.length - 1; i >= 0; i--) {
+      if (inits[i].size) return inits[i].size;
+    }
+  }
+  return el.size;
+}
+// Mutate the visible position. If an init sets position, write into that
+// init (so the rendered state moves with the user's drag); otherwise
+// fall back to the element's base.
+function writeVisiblePos(el, x, y) {
+  const inits = el.initActions;
+  if (Array.isArray(inits)) {
+    for (let i = inits.length - 1; i >= 0; i--) {
+      if (inits[i].position) {
+        inits[i].position.x = x;
+        inits[i].position.y = y;
+        return;
+      }
+    }
+  }
+  el.position.x = x;
+  el.position.y = y;
+}
+function writeVisibleSize(el, w, h) {
+  const inits = el.initActions;
+  if (Array.isArray(inits)) {
+    for (let i = inits.length - 1; i >= 0; i--) {
+      if (inits[i].size) {
+        inits[i].size.w = w;
+        inits[i].size.h = h;
+        return;
+      }
+    }
+  }
+  el.size.w = w;
+  el.size.h = h;
+}
+
 function buildHandles(el) {
   const wrap = document.createElement('div');
+  const p = visiblePos(el);
+  const sz = visibleSize(el);
   wrap.style.position = 'absolute';
-  wrap.style.left = el.position.x + 'px';
-  wrap.style.top = el.position.y + 'px';
-  wrap.style.width = el.size.w + 'px';
-  wrap.style.height = el.size.h + 'px';
+  wrap.style.left = p.x + 'px';
+  wrap.style.top = p.y + 'px';
+  wrap.style.width = sz.w + 'px';
+  wrap.style.height = sz.h + 'px';
   wrap.style.pointerEvents = 'none';
   wrap.style.zIndex = 9998;
   const sx = el.transform.scale.x || 1;
@@ -1228,6 +1433,325 @@ function buildHandles(el) {
   return wrap;
 }
 
+// ─── Action ghosts (A4) ──────────────────────────────────────────────────
+//
+// For each property-delta action on the selected element, render a
+// translucent box at the action's target state. The user can drag the box
+// to update action.to.position; corner handles update action.to.size; a
+// rotate handle updates action.to.transform.rotate.
+
+// Apply a single ActionTo block to `out` in place. Mirrors the field-by-field
+// logic of model.applyTo on the server side. Used by collapseElementToEndState
+// and applyInitsJS.
+function applyToBlock(out, to) {
+  if (!to) return;
+  if (to.position) {
+    if (typeof to.position.x === 'number') out.position.x = to.position.x;
+    if (typeof to.position.y === 'number') out.position.y = to.position.y;
+  }
+  if (to.size) {
+    if (typeof to.size.w === 'number') out.size.w = to.size.w;
+    if (typeof to.size.h === 'number') out.size.h = to.size.h;
+  }
+  if (to.transform) {
+    out.transform = out.transform || { scale: { x: 1, y: 1 }, rotate: 0, skew: { x: 0, y: 0 } };
+    if (to.transform.scale) {
+      if (typeof to.transform.scale.x === 'number') out.transform.scale.x = to.transform.scale.x;
+      if (typeof to.transform.scale.y === 'number') out.transform.scale.y = to.transform.scale.y;
+    }
+    if (typeof to.transform.rotate === 'number') out.transform.rotate = to.transform.rotate;
+    if (to.transform.skew) {
+      if (typeof to.transform.skew.x === 'number') out.transform.skew.x = to.transform.skew.x;
+      if (typeof to.transform.skew.y === 'number') out.transform.skew.y = to.transform.skew.y;
+    }
+  }
+  if (typeof to.opacity === 'number') out.opacity = to.opacity;
+  if (to.color)      { out.content = out.content || {}; out.content.color = to.color; }
+  if (to.background) {
+    out.content = out.content || {};
+    if (out.type === 'shape') out.content.fill = to.background;
+    else                      out.content.background = to.background;
+  }
+}
+
+// Return a deep-clone of `el` with InitActions merged into the base state.
+// Mirrors model.ApplyInits on the server side. Used by the canvas renderer
+// so the editor draws elements with their init values in place.
+function applyInitsJS(el) {
+  if (!Array.isArray(el.initActions) || !el.initActions.length) return el;
+  const out = JSON.parse(JSON.stringify(el));
+  for (const to of el.initActions) applyToBlock(out, to);
+  out.initActions = undefined;
+  return out;
+}
+
+// Return a deep-clone of `el` with all property-delta actions applied in
+// declaration order, so the result represents the post-animation state.
+// Mirrors model.CollapseActionsForPrint on the server side. Used by the
+// editor's "End state" toggle so authors can see where elements settle
+// after their action chain runs.
+function collapseElementToEndState(el) {
+  const out = JSON.parse(JSON.stringify(el));
+  out.actions = undefined;
+  out.animation = undefined;
+  out.initActions = undefined;
+  // Inits are part of the base state; apply them before walking the actions.
+  if (Array.isArray(el.initActions)) {
+    for (const to of el.initActions) applyToBlock(out, to);
+  }
+  const actions = readActions(el);
+  for (const a of actions) {
+    if (a.to) {
+      applyToBlock(out, a.to);
+      continue;
+    }
+    // Canned entrance: end fully visible. fade-out ends invisible. spin
+    // has no meaningful end state.
+    if (a.type === 'fade-in' || a.type === 'fly-in' || a.type === 'zoom-in' || a.type === 'wipe') {
+      out.opacity = 1;
+    } else if (a.type === 'fade-out') {
+      out.opacity = 0;
+    }
+  }
+  return out;
+}
+
+function buildActionGhosts(el) {
+  const actions = readActions(el).filter(a => a.to);
+  if (!actions.length) return [];
+  // Walk all actions to compute the cumulative state at each step. Only
+  // emit ghosts for property-delta entries.
+  const allActions = readActions(el);
+  // Walk from the *visible* (post-init) state — that's the element's true
+  // base at slide load time, so ghost previews chain off of it.
+  const bp = visiblePos(el), bs = visibleSize(el);
+  let cur = {
+    x: bp.x, y: bp.y,
+    w: bs.w, h: bs.h,
+    rot: el.transform?.rotate || 0,
+    op: typeof el.opacity === 'number' ? el.opacity : 1,
+  };
+  const ghosts = [];
+  let stepIdx = 0;
+  for (let i = 0; i < allActions.length; i++) {
+    const a = allActions[i];
+    if (a.trigger === 'click') stepIdx++;
+    if (!a.to) continue;
+    const next = { ...cur };
+    if (a.to.position) {
+      if (typeof a.to.position.x === 'number') next.x = a.to.position.x;
+      if (typeof a.to.position.y === 'number') next.y = a.to.position.y;
+    }
+    if (a.to.size) {
+      if (typeof a.to.size.w === 'number') next.w = a.to.size.w;
+      if (typeof a.to.size.h === 'number') next.h = a.to.size.h;
+    }
+    if (a.to.transform && typeof a.to.transform.rotate === 'number') {
+      next.rot = a.to.transform.rotate;
+    }
+    if (typeof a.to.opacity === 'number') next.op = a.to.opacity;
+
+    ghosts.push(buildGhostNode(el, i, a, cur, next, stepIdx));
+    // Connector from previous to this ghost.
+    ghosts.push(buildConnector(cur, next));
+    cur = next;
+  }
+  return ghosts;
+}
+
+function buildGhostNode(el, actionIdx, action, prev, next, stepIdx) {
+  const wrap = document.createElement('div');
+  wrap.className = 'action-ghost';
+  wrap.dataset.actI = actionIdx;
+  wrap.style.cssText =
+    `position:absolute;left:${next.x}px;top:${next.y}px;` +
+    `width:${next.w}px;height:${next.h}px;` +
+    `transform:rotate(${next.rot}deg);transform-origin:center center;` +
+    `border:2px dashed #ff8c00;background:rgba(255,140,0,0.08);` +
+    `box-sizing:border-box;z-index:8500;cursor:move;`;
+  // Badge.
+  const badge = document.createElement('div');
+  badge.textContent = stepIdx > 0 ? String(stepIdx) : '·';
+  badge.style.cssText =
+    `position:absolute;left:-2px;top:-22px;` +
+    `min-width:24px;height:20px;padding:0 6px;` +
+    `display:flex;align-items:center;justify-content:center;` +
+    `background:#ff8c00;color:#fff;font-weight:700;font-size:12px;` +
+    `border-radius:10px;pointer-events:none;`;
+  wrap.appendChild(badge);
+
+  // Drag the ghost body to set to.position.
+  wrap.addEventListener('mousedown', e => startGhostDrag(e, el, actionIdx, action));
+
+  // Resize handles: 4 corners. Only show for actions that animate size
+  // OR that animate position (we can extend a move-action into a move+resize
+  // by dragging a corner — auto-promotes).
+  const corners = [
+    { name: 'tl', x: 0,   y: 0   },
+    { name: 'tr', x: 1,   y: 0   },
+    { name: 'bl', x: 0,   y: 1   },
+    { name: 'br', x: 1,   y: 1   },
+  ];
+  for (const c of corners) {
+    const h = document.createElement('div');
+    h.style.cssText =
+      `position:absolute;left:calc(${c.x * 100}% - 5px);top:calc(${c.y * 100}% - 5px);` +
+      `width:10px;height:10px;background:#ff8c00;border:1px solid #fff;` +
+      `cursor:nwse-resize;z-index:1;`;
+    h.addEventListener('mousedown', e => startGhostResize(e, el, actionIdx, action, c.name));
+    wrap.appendChild(h);
+  }
+  // Rotate handle.
+  const rh = document.createElement('div');
+  rh.style.cssText =
+    `position:absolute;left:calc(50% - 5px);top:-30px;` +
+    `width:10px;height:10px;background:#ff8c00;border-radius:50%;` +
+    `border:1px solid #fff;cursor:grab;z-index:1;`;
+  rh.addEventListener('mousedown', e => startGhostRotate(e, el, actionIdx, action));
+  wrap.appendChild(rh);
+  return wrap;
+}
+
+function buildConnector(prev, next) {
+  // Draw a line from the center of prev to the center of next.
+  const x1 = prev.x + prev.w / 2;
+  const y1 = prev.y + prev.h / 2;
+  const x2 = next.x + next.w / 2;
+  const y2 = next.y + next.h / 2;
+  const dx = x2 - x1, dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  if (len < 1) {
+    const empty = document.createElement('div');
+    return empty;
+  }
+  const angle = Math.atan2(dy, dx) * 180 / Math.PI;
+  const ln = document.createElement('div');
+  ln.className = 'action-connector';
+  ln.style.cssText =
+    `position:absolute;left:${x1}px;top:${y1}px;` +
+    `width:${len}px;height:0;border-top:2px dashed #ff8c00;` +
+    `transform-origin:0 0;transform:rotate(${angle}deg);` +
+    `pointer-events:none;z-index:8400;opacity:0.7;`;
+  return ln;
+}
+
+function startGhostDrag(ev, el, actionIdx, action) {
+  // Ignore drags that started on a child handle.
+  if (ev.target !== ev.currentTarget) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  pushHistory();
+  const startX = ev.clientX, startY = ev.clientY;
+  // Read the current `to.position` (falling back to visible base) so the
+  // drag is relative.
+  const acts = ensureActionsArray(el);
+  const a = acts[actionIdx];
+  a.to = a.to || {};
+  if (!a.to.position) {
+    const vp = visiblePos(el);
+    a.to.position = { x: vp.x, y: vp.y };
+  }
+  const ox = a.to.position.x, oy = a.to.position.y;
+
+  function move(e) {
+    const dx = (e.clientX - startX) / state.scale;
+    const dy = (e.clientY - startY) / state.scale;
+    a.to.position.x = Math.round(ox + dx);
+    a.to.position.y = Math.round(oy + dy);
+    markDirty();
+    renderCanvas(true);
+    renderInspector();
+  }
+  function up() {
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+    commitDirty();
+  }
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+}
+
+function startGhostResize(ev, el, actionIdx, action, corner) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  pushHistory();
+  const startX = ev.clientX, startY = ev.clientY;
+  const acts = ensureActionsArray(el);
+  const a = acts[actionIdx];
+  a.to = a.to || {};
+  // The ghost's current state at this action point. Fall back to the
+  // visible (init-aware) base when the action doesn't override.
+  const vp = visiblePos(el), vs = visibleSize(el);
+  const baseW = a.to.size?.w ?? vs.w;
+  const baseH = a.to.size?.h ?? vs.h;
+  const baseX = a.to.position?.x ?? vp.x;
+  const baseY = a.to.position?.y ?? vp.y;
+
+  function move(e) {
+    const dx = (e.clientX - startX) / state.scale;
+    const dy = (e.clientY - startY) / state.scale;
+    let nx = baseX, ny = baseY, nw = baseW, nh = baseH;
+    if (corner === 'br') { nw = baseW + dx; nh = baseH + dy; }
+    if (corner === 'tr') { nw = baseW + dx; nh = baseH - dy; ny = baseY + dy; }
+    if (corner === 'bl') { nw = baseW - dx; nh = baseH + dy; nx = baseX + dx; }
+    if (corner === 'tl') { nw = baseW - dx; nh = baseH - dy; nx = baseX + dx; ny = baseY + dy; }
+    if (nw < 10) nw = 10;
+    if (nh < 10) nh = 10;
+    a.to.size = { w: Math.round(nw), h: Math.round(nh) };
+    if (corner === 'tl' || corner === 'bl' || corner === 'tr') {
+      a.to.position = { x: Math.round(nx), y: Math.round(ny) };
+    }
+    markDirty();
+    renderCanvas(true);
+    renderInspector();
+  }
+  function up() {
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+    commitDirty();
+  }
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+}
+
+function startGhostRotate(ev, el, actionIdx, action) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  pushHistory();
+  const acts = ensureActionsArray(el);
+  const a = acts[actionIdx];
+  a.to = a.to || {};
+  a.to.transform = a.to.transform || {};
+  // Rotate around the ghost's center.
+  const vp = visiblePos(el), vs = visibleSize(el);
+  const cx = (a.to.position?.x ?? vp.x) + (a.to.size?.w ?? vs.w) / 2;
+  const cy = (a.to.position?.y ?? vp.y) + (a.to.size?.h ?? vs.h) / 2;
+  const r = $('canvas-scaler').getBoundingClientRect();
+  const startAngle = Math.atan2(
+    (ev.clientY - r.top)  / state.scale - cy,
+    (ev.clientX - r.left) / state.scale - cx) * 180 / Math.PI;
+  const baseRot = a.to.transform.rotate || 0;
+
+  function move(e) {
+    const ang = Math.atan2(
+      (e.clientY - r.top)  / state.scale - cy,
+      (e.clientX - r.left) / state.scale - cx) * 180 / Math.PI;
+    let next = Math.round(baseRot + (ang - startAngle));
+    if (e.shiftKey) next = Math.round(next / 15) * 15;
+    a.to.transform.rotate = next;
+    markDirty();
+    renderCanvas(true);
+    renderInspector();
+  }
+  function up() {
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+    commitDirty();
+  }
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+}
+
 function startMarquee(ev) {
   if (!state.currentSlide) return;
   const additive = ev.shiftKey || ev.metaKey || ev.ctrlKey;
@@ -1251,10 +1775,11 @@ function startMarquee(ev) {
     box.style.top = y + 'px';
     box.style.width = w + 'px';
     box.style.height = h + 'px';
-    const inside = state.currentSlide.elements.filter(el =>
-      el.position.x < x + w && el.position.x + el.size.w > x &&
-      el.position.y < y + h && el.position.y + el.size.h > y
-    );
+    const inside = state.currentSlide.elements.filter(el => {
+      const ep = visiblePos(el), es = visibleSize(el);
+      return ep.x < x + w && ep.x + es.w > x &&
+             ep.y < y + h && ep.y + es.h > y;
+    });
     // Marquee respects groups: any group touched by the rectangle gets pulled in whole.
     state.selectedIDs = expandGroups(new Set([...before, ...inside.map(el => el.id)]));
     state.selectedElID = inside.length ? inside[inside.length - 1].id : (state.selectedElID && state.selectedIDs.has(state.selectedElID) ? state.selectedElID : null);
@@ -1352,10 +1877,14 @@ function onElementMouseDown(ev, el) {
 function startDrag(ev, el) {
   pushHistory();
   const startX = ev.clientX, startY = ev.clientY;
-  // Snapshot original positions of every selected element so they move together.
+  // Snapshot original *visible* positions so the group moves together
+  // even when some members have init-overridden positions.
   const sl = state.currentSlide;
   const group = sl.elements.filter(x => state.selectedIDs.has(x.id));
-  const originals = group.map(g => ({ id: g.id, x: g.position.x, y: g.position.y }));
+  const originals = group.map(g => {
+    const p = visiblePos(g);
+    return { id: g.id, x: p.x, y: p.y };
+  });
   let moved = false;
   function move(e) {
     moved = true;
@@ -1377,8 +1906,7 @@ function startDrag(ev, el) {
     const shiftY = ny - primaryOrig.y;
     for (const g of group) {
       const o = originals.find(o => o.id === g.id);
-      g.position.x = o.x + shiftX;
-      g.position.y = o.y + shiftY;
+      writeVisiblePos(g, o.x + shiftX, o.y + shiftY);
     }
     renderCanvas(true);
     drawGuides(guidesToDraw);
@@ -1412,13 +1940,16 @@ function startResize(ev, el, dir) {
   ev.stopPropagation();
   pushHistory();
   const startX = ev.clientX, startY = ev.clientY;
-  const ow = el.size.w, oh = el.size.h;
+  // Read the *visible* (init-aware) geometry so resize matches what the
+  // user grabbed. Writes go back through the same accessors.
+  const op0 = visiblePos(el), os0 = visibleSize(el);
+  const ow = os0.w, oh = os0.h;
   // Element rotates around its center, so the center in canvas frame stays put
   // unless we explicitly move it. We keep the OPPOSITE edge anchored:
   // the center moves halfway by the size delta, in the local frame, then
   // back-rotated to the canvas frame.
-  const ocx = el.position.x + ow / 2;
-  const ocy = el.position.y + oh / 2;
+  const ocx = op0.x + ow / 2;
+  const ocy = op0.y + oh / 2;
   const deg = el.transform.rotate || 0;
 
   function move(e) {
@@ -1449,10 +1980,10 @@ function startResize(ev, el, dir) {
     const world = toWorld(centerShiftLocalX, centerShiftLocalY, deg);
     const ncx = ocx + world.x;
     const ncy = ocy + world.y;
-    el.size.w = Math.round(nw);
-    el.size.h = Math.round(nh);
-    el.position.x = Math.round(ncx - el.size.w / 2);
-    el.position.y = Math.round(ncy - el.size.h / 2);
+    const finalW = Math.round(nw);
+    const finalH = Math.round(nh);
+    writeVisibleSize(el, finalW, finalH);
+    writeVisiblePos(el, Math.round(ncx - finalW / 2), Math.round(ncy - finalH / 2));
     renderCanvas(true);
     renderInspector();
   }
@@ -1470,8 +2001,9 @@ function startRotate(ev, el) {
   pushHistory();
   const scaler = $('canvas-scaler');
   const r = scaler.getBoundingClientRect();
-  const cx = r.left + (el.position.x + el.size.w / 2) * state.scale;
-  const cy = r.top  + (el.position.y + el.size.h / 2) * state.scale;
+  const vp = visiblePos(el), vs = visibleSize(el);
+  const cx = r.left + (vp.x + vs.w / 2) * state.scale;
+  const cy = r.top  + (vp.y + vs.h / 2) * state.scale;
   const startA = Math.atan2(ev.clientY - cy, ev.clientX - cx);
   const orig = el.transform.rotate || 0;
   function move(e) {
@@ -1757,6 +2289,14 @@ function elementInspectorHTML(el) {
       <button data-v="middle" ${al.v === 'middle' ? 'class=active' : ''}>Middle</button>
       <button data-v="bottom" ${al.v === 'bottom' ? 'class=active' : ''}>Bottom</button>
     </div>
+    <h3 style="margin-top:12px">Custom CSS</h3>
+    <textarea id="i-css" rows="3" spellcheck="false"
+      placeholder="border: 2px solid #f0f; box-shadow: 0 0 12px #000;"
+      style="width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,monospace;font-size:12px;resize:vertical;">${escHTML(el.customCSS || '')}</textarea>
+    <h3 style="margin-top:12px">Init actions (${(el.initActions || []).length})</h3>
+    ${initActionsHTML(el)}
+    <h3 style="margin-top:12px">Actions (${readActions(el).length})</h3>
+    ${animationEditorHTML(el)}
     <h3 style="margin-top:12px">Content</h3>
     ${contentEditorHTML(el)}
     <h3 style="margin-top:12px">Order</h3>
@@ -1768,6 +2308,201 @@ function elementInspectorHTML(el) {
     </div>
     <div style="margin-top:12px"><button id="i-del" style="width:100%;background:#5a2a2a;border:1px solid #7a3a3a;color:#fff;padding:6px;border-radius:3px;cursor:pointer">Delete element</button></div>
   `;
+}
+
+// Read the element's actions list, synthesizing from legacy el.animation
+// when needed. Mirrors model.NormalizeActions on the server side. Returns
+// a fresh array (never the live el.actions) when synthesizing, so callers
+// must call ensureActionsArray before mutating.
+function readActions(el) {
+  if (Array.isArray(el.actions) && el.actions.length) return el.actions;
+  if (el.animation && el.animation.trigger) {
+    return [{
+      trigger:   el.animation.trigger,
+      type:      el.animation.type || 'fade-in',
+      duration:  el.animation.duration || 500,
+      delay:     el.animation.delay || 0,
+      direction: el.animation.direction || undefined,
+      loop:      el.animation.loop || undefined,
+    }];
+  }
+  return [];
+}
+
+// Migrate legacy el.animation to el.actions in-place. Called the first
+// time the user edits an action so subsequent saves drop the legacy field.
+function ensureActionsArray(el) {
+  if (!Array.isArray(el.actions)) el.actions = [];
+  if (el.actions.length === 0 && el.animation && el.animation.trigger) {
+    el.actions.push({
+      trigger:   el.animation.trigger,
+      type:      el.animation.type || 'fade-in',
+      duration:  el.animation.duration || 500,
+      delay:     el.animation.delay || 0,
+      direction: el.animation.direction || undefined,
+      loop:      el.animation.loop || undefined,
+    });
+  }
+  delete el.animation;
+  return el.actions;
+}
+
+const ACTION_TYPE_OPTIONS = [
+  { value: 'fade-in', label: 'Fade in',  kind: 'canned' },
+  { value: 'fade-out', label: 'Fade out', kind: 'canned' },
+  { value: 'fly-in',  label: 'Fly in',   kind: 'canned' },
+  { value: 'zoom-in', label: 'Zoom in',  kind: 'canned' },
+  { value: 'wipe',    label: 'Wipe',     kind: 'canned' },
+  { value: 'spin',    label: 'Spin',     kind: 'canned' },
+  { value: 'wait',    label: 'Wait (pause)', kind: 'wait' },
+  { value: 'move',    label: 'Move to',     kind: 'to' },
+  { value: 'resize',  label: 'Resize to',   kind: 'to' },
+  { value: 'rotate',  label: 'Rotate to',   kind: 'to' },
+  { value: 'opacity', label: 'Opacity to',  kind: 'to' },
+  { value: 'color',   label: 'Color to',    kind: 'to' },
+  { value: 'bg',      label: 'Background to', kind: 'to' },
+];
+
+// Identify what kind of action a saved entry represents, to populate the
+// Type dropdown. Property-delta actions are tagged by which `to` key they
+// set; multi-key `to`s are not produced by the editor (only by hand-edits).
+function actionTypeKey(a) {
+  if (a.to) {
+    if (a.to.position)  return 'move';
+    if (a.to.size)      return 'resize';
+    if (a.to.transform) return 'rotate';
+    if (typeof a.to.opacity === 'number') return 'opacity';
+    if (a.to.color)      return 'color';
+    if (a.to.background) return 'bg';
+    return 'move'; // empty `to` — treat as move with no target
+  }
+  return a.type || 'fade-in';
+}
+
+function animationEditorHTML(el) {
+  const actions = readActions(el);
+  const rowsHTML = actions.map((a, i) => actionRowHTML(el, a, i)).join('');
+  const optsHTML = ACTION_TYPE_OPTIONS.map(o =>
+    `<option value="${o.value}">${o.label}</option>`).join('');
+  return `
+    <div id="i-actions-list">${rowsHTML || '<div class="empty-msg" style="margin:6px 0">No actions yet.</div>'}</div>
+    <div class="row" style="margin-top:8px"><div style="flex:1;display:flex;gap:6px">
+      <select id="i-act-add-type" style="flex:1">${optsHTML}</select>
+      <button id="i-act-add" type="button">+ Add action</button>
+    </div></div>
+    <div style="margin-top:6px"><button id="i-act-preview" type="button" style="width:100%;padding:6px;border-radius:3px;cursor:pointer">▶ Preview sequence</button></div>
+  `;
+}
+
+// Per-action row, including a triggered/typed header and inline fields
+// for editing the action's properties.
+function actionRowHTML(el, a, i) {
+  const tk = actionTypeKey(a);
+  const t  = a.trigger || 'click';
+  const dur = a.duration ?? 500;
+  const delay = a.delay || 0;
+
+  let body = '';
+  switch (tk) {
+    case 'fade-in':
+    case 'fade-out':
+    case 'zoom-in':
+      // Just duration; canned has no extra params.
+      break;
+    case 'wait':
+      // No extra fields; just duration acts as the pause length.
+      break;
+    case 'fly-in':
+    case 'wipe':
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Direction</label>
+          <select data-act-dir>
+            <option value="left"  ${a.direction === 'left'  ? 'selected' : ''}>Left</option>
+            <option value="right" ${a.direction === 'right' ? 'selected' : ''}>Right</option>
+            <option value="up"    ${a.direction === 'up'    ? 'selected' : ''}>Up</option>
+            <option value="down"  ${a.direction === 'down'  ? 'selected' : ''}>Down</option>
+          </select>
+        </div></div>`;
+      break;
+    case 'spin':
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label><input type="checkbox" data-act-loop ${a.loop ? 'checked' : ''}> Loop forever</label>
+        </div></div>`;
+      break;
+    case 'move':
+      body = `
+        <div class="grid-2" style="margin-top:4px">
+          <div><label>X</label><input type="number" data-act-px value="${a.to?.position?.x ?? visiblePos(el).x}"></div>
+          <div><label>Y</label><input type="number" data-act-py value="${a.to?.position?.y ?? visiblePos(el).y}"></div>
+        </div>`;
+      break;
+    case 'resize':
+      body = `
+        <div class="grid-2" style="margin-top:4px">
+          <div><label>W</label><input type="number" data-act-sw value="${a.to?.size?.w ?? visibleSize(el).w}"></div>
+          <div><label>H</label><input type="number" data-act-sh value="${a.to?.size?.h ?? visibleSize(el).h}"></div>
+        </div>`;
+      break;
+    case 'rotate':
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Rotate (°)</label>
+          <input type="number" data-act-rot value="${a.to?.transform?.rotate ?? (el.transform?.rotate || 0)}">
+        </div></div>`;
+      break;
+    case 'opacity': {
+      const opVal = a.to?.opacity ?? 1;
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Opacity (<span data-act-op-pct>${Math.round(opVal * 100)}</span>%)</label>
+          <input type="range" min="0" max="1" step="0.05" data-act-op value="${opVal}" style="width:100%">
+        </div></div>`;
+      break;
+    }
+    case 'color':
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Color</label>
+          <input type="text" data-act-col value="${escAttr(a.to?.color || '')}" placeholder="#222 or rgb(...)">
+        </div></div>`;
+      break;
+    case 'bg':
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Background</label>
+          <input type="text" data-act-bg value="${escAttr(a.to?.background || '')}" placeholder="#fff or transparent">
+        </div></div>`;
+      break;
+  }
+
+  const optsHTML = ACTION_TYPE_OPTIONS.map(o =>
+    `<option value="${o.value}" ${tk === o.value ? 'selected' : ''}>${o.label}</option>`).join('');
+  return `
+    <div class="action-row" data-act-i="${i}" style="border:1px solid #444;border-radius:4px;padding:6px;margin-top:6px">
+      <div style="display:flex;align-items:center;gap:4px;min-width:0">
+        <span style="font-weight:700;color:#888;min-width:14px;flex:0 0 auto">${i + 1}</span>
+        <select data-act-trig style="flex:1 1 0;min-width:0">
+          <option value="auto"           ${t === 'auto'           ? 'selected' : ''}>On load</option>
+          <option value="click"          ${t === 'click'          ? 'selected' : ''}>On click</option>
+          <option value="after-previous" ${t === 'after-previous' ? 'selected' : ''}>After prev.</option>
+          <option value="with-previous"  ${t === 'with-previous'  ? 'selected' : ''}>With prev. (parallel)</option>
+        </select>
+        <button data-act-up   type="button" title="Move up"   style="flex:0 0 auto;padding:2px 6px" ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button data-act-down type="button" title="Move down" style="flex:0 0 auto;padding:2px 6px">↓</button>
+        <button data-act-del  type="button" title="Remove"    style="flex:0 0 auto;padding:2px 6px;color:#f88">×</button>
+      </div>
+      <div style="margin-top:4px">
+        <label>Type</label>
+        <select data-act-type>${optsHTML}</select>
+      </div>
+      <div class="grid-2" style="margin-top:4px">
+        <div><label>Duration (ms)</label><input type="number" min="0" step="50" data-act-dur value="${dur}"></div>
+        <div><label>Delay (ms)</label><input type="number" min="0" step="50" data-act-delay value="${delay}"></div>
+      </div>
+      ${body}
+    </div>`;
 }
 
 function contentEditorHTML(el) {
@@ -1872,6 +2607,26 @@ function contentEditorHTML(el) {
       <label>HTML (sandboxed)</label>
       <textarea id="c-html" style="min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.html || '')}</textarea>
     `;
+    case 'qrcode': return `
+      <label>Text / URL to encode</label>
+      <textarea id="c-text" style="min-height:80px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.text || '')}</textarea>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Error correction</label>
+          <select id="c-ec">
+            <option value="L" ${c.errorCorrection === 'L' ? 'selected' : ''}>L (~7%)</option>
+            <option value="M" ${(!c.errorCorrection || c.errorCorrection === 'M') ? 'selected' : ''}>M (~15%)</option>
+            <option value="Q" ${c.errorCorrection === 'Q' ? 'selected' : ''}>Q (~25%)</option>
+            <option value="H" ${c.errorCorrection === 'H' ? 'selected' : ''}>H (~30%)</option>
+          </select>
+        </div>
+        <div><label>Margin (modules)</label><input type="number" id="c-margin" value="${Number.isFinite(c.margin) ? c.margin : 4}" min="0"></div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '#ffffff')}</div>
+        <div><label>Foreground</label>${colorPickerHTML('c-fg', c.foreground || '#000000')}</div>
+      </div>
+    `;
     case 'mermaid': return `
       <label>Mermaid source</label>
       <textarea id="c-src" style="min-height:200px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.source || '')}</textarea>
@@ -1960,8 +2715,703 @@ function contentEditorHTML(el) {
   }
 }
 
+// Build a default action object for a newly-added Type entry. Pulls the
+// element's current property values for the `to` target so the user has
+// a sensible starting point (zero-distance moves are easy to tweak).
+// First action on an element defaults to On-load; subsequent actions default
+// to After-prev so a chain plays automatically without extra clicks.
+function defaultActionFor(el, typeKey) {
+  const existing = (Array.isArray(el.actions) ? el.actions.length : 0);
+  const trigger = existing === 0 ? 'auto' : 'after-previous';
+  const base = { trigger, duration: 500 };
+  switch (typeKey) {
+    case 'fade-in': case 'fade-out': case 'zoom-in':
+      return { ...base, type: typeKey };
+    case 'fly-in': case 'wipe':
+      return { ...base, type: typeKey, direction: 'left' };
+    case 'spin':
+      return { ...base, type: 'spin', duration: 1000, loop: false };
+    case 'wait':
+      return { ...base, type: 'wait', duration: 1000 };
+    case 'move': {
+      const vp = visiblePos(el);
+      return { ...base, to: { position: { x: vp.x, y: vp.y } } };
+    }
+    case 'resize': {
+      const vs = visibleSize(el);
+      return { ...base, to: { size: { w: vs.w, h: vs.h } } };
+    }
+    case 'rotate':
+      return { ...base, to: { transform: { rotate: el.transform?.rotate || 0 } } };
+    case 'opacity':
+      return { ...base, to: { opacity: 1 } };
+    case 'color':
+      return { ...base, to: { color: '#222222' } };
+    case 'bg':
+      return { ...base, to: { background: '#ffffff' } };
+  }
+  return { ...base, type: 'fade-in' };
+}
+
+// ─── Init actions ────────────────────────────────────────────────────────
+//
+// Init actions are property-delta `to` blocks applied to the element's base
+// state at load time, with no animation. They live in el.initActions, are
+// merged into the rendered DOM via applyInitsJS, and persist alongside the
+// element on disk (model.Element.InitActions). The editor exposes them as a
+// dedicated section so authors can shift starting position / opacity / etc.
+// without polluting the regular action timeline.
+
+const INIT_TYPE_OPTIONS = [
+  { value: 'move',    label: 'Move' },
+  { value: 'resize',  label: 'Resize' },
+  { value: 'rotate',  label: 'Rotate' },
+  { value: 'opacity', label: 'Opacity' },
+  { value: 'color',   label: 'Color' },
+  { value: 'bg',      label: 'Background' },
+];
+
+// Identify which property a saved init `to`-block sets, so the type
+// dropdown can be populated. Same precedence as actionTypeKey.
+function initTypeKey(to) {
+  if (!to) return 'move';
+  if (to.position)  return 'move';
+  if (to.size)      return 'resize';
+  if (to.transform) return 'rotate';
+  if (typeof to.opacity === 'number') return 'opacity';
+  if (to.color)      return 'color';
+  if (to.background) return 'bg';
+  return 'move';
+}
+
+function defaultInitFor(el, typeKey) {
+  switch (typeKey) {
+    case 'resize':  { const vs = visibleSize(el); return { size: { w: vs.w, h: vs.h } }; }
+    case 'rotate':  return { transform: { rotate: el.transform?.rotate || 0 } };
+    case 'opacity': return { opacity: 1 };
+    case 'color':   return { color: '#222222' };
+    case 'bg':      return { background: '#ffffff' };
+    default:        { const vp = visiblePos(el); return { position: { x: vp.x, y: vp.y } }; }
+  }
+}
+
+function initActionsHTML(el) {
+  const inits = Array.isArray(el.initActions) ? el.initActions : [];
+  const rowsHTML = inits.map((to, i) => initRowHTML(el, to, i)).join('');
+  const optsHTML = INIT_TYPE_OPTIONS.map(o =>
+    `<option value="${o.value}">${o.label}</option>`).join('');
+  return `
+    <div id="i-inits-list">${rowsHTML || '<div class="empty-msg" style="margin:6px 0">No init actions.</div>'}</div>
+    <div class="row" style="margin-top:8px"><div style="flex:1;display:flex;gap:6px">
+      <select id="i-init-add-type" style="flex:1">${optsHTML}</select>
+      <button id="i-init-add" type="button">+ Add init</button>
+    </div></div>
+  `;
+}
+
+function initRowHTML(el, to, i) {
+  const tk = initTypeKey(to);
+  let body = '';
+  switch (tk) {
+    case 'move':
+      body = `
+        <div class="grid-2" style="margin-top:4px">
+          <div><label>X</label><input type="number" data-init-px value="${to?.position?.x ?? visiblePos(el).x}"></div>
+          <div><label>Y</label><input type="number" data-init-py value="${to?.position?.y ?? visiblePos(el).y}"></div>
+        </div>`;
+      break;
+    case 'resize':
+      body = `
+        <div class="grid-2" style="margin-top:4px">
+          <div><label>W</label><input type="number" data-init-sw value="${to?.size?.w ?? visibleSize(el).w}"></div>
+          <div><label>H</label><input type="number" data-init-sh value="${to?.size?.h ?? visibleSize(el).h}"></div>
+        </div>`;
+      break;
+    case 'rotate':
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Rotate (°)</label>
+          <input type="number" data-init-rot value="${to?.transform?.rotate ?? (el.transform?.rotate || 0)}">
+        </div></div>`;
+      break;
+    case 'opacity': {
+      const opVal = to?.opacity ?? 1;
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Opacity (<span data-init-op-pct>${Math.round(opVal * 100)}</span>%)</label>
+          <input type="range" min="0" max="1" step="0.05" data-init-op value="${opVal}" style="width:100%">
+        </div></div>`;
+      break;
+    }
+    case 'color':
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Color</label>
+          <input type="text" data-init-col value="${escAttr(to?.color || '')}" placeholder="#222 or rgb(...)">
+        </div></div>`;
+      break;
+    case 'bg':
+      body = `
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label>Background</label>
+          <input type="text" data-init-bg value="${escAttr(to?.background || '')}" placeholder="#fff or transparent">
+        </div></div>`;
+      break;
+  }
+  const optsHTML = INIT_TYPE_OPTIONS.map(o =>
+    `<option value="${o.value}" ${tk === o.value ? 'selected' : ''}>${o.label}</option>`).join('');
+  return `
+    <div class="init-row" data-init-i="${i}" style="border:1px solid #444;border-radius:4px;padding:6px;margin-top:6px">
+      <div style="display:flex;align-items:center;gap:4px;min-width:0">
+        <span style="font-weight:700;color:#888;min-width:14px;flex:0 0 auto">${i + 1}</span>
+        <select data-init-type style="flex:1 1 0;min-width:0">${optsHTML}</select>
+        <button data-init-up   type="button" title="Move up"   style="flex:0 0 auto;padding:2px 6px" ${i === 0 ? 'disabled' : ''}>↑</button>
+        <button data-init-down type="button" title="Move down" style="flex:0 0 auto;padding:2px 6px">↓</button>
+        <button data-init-del  type="button" title="Remove"    style="flex:0 0 auto;padding:2px 6px;color:#f88">×</button>
+      </div>
+      ${body}
+    </div>`;
+}
+
+function ensureInitsArray(el) {
+  if (!Array.isArray(el.initActions)) el.initActions = [];
+  return el.initActions;
+}
+
+function wireInitInspector(el) {
+  const list = $('i-inits-list');
+  const addBtn = $('i-init-add');
+  if (!list || !addBtn) return;
+
+  const refresh = () => { renderInspector(); renderCanvas(); };
+
+  const reorder = (i, delta) => {
+    const inits = ensureInitsArray(el);
+    const j = i + delta;
+    if (j < 0 || j >= inits.length) return;
+    const tmp = inits[i]; inits[i] = inits[j]; inits[j] = tmp;
+    markDirty(); refresh();
+  };
+
+  list.querySelectorAll('.init-row').forEach(row => {
+    const i = parseInt(row.dataset.initI, 10);
+    const get = sel => row.querySelector(sel);
+    const inits = ensureInitsArray(el);
+    if (!inits[i]) return;
+
+    const typeSel = get('[data-init-type]');
+    if (typeSel) typeSel.onchange = () => {
+      inits[i] = defaultInitFor(el, typeSel.value);
+      markDirty(); refresh();
+    };
+    const px = get('[data-init-px]'), py = get('[data-init-py]');
+    if (px) px.oninput = () => {
+      inits[i].position = inits[i].position || {};
+      inits[i].position.x = parseInt(px.value, 10) || 0;
+      markDirty(); renderCanvas();
+    };
+    if (py) py.oninput = () => {
+      inits[i].position = inits[i].position || {};
+      inits[i].position.y = parseInt(py.value, 10) || 0;
+      markDirty(); renderCanvas();
+    };
+    const sw = get('[data-init-sw]'), sh = get('[data-init-sh]');
+    if (sw) sw.oninput = () => {
+      inits[i].size = inits[i].size || {};
+      inits[i].size.w = parseInt(sw.value, 10) || 0;
+      markDirty(); renderCanvas();
+    };
+    if (sh) sh.oninput = () => {
+      inits[i].size = inits[i].size || {};
+      inits[i].size.h = parseInt(sh.value, 10) || 0;
+      markDirty(); renderCanvas();
+    };
+    const rot = get('[data-init-rot]');
+    if (rot) rot.oninput = () => {
+      inits[i].transform = inits[i].transform || {};
+      inits[i].transform.rotate = parseInt(rot.value, 10) || 0;
+      markDirty(); renderCanvas();
+    };
+    const op = get('[data-init-op]');
+    if (op) op.oninput = () => {
+      const v = parseFloat(op.value);
+      inits[i].opacity = v;
+      const pct = get('[data-init-op-pct]');
+      if (pct) pct.textContent = Math.round(v * 100);
+      markDirty(); renderCanvas();
+    };
+    const col = get('[data-init-col]');
+    if (col) col.oninput = () => {
+      inits[i].color = col.value;
+      markDirty(); renderCanvas();
+    };
+    const bg = get('[data-init-bg]');
+    if (bg) bg.oninput = () => {
+      inits[i].background = bg.value;
+      markDirty(); renderCanvas();
+    };
+    const up = get('[data-init-up]'), down = get('[data-init-down]'), del = get('[data-init-del]');
+    if (up)   up.onclick   = () => reorder(i, -1);
+    if (down) down.onclick = () => reorder(i, +1);
+    if (del)  del.onclick  = () => {
+      inits.splice(i, 1);
+      if (inits.length === 0) delete el.initActions;
+      markDirty(); refresh();
+    };
+  });
+
+  addBtn.onclick = () => {
+    const typeKey = $('i-init-add-type').value;
+    const inits = ensureInitsArray(el);
+    inits.push(defaultInitFor(el, typeKey));
+    markDirty(); refresh();
+  };
+}
+
+// Convert an existing action to a new type. Preserves trigger/duration
+// but resets the type-specific fields.
+function convertActionType(a, typeKey, el) {
+  const fresh = defaultActionFor(el, typeKey);
+  fresh.trigger  = a.trigger || 'click';
+  fresh.duration = a.duration || 500;
+  if (a.delay) fresh.delay = a.delay;
+  return fresh;
+}
+
+function wireAnimationInspector(el) {
+  const list = $('i-actions-list');
+  const addBtn = $('i-act-add');
+  if (!list || !addBtn) return;
+
+  // Save edits to a particular action and re-render the inspector + canvas.
+  const refresh = () => {
+    renderInspector();
+    renderCanvas();
+  };
+
+  const reorder = (i, delta) => {
+    const acts = ensureActionsArray(el);
+    const j = i + delta;
+    if (j < 0 || j >= acts.length) return;
+    const tmp = acts[i]; acts[i] = acts[j]; acts[j] = tmp;
+    markDirty(); refresh();
+  };
+
+  list.querySelectorAll('.action-row').forEach(row => {
+    const i = parseInt(row.dataset.actI, 10);
+    const get = sel => row.querySelector(sel);
+    const acts = readActions(el);
+    const a = acts[i];
+    if (!a) return;
+
+    const trigSel = get('[data-act-trig]');
+    if (trigSel) trigSel.onchange = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].trigger = trigSel.value;
+      markDirty(); refresh();
+    };
+    const typeSel = get('[data-act-type]');
+    if (typeSel) typeSel.onchange = () => {
+      const acts = ensureActionsArray(el);
+      acts[i] = convertActionType(acts[i], typeSel.value, el);
+      markDirty(); refresh();
+    };
+    const durIn = get('[data-act-dur]');
+    if (durIn) durIn.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].duration = parseInt(durIn.value, 10) || 0;
+      markDirty();
+    };
+    const delayIn = get('[data-act-delay]');
+    if (delayIn) delayIn.oninput = () => {
+      const acts = ensureActionsArray(el);
+      const v = parseInt(delayIn.value, 10) || 0;
+      if (v) acts[i].delay = v; else delete acts[i].delay;
+      markDirty();
+    };
+
+    // Type-specific.
+    const dirSel = get('[data-act-dir]');
+    if (dirSel) dirSel.onchange = () => {
+      ensureActionsArray(el)[i].direction = dirSel.value;
+      markDirty();
+    };
+    const loopCb = get('[data-act-loop]');
+    if (loopCb) loopCb.onchange = () => {
+      const acts = ensureActionsArray(el);
+      if (loopCb.checked) acts[i].loop = true; else delete acts[i].loop;
+      markDirty();
+    };
+    const px = get('[data-act-px]'), py = get('[data-act-py]');
+    if (px) px.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].to = acts[i].to || {}; acts[i].to.position = acts[i].to.position || {};
+      acts[i].to.position.x = parseInt(px.value, 10) || 0;
+      markDirty();
+    };
+    if (py) py.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].to = acts[i].to || {}; acts[i].to.position = acts[i].to.position || {};
+      acts[i].to.position.y = parseInt(py.value, 10) || 0;
+      markDirty();
+    };
+    const sw = get('[data-act-sw]'), sh = get('[data-act-sh]');
+    if (sw) sw.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].to = acts[i].to || {}; acts[i].to.size = acts[i].to.size || {};
+      acts[i].to.size.w = parseInt(sw.value, 10) || 0;
+      markDirty();
+    };
+    if (sh) sh.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].to = acts[i].to || {}; acts[i].to.size = acts[i].to.size || {};
+      acts[i].to.size.h = parseInt(sh.value, 10) || 0;
+      markDirty();
+    };
+    const rot = get('[data-act-rot]');
+    if (rot) rot.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].to = acts[i].to || {}; acts[i].to.transform = acts[i].to.transform || {};
+      acts[i].to.transform.rotate = parseInt(rot.value, 10) || 0;
+      markDirty();
+    };
+    const op = get('[data-act-op]');
+    if (op) op.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].to = acts[i].to || {};
+      const v = parseFloat(op.value);
+      acts[i].to.opacity = v;
+      const pct = get('[data-act-op-pct]');
+      if (pct) pct.textContent = Math.round(v * 100);
+      markDirty();
+    };
+    const col = get('[data-act-col]');
+    if (col) col.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].to = acts[i].to || {}; acts[i].to.color = col.value;
+      markDirty();
+    };
+    const bg = get('[data-act-bg]');
+    if (bg) bg.oninput = () => {
+      const acts = ensureActionsArray(el);
+      acts[i].to = acts[i].to || {}; acts[i].to.background = bg.value;
+      markDirty();
+    };
+
+    get('[data-act-up]')  && (get('[data-act-up]').onclick   = () => reorder(i, -1));
+    get('[data-act-down]') && (get('[data-act-down]').onclick = () => reorder(i, +1));
+    get('[data-act-del]') && (get('[data-act-del]').onclick  = () => {
+      const acts = ensureActionsArray(el);
+      acts.splice(i, 1);
+      markDirty(); refresh();
+    });
+  });
+
+  addBtn.onclick = () => {
+    const typeKey = $('i-act-add-type').value;
+    const acts = ensureActionsArray(el);
+    acts.push(defaultActionFor(el, typeKey));
+    markDirty(); refresh();
+  };
+
+  if ($('i-act-preview')) {
+    $('i-act-preview').onclick = () => previewElementAnimation(el);
+  }
+}
+
+// Replay the element's full action sequence on the editor canvas. Each
+// action plays sequentially regardless of trigger (auto/click/after-prev
+// are all treated as auto for preview). At the end, the canvas is
+// re-rendered to restore the base state.
+async function previewElementAnimation(el) {
+  const actions = readActions(el);
+  if (!actions.length) return;
+  const node = document.querySelector(`#canvas-scaler .el[data-id="${CSS.escape(el.id)}"]`);
+  if (!node) return;
+
+  // Snapshot the base inline-style so we can restore at the end.
+  const baseProps = {
+    left: node.style.left, top: node.style.top,
+    width: node.style.width, height: node.style.height,
+    transform: node.style.transform,
+    opacity: node.style.opacity || '1',
+    color: node.style.color || '',
+    background: node.style.background || '',
+  };
+  let cur = { ...baseProps };
+
+  for (const a of actions) {
+    if (a.to) {
+      const next = applyToPreview(cur, a.to);
+      const diff = diffPropsPreview(cur, next);
+      if (diff) {
+        const dur = a.duration ?? 500;
+        if (dur === 0) {
+          if (a.delay) await new Promise(r => setTimeout(r, a.delay));
+          Object.assign(node.style, next);
+        } else {
+          const anim = node.animate(diff, {
+            duration: dur,
+            delay:    a.delay    || 0,
+            easing:   a.easing   || 'ease',
+            fill: 'forwards',
+          });
+          await new Promise(r => { anim.onfinish = r; setTimeout(r, dur + (a.delay || 0) + 100); });
+          try { anim.cancel(); } catch {}
+          // Commit toward next so the following action animates from here.
+          Object.assign(node.style, next);
+        }
+      }
+      cur = next;
+    } else if (a.type) {
+      playCannedPreview(node, a);
+      await new Promise(r => setTimeout(r, (a.duration ?? 500) + (a.delay || 0) + 50));
+    }
+  }
+  // Restore base state and re-render so the canvas matches the saved data.
+  setTimeout(() => renderCanvas(), 250);
+}
+
+function applyToPreview(prev, to) {
+  const next = { ...prev };
+  if (to.position) {
+    if (typeof to.position.x === 'number') next.left = to.position.x + 'px';
+    if (typeof to.position.y === 'number') next.top  = to.position.y + 'px';
+  }
+  if (to.size) {
+    if (typeof to.size.w === 'number') next.width  = to.size.w + 'px';
+    if (typeof to.size.h === 'number') next.height = to.size.h + 'px';
+  }
+  if (to.transform) {
+    const t = to.transform;
+    const sx = t.scale && typeof t.scale.x === 'number' ? t.scale.x : 1;
+    const sy = t.scale && typeof t.scale.y === 'number' ? t.scale.y : 1;
+    const rot = typeof t.rotate === 'number' ? t.rotate : 0;
+    const skx = t.skew && typeof t.skew.x === 'number' ? t.skew.x : 0;
+    const sky = t.skew && typeof t.skew.y === 'number' ? t.skew.y : 0;
+    next.transform = `rotate(${rot}deg) scale(${sx},${sy}) skew(${skx}deg,${sky}deg)`;
+  }
+  if (typeof to.opacity === 'number') next.opacity = String(to.opacity);
+  if (to.color)      next.color = to.color;
+  if (to.background) next.background = to.background;
+  return next;
+}
+
+function diffPropsPreview(from, to) {
+  const keys = ['left', 'top', 'width', 'height', 'transform', 'opacity', 'color', 'background'];
+  const f = {}, t = {};
+  for (const k of keys) {
+    if (from[k] !== to[k]) { f[k] = from[k]; t[k] = to[k]; }
+  }
+  return Object.keys(f).length ? [f, t] : null;
+}
+
+function playCannedPreview(node, a) {
+  const type      = a.type      || 'fade-in';
+  const direction = a.direction || 'left';
+  node.style.setProperty('--anim-dur',   (a.duration ?? 500) + 'ms');
+  node.style.setProperty('--anim-delay', (a.delay    || 0)   + 'ms');
+  if (a.loop) node.style.setProperty('--anim-iter', 'infinite');
+  else        node.style.removeProperty('--anim-iter');
+  if (type === 'fly-in') {
+    const dist = '80px';
+    let dx = '0px', dy = '0px';
+    if (direction === 'left')  dx =  dist;
+    if (direction === 'right') dx = '-' + dist;
+    if (direction === 'up')    dy =  dist;
+    if (direction === 'down')  dy = '-' + dist;
+    node.style.setProperty('--anim-dir-x', dx);
+    node.style.setProperty('--anim-dir-y', dy);
+  }
+  if (type === 'wipe') {
+    const from = {
+      left:  'inset(0 100% 0 0)',
+      right: 'inset(0 0 0 100%)',
+      up:    'inset(100% 0 0 0)',
+      down:  'inset(0 0 100% 0)',
+    }[direction] || 'inset(0 100% 0 0)';
+    node.style.setProperty('--anim-wipe-from', from);
+  }
+  node.classList.remove(...[...node.classList].filter(c => c.startsWith('anim-')));
+  void node.offsetWidth;
+  node.classList.add('anim-' + type);
+}
+
+// ─── Whole-slide action preview (A5) ─────────────────────────────────────
+//
+// Plays every element's auto chain in parallel, then steps through each
+// click cluster on a fixed 700ms pause. Hide click-trigger entrance
+// elements at start; reveal them as their cluster fires. At end, re-render
+// the canvas to restore the saved base state.
+
+let slidePreviewActive = false;
+let slidePreviewAbort  = false;
+
+function stopSlidePreview() {
+  slidePreviewAbort = true;
+}
+
+async function playSlideSequence() {
+  if (slidePreviewActive) return;
+  const sl = state.currentSlide;
+  if (!sl) return;
+  slidePreviewActive = true;
+  slidePreviewAbort  = false;
+  $('btn-play').style.display = 'none';
+  $('btn-stop').style.display = '';
+
+  // Snapshot per-element base state and build per-element action lists.
+  const states = new Map(); // elID -> { node, base, cur, actions }
+  for (const el of sl.elements) {
+    const actions = readActions(el);
+    if (!actions.length) continue;
+    const node = document.querySelector(`#canvas-scaler .el[data-id="${CSS.escape(el.id)}"]`);
+    if (!node) continue;
+    const base = {
+      left: node.style.left, top: node.style.top,
+      width: node.style.width, height: node.style.height,
+      transform: node.style.transform,
+      opacity: node.style.opacity || '1',
+      color: node.style.color || '',
+      background: node.style.background || '',
+    };
+    states.set(el.id, { node, base, cur: { ...base }, actions });
+    // Hide elements whose first action is a click-trigger canned entrance.
+    if (actions[0].trigger === 'click' && !actions[0].to) {
+      node.style.visibility = 'hidden';
+    }
+  }
+
+  // Play one action; resolves when it ends. Updates the per-element cur state.
+  async function playOne(elID, action) {
+    const st = states.get(elID);
+    if (!st || slidePreviewAbort) return;
+    if (action.type === 'wait') {
+      await new Promise(r => setTimeout(r, (action.duration || 0) + (action.delay || 0)));
+      return;
+    }
+    if (action.to) {
+      const next = applyToPreview(st.cur, action.to);
+      const diff = diffPropsPreview(st.cur, next);
+      if (diff) {
+        const dur = action.duration ?? 500;
+        if (dur === 0) {
+          if (action.delay) await new Promise(r => setTimeout(r, action.delay));
+          Object.assign(st.node.style, next);
+        } else {
+          const anim = st.node.animate(diff, {
+            duration: dur,
+            delay:    action.delay    || 0,
+            easing:   action.easing   || 'ease',
+            fill: 'forwards',
+          });
+          await new Promise(r => {
+            anim.onfinish = r;
+            setTimeout(r, dur + (action.delay || 0) + 100);
+          });
+          try { anim.cancel(); } catch {}
+          Object.assign(st.node.style, next);
+        }
+      }
+      st.cur = next;
+    } else {
+      st.node.style.visibility = '';
+      playCannedPreview(st.node, action);
+      await new Promise(r => setTimeout(r, (action.duration ?? 500) + (action.delay || 0) + 50));
+    }
+  }
+
+  // Run an element's auto chain (auto + after-previous + with-previous followers).
+  // 'after-previous' awaits the prior action; 'with-previous' starts in parallel.
+  async function runAutoChain(elID) {
+    const st = states.get(elID);
+    if (!st) return;
+    let i = 0;
+    while (i < st.actions.length && !slidePreviewAbort) {
+      if (st.actions[i].trigger === 'auto') {
+        let parallel = [playOne(elID, st.actions[i])];
+        let j = i + 1;
+        while (j < st.actions.length && (st.actions[j].trigger === 'after-previous' || st.actions[j].trigger === 'with-previous')) {
+          if (slidePreviewAbort) break;
+          if (st.actions[j].trigger === 'with-previous') {
+            parallel.push(playOne(elID, st.actions[j]));
+          } else {
+            await Promise.all(parallel);
+            parallel = [playOne(elID, st.actions[j])];
+          }
+          j++;
+        }
+        await Promise.all(parallel);
+        i = j;
+      } else {
+        i++;
+      }
+    }
+  }
+
+  // Build click clusters in slide-element / action order.
+  const clusters = [];
+  for (const el of sl.elements) {
+    const acts = readActions(el);
+    let i = 0;
+    while (i < acts.length) {
+      if (acts[i].trigger === 'click') {
+        const cluster = [{ elID: el.id, actionIdx: i }];
+        let j = i + 1;
+        while (j < acts.length && (acts[j].trigger === 'after-previous' || acts[j].trigger === 'with-previous')) {
+          cluster.push({ elID: el.id, actionIdx: j });
+          j++;
+        }
+        clusters.push(cluster);
+        i = j;
+      } else {
+        i++;
+      }
+    }
+  }
+
+  // Kick off all autos in parallel.
+  const autoPromises = [];
+  for (const [elID] of states) autoPromises.push(runAutoChain(elID));
+  await Promise.all(autoPromises);
+
+  // Step through each click cluster with a pause between. Within a
+  // cluster, with-previous items run in parallel with the prior item.
+  for (const cluster of clusters) {
+    if (slidePreviewAbort) break;
+    await new Promise(r => setTimeout(r, 700));
+    if (slidePreviewAbort) break;
+    let parallel = [];
+    for (const item of cluster) {
+      if (slidePreviewAbort) break;
+      const st = states.get(item.elID);
+      if (!st) continue;
+      const a = st.actions[item.actionIdx];
+      if (a.trigger === 'with-previous' && parallel.length) {
+        parallel.push(playOne(item.elID, a));
+      } else {
+        if (parallel.length) await Promise.all(parallel);
+        parallel = [playOne(item.elID, a)];
+      }
+    }
+    if (parallel.length) await Promise.all(parallel);
+  }
+
+  // Restore: re-render the slide so the saved base state is visible again.
+  setTimeout(() => {
+    slidePreviewActive = false;
+    slidePreviewAbort  = false;
+    $('btn-play').style.display = '';
+    $('btn-stop').style.display = 'none';
+    renderCanvas();
+  }, 400);
+}
+
 function wireElementInspector(el) {
   const num = (id, set) => { const n = $(id); if (n) n.oninput = () => { set(parseFloat(n.value) || 0); markDirty(); renderCanvas(); }; };
+  // X/Y/W/H edit the element's *base* position/size. Init actions are
+  // edited from the Init actions section below — the canvas reflects
+  // their effect, but the base values stay independently editable up here.
   num('i-x',  v => el.position.x = v);
   num('i-y',  v => el.position.y = v);
   num('i-w',  v => el.size.w = v);
@@ -1989,6 +3439,14 @@ function wireElementInspector(el) {
     el.align.v = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
   });
 
+  if ($('i-css')) {
+    $('i-css').oninput = () => {
+      const v = $('i-css').value;
+      if (v) el.customCSS = v; else delete el.customCSS;
+      markDirty(); renderCanvas();
+    };
+  }
+
   $('i-front').onclick = () => changeOrder('front');
   $('i-fwd').onclick = () => changeOrder('fwd');
   $('i-back').onclick = () => changeOrder('backwd');
@@ -1999,6 +3457,9 @@ function wireElementInspector(el) {
     if (state.selectedElID === el.id) state.selectedElID = state.selectedIDs.size ? [...state.selectedIDs][0] : null;
     markDirty(); renderCanvas(); renderInspector();
   };
+
+  wireInitInspector(el);
+  wireAnimationInspector(el);
 
   // type-specific
   el.content = el.content || {};
@@ -2096,6 +3557,17 @@ function wireElementInspector(el) {
       $('c-theme').onchange = () => { el.content.theme = $('c-theme').value; markDirty(); renderCanvas(); };
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       break;
+    case 'qrcode':
+      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvas(); };
+      $('c-ec').onchange = () => { el.content.errorCorrection = $('c-ec').value; markDirty(); renderCanvas(); };
+      $('c-margin').oninput = () => {
+        const v = parseInt($('c-margin').value, 10);
+        el.content.margin = Number.isFinite(v) && v >= 0 ? v : 4;
+        markDirty(); renderCanvas();
+      };
+      wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
+      wireColorPicker('c-fg', val => { el.content.foreground = val; markDirty(); renderCanvas(); });
+      break;
     case 'url':
       $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvas(); };
       $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvas(); };
@@ -2157,8 +3629,8 @@ function addElement(type) {
   if (!sl) return;
   const id = 'e' + Math.random().toString(36).slice(2, 8);
   const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
-  const w = type === 'shape' ? 320 : 800;
-  const h = type === 'shape' ? 320 : 200;
+  const w = (type === 'shape' || type === 'qrcode') ? 320 : 800;
+  const h = (type === 'shape' || type === 'qrcode') ? 320 : 200;
   const maxZ = sl.elements.reduce((m, e) => Math.max(m, e.z || 0), 0);
   const el = {
     id,
@@ -2199,6 +3671,13 @@ function defaultContent(type) {
       source: 'flowchart LR\n  A[Start] --> B{Decide}\n  B -->|Yes| C[OK]\n  B -->|No| D[Stop]',
       theme: 'default',
       background: '',
+    };
+    case 'qrcode': return {
+      text: 'https://example.com',
+      errorCorrection: 'M',
+      background: '#ffffff',
+      foreground: '#000000',
+      margin: 4,
     };
   }
   return {};
@@ -2815,6 +4294,16 @@ window.addEventListener('DOMContentLoaded', () => {
   });
   $('btn-group').onclick = groupSelection;
   $('btn-ungroup').onclick = ungroupSelection;
+  if ($('btn-play')) $('btn-play').onclick = playSlideSequence;
+  if ($('btn-stop')) $('btn-stop').onclick = stopSlidePreview;
+  if ($('btn-end-state')) {
+    $('btn-end-state').checked = state.showEndState;
+    $('btn-end-state').onchange = () => {
+      state.showEndState = $('btn-end-state').checked;
+      localStorage.setItem('slides.showEndState', state.showEndState ? '1' : '0');
+      renderCanvas();
+    };
+  }
   boot();
 });
 

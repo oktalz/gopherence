@@ -66,8 +66,11 @@ type Element struct {
 	Z         int             `json:"z"`
 	Opacity   *float64        `json:"opacity,omitempty"`
 	GroupID   string          `json:"groupId,omitempty"`
-	Animation *Animation      `json:"animation,omitempty"`
-	Content   json.RawMessage `json:"content"`
+	Animation   *Animation      `json:"animation,omitempty"` // legacy; preserved for read-compat
+	Actions     []Action        `json:"actions,omitempty"`
+	InitActions []ActionTo      `json:"initActions,omitempty"` // applied at load time as instant property writes; logically part of the element's base state
+	CustomCSS   string          `json:"customCSS,omitempty"`
+	Content     json.RawMessage `json:"content"`
 }
 
 type Animation struct {
@@ -167,6 +170,14 @@ type URLContent struct {
 	FontFamily string `json:"fontFamily,omitempty"`
 	Bold       bool   `json:"bold,omitempty"`
 	Italic     bool   `json:"italic,omitempty"`
+}
+
+type QRCodeContent struct {
+	Text            string `json:"text"`
+	ErrorCorrection string `json:"errorCorrection,omitempty"` // L | M | Q | H (default M)
+	Background      string `json:"background,omitempty"`      // default #ffffff
+	Foreground      string `json:"foreground,omitempty"`      // default #000000
+	Margin          int    `json:"margin,omitempty"`          // module-count margin; default 4
 }
 
 type TerminalContent struct {

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>slides — editor</title>
 <link rel="stylesheet" href="/static/editor.css">
+<link rel="stylesheet" href="/static/animations.css">
 <link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
@@ -45,6 +46,7 @@
           <button data-add="url">URL</button>
           <button data-add="terminal">Terminal</button>
           <button data-add="mermaid">Mermaid</button>
+          <button data-add="qrcode">QR Code</button>
         </div>
       </div>
       <div class="align-bar" id="align-bar">
@@ -58,6 +60,14 @@
         <button data-align="dist-v" title="Distribute vertically">⇳</button>
         <button id="btn-group" title="Group (Ctrl/Cmd+G)">⌗</button>
         <button id="btn-ungroup" title="Ungroup (Ctrl/Cmd+Shift+G)">⌹</button>
+      </div>
+      <div class="play-bar" style="margin-left:auto">
+        <label style="display:inline-flex;align-items:center;gap:4px;margin-right:8px;font-size:12px;cursor:pointer;user-select:none;">
+          <input type="checkbox" id="btn-end-state" style="margin:0">
+          End state
+        </label>
+        <button id="btn-play" title="Preview slide actions">▶ Play</button>
+        <button id="btn-stop" title="Stop preview" style="display:none">■ Stop</button>
       </div>
     </div>
     <div class="canvas-stage">
@@ -136,6 +146,7 @@
 
 <script src="/static/mermaid/mermaid.min.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'loose' });</script>
+<script src="/static/qrcode/qrcode.min.js"></script>
 <script src="/static/auth.js"></script>
 <script src="/static/editor.js"></script>
 </body>

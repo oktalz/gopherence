@@ -714,3 +714,14 @@ html, body {
   min-width: 32px;
   flex: 0 0 32px;
 }
+
+/* Override Prism defaults so highlighted code on the canvas matches the
+ * tighter, monospace look of plain text/textareas. Without this, Prism's
+ * `pre[class*=language-]` rule wins and falls back to Consolas with
+ * text-shadow + 1.5 line-height. */
+.el-code pre[class*="language-"],
+.el-code code[class*="language-"] {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-shadow: none;
+  line-height: 1.35;
+}

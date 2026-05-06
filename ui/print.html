@@ -9,6 +9,7 @@
 <script src="/static/prism/loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'loose' });</script>
+<script src="/static/qrcode/qrcode.min.js"></script>
 <style>
   /*
    * Strategy: the printer's selected paper wins. We tell the browser to use
@@ -99,6 +100,14 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     overflow: hidden;
   }
+  /* Override Prism defaults so print matches viewer/editor: same monospace
+   * stack, no text-shadow, tighter line-height. */
+  .el-code pre[class*="language-"],
+  .el-code code[class*="language-"] {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    text-shadow: none;
+    line-height: 1.35;
+  }
   .page-num {
     position: absolute;
     right: 1.5%;
@@ -181,6 +190,36 @@
       });
     } catch (err) {
       host.textContent = 'Mermaid error: ' + (err && err.message || err);
+    }
+  });
+})();
+
+// Render QR codes for print.
+(function renderQRCodes() {
+  if (typeof qrcode !== 'function') return;
+  document.querySelectorAll('.el-qrcode').forEach(node => {
+    const host = node.querySelector('.el-qrcode-render');
+    if (!host) return;
+    const text = node.dataset.text || '';
+    const ec = node.dataset.ec || 'M';
+    const bg = node.dataset.bg || '#ffffff';
+    const fg = node.dataset.fg || '#000000';
+    const margin = parseInt(node.dataset.margin || '4', 10);
+    try {
+      const qr = qrcode(0, ec);
+      qr.addData(text === '' ? ' ' : text);
+      qr.make();
+      host.innerHTML = qr.createSvgTag({ cellSize: 1, margin: Number.isFinite(margin) ? margin : 4, scalable: true });
+      const svg = host.querySelector('svg');
+      if (svg) {
+        svg.style.width = '100%';
+        svg.style.height = '100%';
+        svg.style.display = 'block';
+        svg.querySelectorAll('rect').forEach(r => r.setAttribute('fill', bg));
+        svg.querySelectorAll('path').forEach(p => p.setAttribute('fill', fg));
+      }
+    } catch (err) {
+      host.textContent = 'QR error: ' + (err && err.message || err);
     }
   });
 })();
