@@ -442,13 +442,20 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	cw, ch := deck.Canvas.Width, deck.Canvas.Height
 
 	var body strings.Builder
-	total := len(deck.Slides)
-	for i, id := range deck.Slides {
+	visibleSlides := make([]model.Slide, 0, len(deck.Slides))
+	for _, id := range deck.Slides {
 		sl, err := d.st.ReadSlide(id)
 		if err != nil {
 			log.Printf("print: skip slide %s: %v", id, err)
 			continue
 		}
+		if sl.Hidden {
+			continue
+		}
+		visibleSlides = append(visibleSlides, sl)
+	}
+	total := len(visibleSlides)
+	for i, sl := range visibleSlides {
 		body.WriteString(`<section class="page">`)
 		fmt.Fprintf(&body,
 			`<svg class="page-svg" xmlns="http://www.w3.org/2000/svg" `+
@@ -520,8 +527,9 @@ func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	type summary struct {
-		ID    string `json:"id"`
-		Title string `json:"title,omitempty"`
+		ID     string `json:"id"`
+		Title  string `json:"title,omitempty"`
+		Hidden bool   `json:"hidden,omitempty"`
 	}
 	out := make([]summary, 0, len(deck.Slides))
 	for _, id := range deck.Slides {
@@ -530,7 +538,7 @@ func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
 			out = append(out, summary{ID: id})
 			continue
 		}
-		out = append(out, summary{ID: sl.ID, Title: sl.Title})
+		out = append(out, summary{ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden})
 	}
 	writeJSON(w, out)
 }

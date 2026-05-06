@@ -46,6 +46,10 @@ type Slide struct {
 	Elements   []Element   `json:"elements"`
 	Notes      string      `json:"notes,omitempty"`
 	Transition *Transition `json:"transition,omitempty"`
+	// Hidden: when true, the slide is excluded from the viewer and print
+	// output but remains visible in the editor. Useful for drafts and
+	// speaker-only material.
+	Hidden bool `json:"hidden,omitempty"`
 }
 
 type Transition struct {
@@ -70,6 +74,7 @@ type Element struct {
 	Opacity   *float64        `json:"opacity,omitempty"`
 	GroupID   string          `json:"groupId,omitempty"`
 	LockRatio bool            `json:"lockRatio,omitempty"` // when true, user resize preserves w/h ratio. Actions/init actions still set sizes freely.
+	LockPosition bool         `json:"lockPosition,omitempty"` // when true, user drag/arrow-nudge can't move the element. Actions/init actions still write position freely.
 	Animation   *Animation      `json:"animation,omitempty"` // legacy; preserved for read-compat
 	Actions     []Action        `json:"actions,omitempty"`
 	InitActions []ActionTo      `json:"initActions,omitempty"` // applied at load time as instant property writes; logically part of the element's base state
@@ -130,6 +135,32 @@ type TextContent struct {
 type ImageContent struct {
 	Src string `json:"src"`
 	Fit string `json:"fit,omitempty"`
+}
+
+// GIFContent is identical to an image but the editor surfaces it as a
+// distinct element type so animated GIF/PNG/WEBP files are easy to find
+// in the toolbar. Renders the same <img> tag as ImageContent.
+type GIFContent struct {
+	Src string `json:"src"`
+	Fit string `json:"fit,omitempty"`
+}
+
+type VideoContent struct {
+	Src      string `json:"src"`
+	Fit      string `json:"fit,omitempty"`      // contain | cover
+	Controls bool   `json:"controls,omitempty"` // show native controls
+	Autoplay bool   `json:"autoplay,omitempty"`
+	Loop     bool   `json:"loop,omitempty"`
+	Muted    bool   `json:"muted,omitempty"`
+	Poster   string `json:"poster,omitempty"`
+}
+
+type AudioContent struct {
+	Src      string `json:"src"`
+	Controls bool   `json:"controls,omitempty"`
+	Autoplay bool   `json:"autoplay,omitempty"`
+	Loop     bool   `json:"loop,omitempty"`
+	Muted    bool   `json:"muted,omitempty"`
 }
 
 type ShapeContent struct {

@@ -86,6 +86,18 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.ImageContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderImage(b, el, style, c)
+	case "gif":
+		var c model.GIFContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderGIF(b, el, style, c)
+	case "video":
+		var c model.VideoContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderVideo(b, el, style, c)
+	case "audio":
+		var c model.AudioContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderAudio(b, el, style, c)
 	case "shape":
 		var c model.ShapeContent
 		_ = json.Unmarshal(el.Content, &c)
@@ -284,6 +296,68 @@ func renderImage(b *strings.Builder, el model.Element, style string, c model.Ima
 	}
 	fmt.Fprintf(b, `<div class="el el-image"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
 		animAttrs(el), style, html.EscapeString(c.Src), html.EscapeString(fit))
+}
+
+// renderGIF renders the same <img> tag as renderImage but tagged with the
+// el-gif class so styling can differentiate (and the editor knows the source
+// element type when round-tripping).
+func renderGIF(b *strings.Builder, el model.Element, style string, c model.GIFContent) {
+	fit := c.Fit
+	if fit == "" {
+		fit = "contain"
+	}
+	fmt.Fprintf(b, `<div class="el el-gif"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
+		animAttrs(el), style, html.EscapeString(c.Src), html.EscapeString(fit))
+}
+
+func renderVideo(b *strings.Builder, el model.Element, style string, c model.VideoContent) {
+	fit := c.Fit
+	if fit == "" {
+		fit = "contain"
+	}
+	var attrs strings.Builder
+	if c.Controls {
+		attrs.WriteString(" controls")
+	}
+	if c.Autoplay {
+		attrs.WriteString(" autoplay")
+	}
+	if c.Loop {
+		attrs.WriteString(" loop")
+	}
+	// Browsers refuse to autoplay with sound; force muted on autoplay so it actually plays.
+	if c.Muted || c.Autoplay {
+		attrs.WriteString(" muted")
+	}
+	if c.Autoplay {
+		attrs.WriteString(" playsinline")
+	}
+	if c.Poster != "" {
+		fmt.Fprintf(&attrs, ` poster="%s"`, html.EscapeString(c.Poster))
+	}
+	fmt.Fprintf(b, `<div class="el el-video"%s style="%s"><video src="%s"%s style="width:100%%;height:100%%;object-fit:%s;display:block;background:#000"></video></div>`,
+		animAttrs(el), style, html.EscapeString(c.Src), attrs.String(), html.EscapeString(fit))
+}
+
+func renderAudio(b *strings.Builder, el model.Element, style string, c model.AudioContent) {
+	var attrs strings.Builder
+	// Audio without controls and without autoplay would be invisible & silent;
+	// default the rendered tag to controls=on if neither is set.
+	showControls := c.Controls || (!c.Autoplay && !c.Loop)
+	if showControls {
+		attrs.WriteString(" controls")
+	}
+	if c.Autoplay {
+		attrs.WriteString(" autoplay")
+	}
+	if c.Loop {
+		attrs.WriteString(" loop")
+	}
+	if c.Muted || c.Autoplay {
+		attrs.WriteString(" muted")
+	}
+	fmt.Fprintf(b, `<div class="el el-audio"%s style="%s"><audio src="%s"%s style="width:100%%;height:100%%;display:block"></audio></div>`,
+		animAttrs(el), style, html.EscapeString(c.Src), attrs.String())
 }
 
 // shapePolygons maps a shape name to a viewBox="0 0 100 100" polygon points string.

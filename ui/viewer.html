@@ -169,7 +169,7 @@ async function loadDeck() {
     canPresent = !!SlidesAuth.getToken();
   }
   deck = await fetch('/api/deck').then(r => r.json());
-  slideIDs = deck.slides || [];
+  slideIDs = await fetchVisibleSlideIDs(deck);
 
   const themeLink = document.getElementById('prism-theme-link');
   if (themeLink) {
@@ -213,6 +213,21 @@ function parseHashIndex() {
 }
 
 function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+
+// fetchVisibleSlideIDs filters out hidden slides for the viewer/print path.
+// Hidden slides remain in deck.slides for the editor; viewer skips them.
+async function fetchVisibleSlideIDs(d) {
+  const ids = d.slides || [];
+  if (ids.length === 0) return [];
+  try {
+    const list = await fetch('/api/slides').then(r => r.json());
+    const hidden = new Set();
+    for (const s of list) if (s && s.hidden) hidden.add(s.id);
+    return ids.filter(id => !hidden.has(id));
+  } catch {
+    return ids;
+  }
+}
 
 // ---------- Terminal output persistence (localStorage) ----------
 //
@@ -345,7 +360,7 @@ async function refreshDeckFromRemote() {
   try {
     const fresh = await fetch('/api/deck').then(r => r.json());
     deck = fresh;
-    slideIDs = deck.slides || [];
+    slideIDs = await fetchVisibleSlideIDs(deck);
     if (slideIDs.length === 0) {
       empty.style.display = 'flex';
       counter.textContent = '0 / 0';

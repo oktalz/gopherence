@@ -208,6 +208,23 @@ html, body {
 .thumb.drop-above { border-top: 2px solid #007acc; }
 .thumb.drop-below { border-bottom: 2px solid #007acc; }
 
+.thumb.hidden-slide .thumb-frame { opacity: 0.45; filter: grayscale(0.6); }
+.thumb.hidden-slide .thumb-num { background: rgba(0,0,0,0.4); }
+.thumb-hidden-badge {
+  position: absolute;
+  bottom: 2px;
+  left: 4px;
+  background: rgba(180, 60, 60, 0.85);
+  color: #fff;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  z-index: 10;
+  pointer-events: none;
+}
+
 .canvas-area {
   grid-area: canvas;
   position: relative;

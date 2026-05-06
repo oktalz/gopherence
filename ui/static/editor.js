@@ -3,6 +3,7 @@ const state = {
   deck: null,
   slideIDs: [],
   slideTitles: {},
+  slideHidden: {},      // id -> true when slide is hidden from viewer/print
   thumbHTML: {},        // id -> server-rendered html (for thumbs)
   currentID: null,
   currentSlide: null,
@@ -744,7 +745,11 @@ async function refreshThumbs() {
   }
   const list = await fetch('/api/slides').then(r => r.json());
   state.slideTitles = {};
-  for (const s of list) state.slideTitles[s.id] = s.title || '';
+  state.slideHidden = {};
+  for (const s of list) {
+    state.slideTitles[s.id] = s.title || '';
+    if (s.hidden) state.slideHidden[s.id] = true;
+  }
   renderRail();
 }
 
@@ -753,15 +758,20 @@ function renderRail() {
   rail.innerHTML = '';
   state.slideIDs.forEach((id, i) => {
     const t = document.createElement('div');
-    t.className = 'thumb' + (id === state.currentID ? ' active' : '');
+    const hidden = !!state.slideHidden[id];
+    t.className = 'thumb' + (id === state.currentID ? ' active' : '') + (hidden ? ' hidden-slide' : '');
     t.draggable = true;
     t.dataset.id = id;
+    const hideTitle = hidden ? 'Show in viewer' : 'Hide from viewer';
+    const hideIcon = hidden ? '👁' : '⦸';
     t.innerHTML = `
       <div class="thumb-num">${i + 1}</div>
       <div class="thumb-actions">
+        <button title="${hideTitle}" data-act="hide">${hideIcon}</button>
         <button title="Duplicate" data-act="dup">⧉</button>
         <button title="Delete" data-act="del">×</button>
       </div>
+      ${hidden ? '<div class="thumb-hidden-badge" title="Hidden from viewer/print">hidden</div>' : ''}
       <div class="thumb-frame"></div>
     `;
     const frame = t.querySelector('.thumb-frame');
@@ -773,11 +783,28 @@ function renderRail() {
       if (ev.target.closest('button')) return;
       selectSlide(id);
     };
+    t.querySelector('[data-act=hide]').onclick = e => { e.stopPropagation(); toggleSlideHidden(id); };
     t.querySelector('[data-act=dup]').onclick = e => { e.stopPropagation(); duplicate(id); };
     t.querySelector('[data-act=del]').onclick = e => { e.stopPropagation(); deleteSlide(id); };
     wireRailDrag(t);
     rail.appendChild(t);
   });
+}
+
+async function toggleSlideHidden(id) {
+  let sl;
+  if (state.currentID === id && state.currentSlide) {
+    sl = state.currentSlide;
+  } else {
+    try { sl = await api.slide(id); }
+    catch (e) { console.warn('toggleSlideHidden read', id, e); return; }
+  }
+  sl.hidden = !sl.hidden;
+  try { await api.putSlide(sl); }
+  catch (e) { console.warn('toggleSlideHidden write', id, e); return; }
+  if (sl.hidden) state.slideHidden[id] = true; else delete state.slideHidden[id];
+  if (state.currentID === id) state.currentSlide = sl;
+  renderRail();
 }
 
 function fitThumb(frame) {
@@ -964,6 +991,9 @@ function buildElementNode(el) {
   switch (el.type) {
     case 'text':   fillText(node, el);   break;
     case 'image':  fillImage(node, el);  break;
+    case 'gif':    fillGIF(node, el);    break;
+    case 'video':  fillVideo(node, el);  break;
+    case 'audio':  fillAudio(node, el);  break;
     case 'shape':  fillShape(node, el);  break;
     case 'code':   fillCode(node, el);   break;
     case 'embed':  fillEmbed(node, el);  break;
@@ -1396,6 +1426,43 @@ function fillImage(node, el) {
   img.style.display = 'block';
   img.style.pointerEvents = 'none';
   node.appendChild(img);
+}
+
+// fillGIF is the same DOM as fillImage; the type just lives separately so
+// the toolbar/inspector can label it appropriately.
+function fillGIF(node, el) { fillImage(node, el); }
+
+function fillVideo(node, el) {
+  const c = el.content || {};
+  const v = document.createElement('video');
+  v.src = c.src || '';
+  v.style.width = '100%';
+  v.style.height = '100%';
+  v.style.objectFit = c.fit || 'contain';
+  v.style.display = 'block';
+  v.style.background = '#000';
+  // In the editor preview we never autoplay (would be jarring); we DO show the
+  // first frame using preload="metadata" so the element isn't a black box.
+  v.preload = 'metadata';
+  v.muted = true;
+  if (c.poster) v.poster = c.poster;
+  // No native controls in editor; pointer events off so the canvas drag still works.
+  v.style.pointerEvents = 'none';
+  node.appendChild(v);
+}
+
+function fillAudio(node, el) {
+  const c = el.content || {};
+  const a = document.createElement('audio');
+  a.src = c.src || '';
+  // Always show controls in the editor so the element is visible and selectable.
+  a.controls = true;
+  a.style.width = '100%';
+  a.style.height = '100%';
+  a.style.display = 'block';
+  // Pointer events off so the audio control bar doesn't swallow drag/select.
+  a.style.pointerEvents = 'none';
+  node.appendChild(a);
 }
 
 // Polygon point definitions in a 0..100 viewBox; kept in sync with render.go.
@@ -2682,13 +2749,18 @@ function onElementMouseDown(ev, el) {
 }
 
 function startDrag(ev, el) {
+  // Position-locked elements ignore user drag entirely. Actions/init actions
+  // still write positions; the lock only suppresses the pointer-driven path.
+  if (el.lockPosition) return;
   pushHistory();
   const startX = ev.clientX, startY = ev.clientY;
   // Snapshot original *visible* positions so the group moves together
   // even when some members have init-overridden positions. Use allElements
   // so container children are reachable by id alongside slide-root elements.
+  // Locked members stay anchored: drop them so the rest of the selection
+  // still drags as a group.
   const group = allElements()
-    .filter(x => state.selectedIDs.has(x.el.id))
+    .filter(x => state.selectedIDs.has(x.el.id) && !x.el.lockPosition)
     .map(x => x.el);
   const originals = group.map(g => {
     const p = visiblePos(g);
@@ -3330,6 +3402,9 @@ function elementInspectorHTML(el) {
       <label><input type="checkbox" id="i-lock-ratio" ${el.lockRatio ? 'checked' : ''}> Lock w/h ratio (resize only)</label>
     </div>
     <div style="margin-top:6px">
+      <label><input type="checkbox" id="i-lock-pos" ${el.lockPosition ? 'checked' : ''}> Lock position (drag/arrow keys)</label>
+    </div>
+    <div style="margin-top:6px">
       <label>Opacity (${Math.round((el.opacity !== undefined && el.opacity !== null ? el.opacity : 1) * 100)}%)</label>
       <input type="range" id="i-op" min="0" max="1" step="0.05" value="${el.opacity !== undefined && el.opacity !== null ? el.opacity : 1}" style="width:100%">
     </div>
@@ -3614,6 +3689,66 @@ function contentEditorHTML(el) {
       <div class="btn-group">
         <button id="c-fit-contain" ${(!c.fit || c.fit === 'contain') ? 'class=active' : ''}>Contain</button>
         <button id="c-fit-cover" ${c.fit === 'cover' ? 'class=active' : ''}>Cover</button>
+      </div>
+    `;
+    case 'gif': return `
+      <label>Source URL or asset path (animated gif/png/webp)</label>
+      <div class="inline-pick">
+        <input type="text" id="c-src" value="${escAttr(c.src || '')}">
+        <button id="c-browse" type="button" title="Pick from assets/">Browse…</button>
+      </div>
+      <div style="margin-top:6px">
+        <label>Upload new</label>
+        <input type="file" id="c-upload" accept="image/gif,image/png,image/webp,image/*">
+      </div>
+      <label style="margin-top:6px">Fit</label>
+      <div class="btn-group">
+        <button id="c-fit-contain" ${(!c.fit || c.fit === 'contain') ? 'class=active' : ''}>Contain</button>
+        <button id="c-fit-cover" ${c.fit === 'cover' ? 'class=active' : ''}>Cover</button>
+      </div>
+    `;
+    case 'video': return `
+      <label>Source URL or asset path</label>
+      <div class="inline-pick">
+        <input type="text" id="c-src" value="${escAttr(c.src || '')}">
+        <button id="c-browse" type="button" title="Pick from assets/">Browse…</button>
+      </div>
+      <div style="margin-top:6px">
+        <label>Upload new</label>
+        <input type="file" id="c-upload" accept="video/*">
+      </div>
+      <label style="margin-top:6px">Poster (optional)</label>
+      <div class="inline-pick">
+        <input type="text" id="c-poster" value="${escAttr(c.poster || '')}">
+        <button id="c-poster-browse" type="button" title="Pick from assets/">Browse…</button>
+      </div>
+      <label style="margin-top:6px">Fit</label>
+      <div class="btn-group">
+        <button id="c-fit-contain" ${(!c.fit || c.fit === 'contain') ? 'class=active' : ''}>Contain</button>
+        <button id="c-fit-cover" ${c.fit === 'cover' ? 'class=active' : ''}>Cover</button>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-controls" ${c.controls ? 'checked' : ''}> Controls</label>
+        <label><input type="checkbox" id="c-autoplay" ${c.autoplay ? 'checked' : ''}> Autoplay</label>
+        <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
+        <label><input type="checkbox" id="c-muted" ${c.muted ? 'checked' : ''}> Muted</label>
+      </div>
+    `;
+    case 'audio': return `
+      <label>Source URL or asset path</label>
+      <div class="inline-pick">
+        <input type="text" id="c-src" value="${escAttr(c.src || '')}">
+        <button id="c-browse" type="button" title="Pick from assets/">Browse…</button>
+      </div>
+      <div style="margin-top:6px">
+        <label>Upload new</label>
+        <input type="file" id="c-upload" accept="audio/*">
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-controls" ${c.controls !== false ? 'checked' : ''}> Controls</label>
+        <label><input type="checkbox" id="c-autoplay" ${c.autoplay ? 'checked' : ''}> Autoplay</label>
+        <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
+        <label><input type="checkbox" id="c-muted" ${c.muted ? 'checked' : ''}> Muted</label>
       </div>
     `;
     case 'shape': {
@@ -4610,6 +4745,12 @@ function wireElementInspector(el) {
       markDirty();
     };
   }
+  if ($('i-lock-pos')) {
+    $('i-lock-pos').onchange = () => {
+      el.lockPosition = $('i-lock-pos').checked;
+      markDirty();
+    };
+  }
   num('i-sx', v => { el.transform.scale.x = v; });
   num('i-sy', v => { el.transform.scale.y = v; });
   num('i-rot',v => el.transform.rotate = v);
@@ -4668,6 +4809,7 @@ function wireElementInspector(el) {
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'image':
+    case 'gif':
       $('c-src').oninput = () => { el.content.src = $('c-src').value; markDirty(); renderCanvas(); };
       $('c-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
@@ -4689,6 +4831,68 @@ function wireElementInspector(el) {
       };
       $('c-fit-contain').onclick = () => { el.content.fit = 'contain'; markDirty(); renderCanvas(); renderInspector(); };
       $('c-fit-cover').onclick = () => { el.content.fit = 'cover'; markDirty(); renderCanvas(); renderInspector(); };
+      break;
+    case 'video':
+      $('c-src').oninput = () => { el.content.src = $('c-src').value; markDirty(); renderCanvas(); };
+      $('c-browse').onclick = async () => {
+        // Asset picker has no 'video' filter; show all so the user can pick.
+        const picked = await openAssetPicker({ mode: 'pick' });
+        if (picked) {
+          el.content.src = picked;
+          $('c-src').value = picked;
+          commitDirty(); renderCanvas();
+        }
+      };
+      $('c-upload').onchange = async () => {
+        const f = $('c-upload').files[0];
+        if (!f) return;
+        const path = await uploadFile(f);
+        if (path) {
+          el.content.src = '/' + path;
+          $('c-src').value = el.content.src;
+          commitDirty(); renderCanvas();
+        }
+      };
+      $('c-poster').oninput = () => { el.content.poster = $('c-poster').value; markDirty(); renderCanvas(); };
+      $('c-poster-browse').onclick = async () => {
+        const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
+        if (picked) {
+          el.content.poster = picked;
+          $('c-poster').value = picked;
+          commitDirty(); renderCanvas();
+        }
+      };
+      $('c-fit-contain').onclick = () => { el.content.fit = 'contain'; markDirty(); renderCanvas(); renderInspector(); };
+      $('c-fit-cover').onclick = () => { el.content.fit = 'cover'; markDirty(); renderCanvas(); renderInspector(); };
+      $('c-controls').onchange = () => { el.content.controls = $('c-controls').checked; markDirty(); };
+      $('c-autoplay').onchange = () => { el.content.autoplay = $('c-autoplay').checked; markDirty(); };
+      $('c-loop').onchange     = () => { el.content.loop     = $('c-loop').checked;     markDirty(); };
+      $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
+      break;
+    case 'audio':
+      $('c-src').oninput = () => { el.content.src = $('c-src').value; markDirty(); renderCanvas(); };
+      $('c-browse').onclick = async () => {
+        const picked = await openAssetPicker({ mode: 'pick' });
+        if (picked) {
+          el.content.src = picked;
+          $('c-src').value = picked;
+          commitDirty(); renderCanvas();
+        }
+      };
+      $('c-upload').onchange = async () => {
+        const f = $('c-upload').files[0];
+        if (!f) return;
+        const path = await uploadFile(f);
+        if (path) {
+          el.content.src = '/' + path;
+          $('c-src').value = el.content.src;
+          commitDirty(); renderCanvas();
+        }
+      };
+      $('c-controls').onchange = () => { el.content.controls = $('c-controls').checked; markDirty(); };
+      $('c-autoplay').onchange = () => { el.content.autoplay = $('c-autoplay').checked; markDirty(); };
+      $('c-loop').onchange     = () => { el.content.loop     = $('c-loop').checked;     markDirty(); };
+      $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
       break;
     case 'shape':
       $('c-shape-sel').onchange = () => { el.content.shape = $('c-shape-sel').value; markDirty(); renderCanvas(); renderInspector(); };
@@ -5005,6 +5209,8 @@ function addElement(type) {
   let w = (type === 'shape' || type === 'qrcode') ? 320 : 800;
   let h = (type === 'shape' || type === 'qrcode') ? 320 : 200;
   if (type === 'container') { w = 800; h = 600; }
+  if (type === 'video' || type === 'gif') { w = 960; h = 540; } // 16:9
+  if (type === 'audio') { w = 600; h = 80; }                    // skinny control bar
   if (w > frameW) w = Math.max(40, Math.floor(frameW * 0.8));
   if (h > frameH) h = Math.max(40, Math.floor(frameH * 0.8));
   const maxZ = owner.reduce((m, e) => Math.max(m, e.z || 0), 0);
@@ -5029,6 +5235,9 @@ function defaultContent(type) {
   switch (type) {
     case 'text':  return { markdown: 'Text', fontSize: '64px', color: '#222' };
     case 'image': return { src: '', fit: 'contain' };
+    case 'gif':   return { src: '', fit: 'contain' };
+    case 'video': return { src: '', fit: 'contain', controls: true };
+    case 'audio': return { src: '', controls: true };
     case 'shape': return { shape: 'rect', fill: '#3366ff', radius: 16 };
     case 'code':  return { language: 'go', source: 'fmt.Println("hello")' };
     case 'embed': return { html: '<h1 style="font-family:sans-serif">Embed</h1>' };
@@ -5620,12 +5829,14 @@ function onKeyDown(e) {
       .map(x => x.el);
     if (!group.length) return;
     const step = e.shiftKey ? 10 : 1;
+    // Position-locked elements ignore arrow-key nudge — same rule as drag.
+    const movable = group.filter(g => !g.lockPosition);
     let handled = true;
     switch (e.key) {
-      case 'ArrowLeft':  group.forEach(g => g.position.x -= step); break;
-      case 'ArrowRight': group.forEach(g => g.position.x += step); break;
-      case 'ArrowUp':    group.forEach(g => g.position.y -= step); break;
-      case 'ArrowDown':  group.forEach(g => g.position.y += step); break;
+      case 'ArrowLeft':  movable.forEach(g => g.position.x -= step); break;
+      case 'ArrowRight': movable.forEach(g => g.position.x += step); break;
+      case 'ArrowUp':    movable.forEach(g => g.position.y -= step); break;
+      case 'ArrowDown':  movable.forEach(g => g.position.y += step); break;
       case 'Delete':
       case 'Backspace':
         removeElementsByID(state.selectedIDs);
