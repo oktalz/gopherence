@@ -1,0 +1,483 @@
+/* Presenter view — runs on a second display while /view is on the projector.
+ * Three regions: top bar (timers + counters + control state), main grid
+ * (current slide on the left, next-slide thumbnail + notes stacked on the
+ * right), and an optional footer bar with navigation arrows.
+ *
+ * Slide previews share viewer.css's scaler/.slide-canvas styling so the
+ * deck renders identically; everything else here is presenter chrome only. */
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: #111;
+  color: #ddd;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  overflow: hidden;
+}
+
+.app {
+  /* Single child (.main) fills the viewport; the topbar and standalone
+     footer were removed when navigation moved into the middle column. */
+  height: 100%;
+  display: block;
+}
+
+/* ── Top bar ────────────────────────────────────────────────────────────── */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 14px;
+  background: #1a1a1a;
+  border-bottom: 1px solid #2a2a2a;
+  font-size: 14px;
+  user-select: none;
+  flex-wrap: wrap;
+}
+
+.topbar .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: #222;
+  border: 1px solid #333;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.topbar .chip.elapsed-running { color: #a8e0a8; }
+.topbar .chip.elapsed-warn    { color: #f0c060; }
+.topbar .chip.elapsed-danger  { color: #ff8080; }
+.topbar .chip.elapsed-over    { color: #ff8080; animation: blink 1s steps(2) infinite; }
+
+@keyframes blink { 50% { opacity: 0.4; } }
+
+.topbar button {
+  background: #222;
+  color: #ddd;
+  border: 1px solid #333;
+  padding: 4px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  font: inherit;
+}
+.topbar button:hover { background: #2c2c2c; }
+.topbar button:disabled { opacity: 0.4; cursor: default; }
+
+.topbar input.target-input {
+  width: 70px;
+  background: #111;
+  color: #ddd;
+  border: 1px solid #333;
+  border-radius: 4px;
+  padding: 3px 6px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.topbar .spacer { flex: 1; }
+
+.topbar .ctrl-state {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.topbar .ctrl-state.live { color: #a8e0a8; }
+.topbar .ctrl-state.read-only { color: #888; }
+
+.chip.clickable { cursor: pointer; }
+.chip.clickable:hover { background: #2c2c2c; }
+
+.slide-picker {
+  position: absolute;
+  background: #1f1f1f;
+  border: 1px solid #333;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+  padding: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  z-index: 1000;
+  min-width: 200px;
+}
+.slide-picker .picker-item {
+  padding: 6px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 13px;
+  color: #ddd;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 320px;
+}
+.slide-picker .picker-item.current {
+  background: #2a3a4a;
+}
+.slide-picker .picker-item:hover { background: #2c2c2c; }
+.slide-picker .picker-item .picker-num {
+  display: inline-block;
+  width: 28px;
+  color: #888;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Main grid: three columns above, full-width notes below. ───────────── */
+
+.main {
+  --top-h: 70%;
+  display: grid;
+  grid-template-columns: 50% 20% 30%;
+  grid-template-rows: var(--top-h) 6px 1fr;
+  grid-template-areas:
+    "preview middle next"
+    "splitH  splitH splitH"
+    "notes   notes  notes";
+  gap: 0 12px;
+  padding: 12px;
+  min-height: 0;
+  height: 100%;
+  box-sizing: border-box;
+}
+
+.splitter-h {
+  grid-area: splitH;
+  cursor: row-resize;
+  background: transparent;
+  border-top: 1px solid #2a2a2a;
+  border-bottom: 1px solid #2a2a2a;
+  margin: 4px 0;
+  transition: background 0.1s;
+}
+.splitter-h:hover, .splitter-h.dragging { background: #3a3a3a; }
+
+#preview-pane { grid-area: preview; }
+#middle-pane  { grid-area: middle;  }
+#next-pane    { grid-area: next;    }
+#notes-pane   { grid-area: notes;   }
+
+@media (max-width: 900px) {
+  .main {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto auto auto auto;
+    grid-template-areas:
+      "preview"
+      "middle"
+      "next"
+      "splitH"
+      "notes";
+  }
+  .splitter-h { display: none; }
+}
+
+/* ── Middle column: big timer + clock, footer below ────────────────────── */
+
+.middle-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  align-self: start; /* don't stretch to fill the row's 1fr height */
+}
+
+.counter-block,
+.time-block {
+  background: #1a1a1a;
+  border: 1px solid #2a2a2a;
+  border-radius: 8px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.counter-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #ddd;
+}
+.counter-icon {
+  font-size: 22px;
+  line-height: 1;
+  width: 28px;
+  text-align: center;
+  flex: 0 0 auto;
+  color: #ddd;
+}
+.counter-icon.clickable { cursor: pointer; }
+.counter-icon.clickable:hover { color: #8ab4ff; }
+.counter-value {
+  font-size: 36px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 1px;
+  user-select: none;
+  white-space: nowrap;
+}
+.counter-value.clickable { cursor: pointer; }
+.counter-value.clickable:hover { color: #8ab4ff; }
+.counter-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 12px;
+  padding-left: 16px;
+  border-left: 1px solid #2a2a2a;
+}
+/* Step counter ≈ 30% smaller than the slide counter. */
+.counter-step-group .counter-icon  { font-size: 16px; width: 20px; }
+.counter-step-group .counter-value { font-size: 25px; }
+
+.time-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-variant-numeric: tabular-nums;
+  color: #ddd;
+}
+
+.time-icon {
+  font-size: 36px;
+  line-height: 1;
+  width: 48px;
+  text-align: center;
+  flex: 0 0 auto;
+}
+
+.time-value {
+  font-size: 56px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 1px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.time-row.elapsed-running .time-value { color: #a8e0a8; }
+.time-row.elapsed-warn    .time-value { color: #f0c060; }
+.time-row.elapsed-danger  .time-value { color: #ff8080; }
+.time-row.elapsed-over    .time-value { color: #ff8080; animation: blink 1s steps(2) infinite; }
+
+.time-controls {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding-left: 64px; /* align under the elapsed digits */
+}
+.time-controls button,
+.time-controls .target-input {
+  flex: 1;
+  background: #222;
+  color: #ddd;
+  border: 1px solid #333;
+  padding: 10px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 15px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.time-controls button:hover { background: #2c2c2c; }
+.time-controls .target-input {
+  cursor: text;
+  background: #111;
+}
+
+.preview-pane {
+  position: relative;
+  background: #000;
+  border: 1px solid #2a2a2a;
+  border-radius: 6px;
+  overflow: hidden;
+  min-height: 0;
+  min-width: 0;
+}
+
+.right-pane {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  gap: 12px;
+  min-height: 0;
+}
+
+.next-pane {
+  background: #1a1a1a;
+  border: 1px solid #2a2a2a;
+  border-radius: 6px;
+  padding: 10px;
+}
+
+.next-pane .next-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: #777;
+  margin-bottom: 6px;
+}
+
+.next-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+  border-radius: 4px;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.next-thumb.disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.next-thumb-inner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+}
+
+.next-title {
+  margin-top: 6px;
+  font-size: 13px;
+  color: #bbb;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.notes-pane {
+  --notes-fz: 16px;
+  position: relative;
+  background: #1a1a1a;
+  border: 1px solid #2a2a2a;
+  border-radius: 6px;
+  padding: 14px 16px;
+  overflow-y: auto;
+  font-size: var(--notes-fz);
+  line-height: 1.5;
+  min-height: 0;
+}
+
+.notes-overflow-indicator {
+  position: absolute;
+  bottom: 4px;
+  right: 8px;
+  background: rgba(40, 40, 40, 0.85);
+  color: #aaa;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  pointer-events: none;
+  display: none;
+}
+.notes-pane.has-more .notes-overflow-indicator { display: block; }
+
+.notes-pane .notes-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+}
+.notes-pane .notes-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: #777;
+}
+.notes-fz-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.notes-fz-label {
+  font-size: 11px;
+  color: #888;
+}
+.notes-fz-label-big {
+  font-size: 16px;
+  font-weight: 600;
+}
+.notes-fz-control input[type="range"] {
+  width: 140px;
+  cursor: pointer;
+}
+
+.notes-pane .notes-empty { color: #555; font-style: italic; }
+
+/* The notes content uses the same markdown HTML as the editor's table cells.
+ * Override a few defaults so it reads better on a dark presenter chrome. */
+.notes-pane h1, .notes-pane h2, .notes-pane h3,
+.notes-pane h4, .notes-pane h5, .notes-pane h6 {
+  color: #fff;
+  margin: 8px 0 6px 0;
+}
+.notes-pane code { background: #222; padding: 1px 4px; border-radius: 3px; }
+.notes-pane a { color: #8ab4ff; }
+.notes-pane blockquote { color: #aaa; }
+
+/* ── Footer (navigation; lives inside the middle column) ─────────────────── */
+
+.footer {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  background: #1a1a1a;
+  border: 1px solid #2a2a2a;
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.footer.hidden { display: none; }
+
+.footer button {
+  background: #222;
+  color: #ddd;
+  border: 1px solid #333;
+  padding: 10px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 15px;
+  min-width: 0;
+}
+.footer button:hover:not(:disabled) { background: #2c2c2c; }
+.footer button:disabled { opacity: 0.35; cursor: default; }
+
+.footer button.btn-blank.active {
+  background: #5a3a3a;
+  border-color: #7a4a4a;
+}
+
+/* ── Slide canvas hosting (mirrors viewer.css) ─────────────────────────── */
+
+/* Dedicated class so viewer.css's `.scaler { display: none }` rule (used
+   only by viewer's two-scaler transition dance) can never accidentally
+   hide our preview. */
+.presenter-scaler {
+  position: absolute;
+  display: block;
+  transform-origin: top left;
+  background: #fff;
+  color: #111;
+  overflow: hidden;
+}
+
+.presenter-scaler .slide-canvas {
+  position: relative;
+  overflow: hidden;
+  background: #fff;
+  width: 100%;
+  height: 100%;
+}
+
+/* The element styles emitted by the server renderer assume viewer.css too, so
+ * we load /static/viewer.css from presenter.html. These rules above only
+ * override placement/positioning specific to the presenter window. */

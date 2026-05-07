@@ -14,6 +14,7 @@
 <script src="/static/qrcode/qrcode.min.js"></script>
 <script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
+<script src="/static/action-runtime.js"></script>
 <style>
   .slide-num {
     position: fixed;
@@ -49,6 +50,17 @@
     color: #888;
   }
   body.notes-mode .stage { right: 360px; }
+  /* Audience black-out: presenter toggles via /api/slide/goto blank=true.
+     The presenter window shows an unobstructed preview, so this stays
+     viewer-only. */
+  .blank-overlay {
+    position: fixed;
+    inset: 0;
+    background: #000;
+    z-index: 200;
+    display: none;
+  }
+  body.is-blank .blank-overlay { display: block; }
 </style>
 </head>
 <body>
@@ -67,8 +79,10 @@
   <button id="next">→</button>
   <a href="/print" target="_blank">Print all</a>
   <a id="notes-link" href="?notes">Notes</a>
+  <a id="presenter-link" href="#" title="Presenter view (P)">Presenter</a>
 </div>
 <div id="empty" class="empty" style="display: none;">No slides yet — POST /api/slide to create one.</div>
+<div class="blank-overlay" id="blank-overlay"></div>
 
 <script>
 const scalerA = document.getElementById('scaler-a');
@@ -97,10 +111,10 @@ let lastRemoteTs = 0;
 // True while a slide transition animation is running — blocks new navigations
 // until the transition settles (or times out).
 let transitioning = false;
-// Step queue for click-triggered element animations on the current slide.
-// stepQueue: array of element IDs in step order; stepIndex: next to reveal.
-let stepQueue = [];
-let stepIndex = 0;
+// Action runtime for the active slide. Owns elActions / elState / stepQueue
+// / stepIndex; lives in /static/action-runtime.js and is shared with the
+// presenter window. Re-created on every showCurrent() against activeScaler.
+let runtime = null;
 
 // Compose the tab title. The slide title wins when present; otherwise
 // fall back to the deck title; otherwise the static "slides". Called on
@@ -165,9 +179,11 @@ function fitScale() {
 }
 
 async function loadDeck() {
-  // Open the cross-client event stream once. Used to live-refresh terminal
-  // output when another viewer/editor on the same deck runs a command.
-  ensureTerminalEvents();
+  // SSE budget: browsers cap HTTP/1.1 same-origin connections at 6, and SSE
+  // streams hold a slot indefinitely. We open the slide stream up front
+  // (always needed for live navigation) and the deck stream (always needed
+  // for live deck edits), but defer the terminal stream until we actually
+  // see a terminal element on a slide — most decks don't have any.
   ensureSlideEvents();
   ensureDeckEvents();
   // Decide whether this viewer can drive the deck for everyone else. A
@@ -215,8 +231,9 @@ async function loadDeck() {
         applyingRemoteGoto = true;
         await showCurrent({ instant: true, targetStep: state.step || 0 });
         applyingRemoteGoto = false;
-        stepIndex = state.step || 0;
+        if (runtime) runtime.stepIndex = state.step || 0;
       }
+      document.body.classList.toggle('is-blank', !!state.blank);
     } catch {}
   }
 }
@@ -407,6 +424,7 @@ function ensureSlideEvents() {
       if (!payload || typeof payload.index !== 'number') return;
       if (payload.ts && payload.ts <= lastRemoteTs) return;
       lastRemoteTs = payload.ts || 0;
+      document.body.classList.toggle('is-blank', !!payload.blank);
       const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
       const targetStep  = payload.step || 0;
       applyingRemoteGoto = true;
@@ -424,19 +442,15 @@ function ensureSlideEvents() {
 }
 
 async function applyRemoteStep(targetStep) {
-  if (targetStep > stepIndex) {
-    // Play clusters up to targetStep, with a small stagger between them
-    // so a delta > 1 (late-join catch-up) still looks intentional.
-    while (stepIndex < targetStep && stepIndex < stepQueue.length) {
-      const cluster = stepQueue[stepIndex];
-      stepIndex++;
-      await playCluster(cluster);
+  if (!runtime) return;
+  if (targetStep > runtime.stepIndex) {
+    while (runtime.stepIndex < targetStep && runtime.stepIndex < runtime.stepCount) {
+      const cluster = runtime.stepCluster(runtime.stepIndex);
+      runtime.stepIndex = runtime.stepIndex + 1;
+      await runtime.playCluster(cluster);
     }
-  } else if (targetStep < stepIndex) {
-    // Going backward: replay all steps 0..targetStep-1 instantly. WAAPI
-    // animations can't be reversed reliably, so resetting and re-applying
-    // the cumulative state is the most predictable approach.
-    applyStepsInstant(targetStep);
+  } else if (targetStep < runtime.stepIndex) {
+    runtime.applyStepsInstant(targetStep);
   }
 }
 
@@ -606,6 +620,9 @@ function wireQRCodes(root) {
 
 function wireTerminals(root) {
   const boxes = root.querySelectorAll('.el-terminal-box');
+  // Lazy: only open /api/terminal/events if this slide actually has a
+  // terminal. Avoids burning an SSE slot on every deck that doesn't use them.
+  if (boxes.length > 0) ensureTerminalEvents();
   boxes.forEach(box => {
     if (box.dataset.wired) return;
     box.dataset.wired = '1';
@@ -790,471 +807,30 @@ function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
   return ctrl;
 }
 
-// ─── Action playback engine (A2) ─────────────────────────────────────────
+// ─── Action playback engine ─────────────────────────────────────────────
 //
-// Each rendered element carries a `data-actions` JSON array. The runtime:
-//   1. parses actions per element on slide load,
-//   2. builds a `stepQueue` of click-trigger action clusters (a click-trigger
-//      action plus any after-previous actions chained on the same element),
-//   3. plays actions either via CSS classes (canned types like fade-in) or
-//      via the Web Animations API (property deltas in action.to),
-//   4. tracks per-element state so each action animates from the
-//      post-previous-action state to its target.
+// Lives in /static/action-runtime.js as Slides.actions.create(scaler).
+// Shared with the presenter window so a step-aware preview mirrors the
+// audience's resting state. The viewer re-creates the runtime against the
+// active scaler on every slide load (showCurrent → buildActionsRuntime).
 
-let elActions  = new Map(); // elID -> Action[]
-let elState    = new Map(); // elID -> { actionIdx, props }
-// stepQueue is now an array of clusters; each cluster is a list of
-// {elID, actionIdx} pairs to play sequentially in one step.
-// stepIndex is the count of clusters already played.
-
-function parseActions(node) {
-  const raw = node.dataset.actions;
-  if (!raw) return [];
-  try { return JSON.parse(raw); } catch { return []; }
-}
-
-// Parse a transform string like "rotate(0deg) scale(1,1) skew(0deg,0deg)"
-// — exactly the shape the Go renderer emits — into a structured form so
-// partial action updates (e.g. a rotate-only `to.transform`) can inherit
-// the unmentioned components instead of resetting them to defaults.
-//
-// Without this, an element that had `scale(1.5,1.5)` from the inspector
-// would snap back to `scale(1,1)` the moment any rotate action ran,
-// because the action JSON only carries `{rotate: N}`.
-function parseTransform(s) {
-  const out = { rotate: 0, sx: 1, sy: 1, skx: 0, sky: 0 };
-  if (!s) return out;
-  const r = s.match(/rotate\(([-\d.]+)deg\)/);
-  if (r) out.rotate = parseFloat(r[1]);
-  const sc = s.match(/scale\(([-\d.]+)\s*,\s*([-\d.]+)\)/);
-  if (sc) { out.sx = parseFloat(sc[1]); out.sy = parseFloat(sc[2]); }
-  const sk = s.match(/skew\(([-\d.]+)deg\s*,\s*([-\d.]+)deg\)/);
-  if (sk) { out.skx = parseFloat(sk[1]); out.sky = parseFloat(sk[2]); }
-  return out;
-}
-
-function transformToString(t) {
-  return `rotate(${t.rotate}deg) scale(${t.sx},${t.sy}) skew(${t.skx}deg,${t.sky}deg)`;
-}
-
-// Rewrite toProps.transform.rotate to an unwrapped angle so a CSS rotate
-// interpolation goes the direction the author asked for.
-//
-// CSS animates rotate() linearly between the literal angle values (it
-// does NOT take the modular shortest path), so we can choose direction
-// by adjusting the destination angle's unwrapped value:
-//   - "cw":       end at r0 + (cwDelta in [0,360]); 0 means no rotation
-//                 needed, but with cw selected we promote to a full 360°.
-//   - "ccw":      end at r0 + (ccwDelta in [-360,0]); same full-revolution
-//                 promotion when start == end.
-//   - "shortest": pick whichever of cw/ccw has the smaller |delta|.
-//   - "" or no rotate target: leave toProps untouched.
-//
-// Mutates toProps in place.
-function adjustRotateForDirection(fromProps, toProps, action) {
-  if (!action || !action.to || !action.to.transform) return;
-  if (typeof action.to.transform.rotate !== 'number') return;
-  const r0 = fromProps.transform.rotate;
-  const r1 = toProps.transform.rotate;
-  // Signed CW delta normalized to [0, 360).
-  const cwDelta = ((r1 - r0) % 360 + 360) % 360;
-  // CCW delta in (-360, 0].
-  const ccwDelta = cwDelta === 0 ? 0 : cwDelta - 360;
-  const dir = action.direction || 'shortest';
-  let delta;
-  if (dir === 'cw') {
-    delta = cwDelta === 0 ? 360 : cwDelta;
-  } else if (dir === 'ccw') {
-    delta = cwDelta === 0 ? -360 : ccwDelta;
-  } else {
-    // shortest
-    delta = (cwDelta <= 180) ? cwDelta : ccwDelta;
-  }
-  toProps.transform.rotate = r0 + delta;
-}
-
-// The element's "base" property state — what the renderer painted into
-// its inline style, before any action runs. Read once when the element
-// joins the runtime; never recomputed. Transform is kept structured so
-// applyTo can do a per-component merge.
-function readBaseProps(node) {
-  const cs = node.style;
-  return {
-    left:      cs.left,
-    top:       cs.top,
-    width:     cs.width,
-    height:    cs.height,
-    transform: parseTransform(cs.transform),
-    opacity:   cs.opacity || '1',
-    color:     cs.color   || '',
-    background: cs.background || cs.backgroundColor || '',
-  };
-}
-
-// Compute the inline-style object for state after applying action.to
-// to a previous-state object. Fields not in action.to are inherited.
-function applyTo(prev, to) {
-  const next = { ...prev, transform: { ...prev.transform } };
-  if (!to) return next;
-  if (to.position) {
-    if (typeof to.position.x === 'number') next.left = to.position.x + 'px';
-    if (typeof to.position.y === 'number') next.top  = to.position.y + 'px';
-  }
-  if (to.size) {
-    if (typeof to.size.w === 'number') next.width  = to.size.w + 'px';
-    if (typeof to.size.h === 'number') next.height = to.size.h + 'px';
-  }
-  if (to.transform) {
-    const t = to.transform;
-    if (typeof t.rotate === 'number') next.transform.rotate = t.rotate;
-    // Treat zero on Scale or Skew as "inherit" rather than "set to 0":
-    //   1. The Go-side ActionTransform now uses pointer fields, so new
-    //      saves omit nil components entirely — fresh actions arrive
-    //      with `t.scale === undefined` for rotate-only, and the
-    //      block below is skipped cleanly.
-    //   2. Decks saved before that fix have explicit `{x:0,y:0}`
-    //      baked into rotate-only actions because the old shared
-    //      Transform type round-tripped zero values. Without this
-    //      guard, those actions would animate the element to
-    //      invisibility. We can't tell "author meant 0" from "JSON
-    //      round-trip injected 0" so we treat 0 as inherit, matching
-    //      Go's applyTo convention for legacy data.
-    if (t.scale) {
-      if (typeof t.scale.x === 'number' && t.scale.x !== 0) next.transform.sx = t.scale.x;
-      if (typeof t.scale.y === 'number' && t.scale.y !== 0) next.transform.sy = t.scale.y;
-    }
-    if (t.skew) {
-      if (typeof t.skew.x === 'number' && t.skew.x !== 0) next.transform.skx = t.skew.x;
-      if (typeof t.skew.y === 'number' && t.skew.y !== 0) next.transform.sky = t.skew.y;
-    }
-  }
-  if (typeof to.opacity === 'number') next.opacity = String(to.opacity);
-  if (to.color)      next.color = to.color;
-  if (to.background) next.background = to.background;
-  return next;
-}
-
-// Write a state object into the element's inline style. Optional `keys`
-// limits which properties are written (used after WAAPI animations so we
-// only commit what the animation actually touched — avoids clobbering a
-// concurrent with-previous animation on the same element).
-function writeProps(node, props, keys) {
-  const want = keys ? new Set(keys) : null;
-  const set = k => !want || want.has(k);
-  if (set('left')   && props.left   !== undefined) node.style.left   = props.left;
-  if (set('top')    && props.top    !== undefined) node.style.top    = props.top;
-  if (set('width')  && props.width  !== undefined) node.style.width  = props.width;
-  if (set('height') && props.height !== undefined) node.style.height = props.height;
-  if (set('transform') && props.transform !== undefined) {
-    node.style.transform = transformToString(props.transform);
-  }
-  if (set('opacity') && props.opacity !== undefined) node.style.opacity = props.opacity;
-  if (set('color') && props.color !== undefined && props.color !== '') node.style.color = props.color;
-  if (set('background') && props.background !== undefined && props.background !== '') node.style.background = props.background;
-}
-
-// Pick the property names that differ between two state objects — those
-// are what WAAPI should interpolate. Returns [from, to, keys] where keys
-// is the list of property names that differ; from/to are keyframe objects
-// containing only those keys, with transform serialized to its string
-// form for WAAPI consumption.
-function diffProps(from, to) {
-  const keys = ['left', 'top', 'width', 'height', 'transform', 'opacity', 'color', 'background'];
-  const f = {}, t = {};
-  const changed = [];
-  for (const k of keys) {
-    let a = from[k], b = to[k];
-    if (k === 'transform') {
-      a = transformToString(a || { rotate: 0, sx: 1, sy: 1, skx: 0, sky: 0 });
-      b = transformToString(b || { rotate: 0, sx: 1, sy: 1, skx: 0, sky: 0 });
-    }
-    if (a !== b) {
-      f[k] = a;
-      t[k] = b;
-      changed.push(k);
-    }
-  }
-  return changed.length ? [f, t, changed] : null;
-}
-
-// Apply CSS animation vars + class for a canned-type action. Returns a
-// promise that resolves when the animation ends (or after a fallback).
-function playCanned(node, action) {
-  const type      = action.type      || 'fade-in';
-  const durMs     = action.duration ?? 500;
-  const dur       = durMs + 'ms';
-  const delay     = (action.delay    || 0)   + 'ms';
-  const ease      = action.easing    || 'ease';
-  const direction = action.direction || 'left';
-  node.style.visibility = '';
-  node.style.setProperty('--anim-dur',   dur);
-  node.style.setProperty('--anim-delay', delay);
-  node.style.setProperty('--anim-ease',  ease);
-  if (action.loop) node.style.setProperty('--anim-iter', 'infinite');
-  else             node.style.removeProperty('--anim-iter');
-  if (type === 'fly-in') {
-    const dist = '80px';
-    let dx = '0px', dy = '0px';
-    if (direction === 'left')  dx =  dist;
-    if (direction === 'right') dx = '-' + dist;
-    if (direction === 'up')    dy =  dist;
-    if (direction === 'down')  dy = '-' + dist;
-    node.style.setProperty('--anim-dir-x', dx);
-    node.style.setProperty('--anim-dir-y', dy);
-  }
-  if (type === 'wipe') {
-    const from = {
-      left:  'inset(0 100% 0 0)',
-      right: 'inset(0 0 0 100%)',
-      up:    'inset(100% 0 0 0)',
-      down:  'inset(0 0 100% 0)',
-    }[direction] || 'inset(0 100% 0 0)';
-    node.style.setProperty('--anim-wipe-from', from);
-  }
-  node.classList.remove(...[...node.classList].filter(c => c.startsWith('anim-')));
-  void node.offsetWidth;
-  node.classList.add('anim-' + type);
-  return new Promise(resolve => {
-    let done = false;
-    const finish = () => { if (done) return; done = true; resolve(); };
-    node.addEventListener('animationend', finish, { once: true });
-    setTimeout(finish, durMs + (action.delay || 0) + 100);
-  });
-}
-
-// Animate a property delta using the Web Animations API. Returns a
-// promise that resolves when the animation finishes.
-function playPropertyDelta(node, fromProps, toProps, action) {
-  const diff = diffProps(fromProps, toProps);
-  if (!diff) {
-    // Nothing changed for this action. Don't touch the node — a parallel
-    // (with-previous) animation may be writing the same properties.
-    return Promise.resolve();
-  }
-  const [from, to, changedKeys] = diff;
-  const dur   = action.duration ?? 500;
-  const delay = action.delay    || 0;
-  const ease  = action.easing   || 'ease';
-  // duration 0 = snap to target without animating. Useful for "set initial
-  // state" actions that override the on-disk base before later moves run.
-  // Skip WAAPI entirely so we don't depend on its zero-duration semantics.
-  if (dur === 0) {
-    if (delay > 0) {
-      return new Promise(resolve => setTimeout(() => { writeProps(node, toProps, changedKeys); resolve(); }, delay));
-    }
-    writeProps(node, toProps, changedKeys);
-    return Promise.resolve();
-  }
-  // WAAPI animates the visual state; commit the final values to the inline
-  // style on finish so they persist after the animation. We commit ONLY the
-  // keys this action actually changed — committing the full toProps would
-  // clobber properties a concurrent with-previous animation is responsible
-  // for (e.g. a move + with-previous rotate would otherwise have move's
-  // onfinish snap transform back to its pre-rotate value).
-  return new Promise(resolve => {
-    const anim = node.animate([from, to], { duration: dur, delay, easing: ease, fill: 'forwards' });
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      writeProps(node, toProps, changedKeys);
-      try { anim.cancel(); } catch {}
-      resolve();
-    };
-    anim.onfinish = finish;
-    setTimeout(finish, dur + delay + 100);
-  });
-}
-
-// Play a single action. Returns a promise that resolves when it ends.
-function playAction(node, elID, action, opts = {}) {
-  const st = elState.get(elID) || { actionIdx: 0, props: readBaseProps(node) };
-  const fromProps = st.props;
-  if (action.type === 'wait') {
-    // No-op pause: consume duration+delay, advance the state index, leave
-    // visuals untouched. Used to insert a gap inside an after/with chain.
-    st.actionIdx++;
-    elState.set(elID, st);
-    if (opts.instant) return Promise.resolve();
-    const ms = (action.duration || 0) + (action.delay || 0);
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
-  if (action.to) {
-    const toProps = applyTo(fromProps, action.to);
-    adjustRotateForDirection(fromProps, toProps, action);
-    // Project the post-state synchronously so a with-previous sibling
-    // started in the same tick computes its own `from` against this
-    // action's `to`, not the now-stale pre-state. Without this, the
-    // sibling's `writeProps(toProps)` on finish clobbers any property
-    // this action animated but the sibling didn't touch (e.g. opacity).
-    st.actionIdx++;
-    st.props = toProps;
-    elState.set(elID, st);
-    const p = opts.instant
-      ? Promise.resolve().then(() => writeProps(node, toProps))
-      : playPropertyDelta(node, fromProps, toProps, action);
-    return p;
-  }
-  // Canned type — visibility is the main effect; props don't change.
-  if (opts.instant) {
-    node.style.visibility = '';
-    st.actionIdx++;
-    elState.set(elID, st);
-    return Promise.resolve();
-  }
-  return playCanned(node, action).then(() => {
-    st.actionIdx++;
-    elState.set(elID, st);
-  });
-}
-
-// Play a click-trigger cluster: the click/auto action itself plus all
-// after-previous and with-previous actions chained on the same element.
-// 'after-previous' awaits the prior batch; 'with-previous' joins the prior
-// batch and starts in parallel. Returns a promise that resolves when the
-// whole cluster is done.
-async function playCluster(cluster, opts = {}) {
-  let parallel = [];
-  for (const item of cluster) {
-    const node = activeScaler.querySelector(`[data-el-id="${CSS.escape(item.elID)}"]`);
-    if (!node) continue;
-    const actions = elActions.get(item.elID) || [];
-    const action = actions[item.actionIdx];
-    if (!action) continue;
-    if (action.trigger === 'with-previous' && parallel.length) {
-      parallel.push(playAction(node, item.elID, action, opts));
-    } else {
-      if (parallel.length) await Promise.all(parallel);
-      parallel = [playAction(node, item.elID, action, opts)];
-    }
-  }
-  if (parallel.length) await Promise.all(parallel);
-}
-
-// Build per-element action lists, the step queue, and initial element
-// state. Hide elements whose first action is a click-trigger entrance.
 function buildActionsRuntime(sc) {
-  elActions = new Map();
-  elState   = new Map();
-  stepQueue = [];
-  stepIndex = 0;
-
-  const nodes = sc.querySelectorAll('[data-actions]');
-  nodes.forEach(node => {
-    const id = node.dataset.elId;
-    if (!id) return;
-    const actions = parseActions(node);
-    if (!actions.length) return;
-    elActions.set(id, actions);
-    elState.set(id, { actionIdx: 0, props: readBaseProps(node) });
-    // Hide the element if its first action is a click-trigger canned
-    // entrance — until that click happens, the element shouldn't be on
-    // screen. Property-delta first actions don't hide (the element sits
-    // at its base state until the click moves/resizes/recolors it).
-    const first = actions[0];
-    if (first.trigger === 'click' && !first.to) {
-      node.style.visibility = 'hidden';
-    }
-  });
-
-  // Build the click-step queue in DOM order (which is element order).
-  // A cluster groups a click action with the after-previous and with-previous
-  // followers chained on the same element. Sequencing inside the cluster is
-  // handled in playCluster.
-  nodes.forEach(node => {
-    const id = node.dataset.elId;
-    const actions = elActions.get(id) || [];
-    let i = 0;
-    while (i < actions.length) {
-      if (actions[i].trigger === 'click') {
-        const cluster = [{ elID: id, actionIdx: i }];
-        let j = i + 1;
-        while (j < actions.length && (actions[j].trigger === 'after-previous' || actions[j].trigger === 'with-previous')) {
-          cluster.push({ elID: id, actionIdx: j });
-          j++;
-        }
-        stepQueue.push(cluster);
-        i = j;
-      } else {
-        i++;
-      }
-    }
-  });
+  runtime = window.Slides.actions.create(sc);
+  runtime.build();
 }
 
-// Play all auto-trigger actions on slide load. Each element's auto chain
-// runs in declaration order; chains on different elements run in parallel.
 function playAutoActions() {
-  for (const [elID, actions] of elActions) {
-    const node = activeScaler.querySelector(`[data-el-id="${CSS.escape(elID)}"]`);
-    if (!node) continue;
-    const autoChain = [];
-    let i = 0;
-    while (i < actions.length) {
-      if (actions[i].trigger === 'auto') {
-        autoChain.push({ elID, actionIdx: i });
-        let j = i + 1;
-        while (j < actions.length && (actions[j].trigger === 'after-previous' || actions[j].trigger === 'with-previous')) {
-          autoChain.push({ elID, actionIdx: j });
-          j++;
-        }
-        i = j;
-      } else {
-        i++;
-      }
-    }
-    if (autoChain.length) playCluster(autoChain);
-  }
+  if (runtime) runtime.playAutoActions();
 }
 
-// Replay every action up to (not including) targetStep instantly — no
-// animation. Used for late-join catch-up and going backward. Resets the
-// element state first so the replay is deterministic.
 function applyStepsInstant(targetStep) {
-  const limit = targetStep === 'all' ? stepQueue.length : targetStep;
-  // Reset every element to its base state.
-  for (const [elID] of elActions) {
-    const node = activeScaler.querySelector(`[data-el-id="${CSS.escape(elID)}"]`);
-    if (!node) continue;
-    node.classList.remove(...[...node.classList].filter(c => c.startsWith('anim-')));
-    const baseProps = (elState.get(elID) || {}).props;
-    // Re-read base from current inline style only on first reset; otherwise
-    // we'd lose the base after a full replay. Keep the saved base.
-    if (baseProps) writeProps(node, baseProps);
-    elState.set(elID, { actionIdx: 0, props: baseProps });
-    // Re-hide elements whose first action is a click-trigger canned entrance.
-    const acts = elActions.get(elID) || [];
-    if (acts[0] && acts[0].trigger === 'click' && !acts[0].to) {
-      node.style.visibility = 'hidden';
-    } else {
-      node.style.visibility = '';
-    }
-  }
-  // Replay click clusters 0..limit-1 instantly.
-  for (let i = 0; i < limit && i < stepQueue.length; i++) {
-    const cluster = stepQueue[i];
-    for (const item of cluster) {
-      const node = activeScaler.querySelector(`[data-el-id="${CSS.escape(item.elID)}"]`);
-      if (!node) continue;
-      const action = (elActions.get(item.elID) || [])[item.actionIdx];
-      if (!action) continue;
-      // Instant: visibility on for canned, write target props for delta.
-      if (action.to) {
-        const st = elState.get(item.elID);
-        const toProps = applyTo(st.props, action.to);
-        adjustRotateForDirection(st.props, toProps, action);
-        writeProps(node, toProps);
-        st.actionIdx = item.actionIdx + 1;
-        st.props = toProps;
-      } else {
-        node.style.visibility = '';
-        const st = elState.get(item.elID);
-        st.actionIdx = item.actionIdx + 1;
-      }
-    }
-  }
-  stepIndex = Math.min(limit, stepQueue.length);
+  if (runtime) runtime.applyStepsInstant(targetStep);
 }
+
+async function playCluster(cluster) {
+  if (runtime) await runtime.playCluster(cluster);
+}
+
 
 // opts.instant   — skip transition animation (first load, remote deck reload)
 // opts.targetStep — reveal steps up to this index after the slide loads (remote sync)
@@ -1371,20 +947,22 @@ async function showCurrent(opts = {}) {
     notesBody.textContent = slideData.notes || '(no notes)';
   }
   history.replaceState(null, '', '#' + (cur + 1) + (notesMode ? '?notes' : ''));
-  if (!applyingRemoteGoto) broadcastGoto(cur, stepIndex);
+  if (!applyingRemoteGoto) broadcastGoto(cur, runtime ? runtime.stepIndex : 0);
 }
 
 function go(delta) {
   if (slideIDs.length === 0) return;
   if (transitioning) return;
+  const stepCount = runtime ? runtime.stepCount : 0;
+  const stepIdx   = runtime ? runtime.stepIndex : 0;
 
   if (delta > 0) {
     // Forward: play next click cluster before advancing the slide.
-    if (stepIndex < stepQueue.length) {
-      const cluster = stepQueue[stepIndex];
-      stepIndex++;
+    if (stepIdx < stepCount) {
+      const cluster = runtime.stepCluster(stepIdx);
+      runtime.stepIndex = stepIdx + 1;
       playCluster(cluster);
-      if (!applyingRemoteGoto) broadcastGoto(cur, stepIndex);
+      if (!applyingRemoteGoto) broadcastGoto(cur, runtime.stepIndex);
       return;
     }
     const next = clamp(cur + 1, 0, slideIDs.length - 1);
@@ -1392,10 +970,10 @@ function go(delta) {
     cur = next;
   } else {
     // Backward: undo last cluster by replaying steps 0..stepIndex-1 instantly.
-    if (stepIndex > 0) {
-      stepIndex--;
-      applyStepsInstant(stepIndex);
-      if (!applyingRemoteGoto) broadcastGoto(cur, stepIndex);
+    if (stepIdx > 0) {
+      runtime.stepIndex = stepIdx - 1;
+      applyStepsInstant(runtime.stepIndex);
+      if (!applyingRemoteGoto) broadcastGoto(cur, runtime.stepIndex);
       return;
     }
     const prev = clamp(cur - 1, 0, slideIDs.length - 1);
@@ -1462,7 +1040,19 @@ window.addEventListener('keydown', e => {
   else if (e.key === 'ArrowLeft' || e.key === 'PageUp') go(-1);
   else if (e.key === 'Home') { cur = 0; showCurrent(); }
   else if (e.key === 'End') { cur = slideIDs.length - 1; showCurrent(); }
+  else if (e.key === 'p' || e.key === 'P') openPresenter();
 });
+
+function openPresenter() {
+  const idx = (cur + 1) || 1;
+  window.open('/presenter#' + idx, 'slides-presenter',
+    'width=1280,height=800,noopener=no');
+}
+const presenterLink = document.getElementById('presenter-link');
+if (presenterLink) {
+  presenterLink.addEventListener('click', e => { e.preventDefault(); openPresenter(); });
+}
+
 window.addEventListener('resize', fitScale);
 loadDeck();
 </script>

@@ -1,0 +1,968 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>slides — presenter</title>
+<link rel="stylesheet" href="/static/viewer.css">
+<link rel="stylesheet" href="/static/animations.css">
+<link rel="stylesheet" href="/static/presenter.css">
+<link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
+<script src="/static/prism/prism-core.min.js"></script>
+<script src="/static/prism/prism-autoloader.min.js"></script>
+<script src="/static/prism/loader.js"></script>
+<script src="/static/mermaid/mermaid.min.js"></script>
+<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
+<script src="/static/qrcode/qrcode.min.js"></script>
+<script src="/static/chart.js"></script>
+<script src="/static/auth.js"></script>
+<script src="/static/markdown.js"></script>
+<script src="/static/action-runtime.js"></script>
+</head>
+<body>
+<div class="app">
+  <div class="main" id="main">
+    <div class="preview-pane" id="preview-pane">
+      <div class="presenter-scaler scaler-active" id="scaler"></div>
+    </div>
+
+    <div class="middle-pane" id="middle-pane">
+      <div class="counter-block">
+        <div class="counter-row">
+          <span class="counter-icon clickable" id="chip-slide" title="Jump to slide">▢</span>
+          <span class="counter-value clickable" id="counter-slide" title="Jump to slide">0 / 0</span>
+          <span class="counter-step-group" id="counter-step-row" hidden>
+            <span class="counter-icon" title="Step">●</span>
+            <span class="counter-value" id="counter-step">0 / 0</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="time-block">
+        <div class="time-row">
+          <span class="time-icon" title="Elapsed">⏱</span>
+          <span class="time-value" id="big-elapsed">00:00</span>
+        </div>
+        <div class="time-controls">
+          <button id="btn-elapsed-toggle" title="Start / pause">▶</button>
+          <button id="btn-elapsed-reset" title="Reset elapsed">↺</button>
+          <input id="target-input" class="target-input" placeholder="mm:ss" title="Talk length (mm:ss)">
+        </div>
+        <div class="time-row">
+          <span class="time-icon" title="Wall clock">🕒</span>
+          <span class="time-value" id="big-clock">--:--</span>
+        </div>
+      </div>
+
+      <div class="footer hidden" id="footer">
+        <button id="btn-prev" title="Previous (←, PgUp)">◀ Prev</button>
+        <button id="btn-next" title="Next (→, PgDn, Space)">▶ Next</button>
+        <button id="btn-step" title="Reveal next step (Space)">● Step ▸</button>
+        <button id="btn-blank" class="btn-blank" title="Black out audience (B)">◼ Blank</button>
+      </div>
+    </div>
+
+    <div class="next-pane" id="next-pane">
+      <div class="next-label">Next</div>
+      <div class="next-thumb" id="next-thumb">
+        <div class="next-thumb-inner" id="next-thumb-inner"></div>
+      </div>
+      <div class="next-title" id="next-title"></div>
+    </div>
+
+    <div class="splitter-h" id="splitter-h" title="Drag to resize notes. Double-click to reset."></div>
+
+    <div class="notes-pane" id="notes-pane">
+      <div class="notes-header">
+        <span class="notes-label">Notes</span>
+        <span class="notes-fz-control">
+          <span class="notes-fz-label">A</span>
+          <input id="notes-fz-slider" type="range" min="10" max="36" step="1" value="16" title="Notes font size">
+          <span class="notes-fz-label notes-fz-label-big">A</span>
+        </span>
+      </div>
+      <div id="notes-body" class="notes-empty">(no notes)</div>
+      <div class="notes-overflow-indicator">▾ more</div>
+    </div>
+  </div>
+</div>
+
+<script>
+// ─── State ─────────────────────────────────────────────────────────────────
+let deck = null;
+let slideIDs = [];        // visible IDs in deck order
+let slideTitles = {};     // id -> title (for next-pane)
+let stepCounts = {};      // id -> total click steps for catch-up bounds
+let cur = 0;              // current slide index
+let stepIndex = 0;        // current click-step within current slide
+let canDrive = false;     // user is authenticated → may POST /api/slide/goto
+let lastRemoteTs = 0;
+let blank = false;        // last broadcast blank state
+let nextThumbCache = { id: null };
+
+// Timer state
+let elapsedRunning = false;
+let elapsedAccum = 0;     // ms accumulated when paused
+let elapsedStart = 0;     // ms timestamp when last started
+let targetMs = 0;         // 0 = no target → count up
+
+// DOM
+const $ = id => document.getElementById(id);
+const previewPane    = $('preview-pane');
+const scaler         = $('scaler');
+const nextThumb      = $('next-thumb');
+const nextThumbInner = $('next-thumb-inner');
+const nextTitle      = $('next-title');
+const notesBody      = $('notes-body');
+const chipSlide      = $('chip-slide');           // icon (clickable)
+const counterSlide   = $('counter-slide');        // big "n / N"
+const counterStep    = $('counter-step');         // big "k / K"
+const counterStepRow = $('counter-step-row');
+const chipClock      = $('big-clock');
+const chipElapsed    = $('big-elapsed');
+const footer         = $('footer');
+const btnPrev        = $('btn-prev');
+const btnStep        = $('btn-step');
+const btnNext        = $('btn-next');
+const btnBlank       = $('btn-blank');
+
+// ─── Bootstrap ─────────────────────────────────────────────────────────────
+async function init() {
+  startClock();
+  loadElapsed();
+  bindElapsedControls();
+  bindKeyboard();
+  bindFooterButtons();
+
+  await refreshAuth();
+  try {
+    deck = await fetch('/api/deck').then(r => r.json());
+  } catch (e) {
+    notesBody.textContent = 'Failed to load deck: ' + e.message;
+    return;
+  }
+  await refreshSlideList();
+
+  // Catch up to whatever the audience viewer is on, then render.
+  cur = parseHashIndex();
+  try {
+    const state = await fetch('/api/slide/current').then(r => r.json());
+    if (typeof state.slide === 'number' && slideIDs.length > 0) {
+      cur = clamp(state.slide, 0, slideIDs.length - 1);
+      stepIndex = state.step || 0;
+    }
+  } catch {}
+  cur = clamp(cur, 0, Math.max(0, slideIDs.length - 1));
+
+  previewResizeObserver.observe(previewPane);
+  nextResizeObserver.observe(nextThumb);
+
+  await renderCurrent();
+  ensureSlideEvents();
+  // Note: we deliberately do NOT subscribe to /api/deck/events here.
+  // Browsers cap HTTP/1.1 same-origin connections at 6, and SSE streams
+  // hold a slot indefinitely. With editor + viewer + presenter all open in
+  // one browser, we'd otherwise saturate the pool and starve plain fetches
+  // (the symptom reported as "viewer freezes when presenter opens"). The
+  // deck rarely changes during a live talk; on the rare case it does, the
+  // editor-driven slide goto echo and the next slide load will refresh
+  // what the presenter shows.
+  fitScale();
+  window.addEventListener('resize', fitScale);
+  // Release the SSE slot when the window is backgrounded so the rest of
+  // the browser's same-origin pool isn't held hostage by an inactive tab.
+  // On re-show, catch up to the current state in case the audience moved
+  // while we were hidden.
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden) {
+      closeSlideEvents();
+      return;
+    }
+    ensureSlideEvents();
+    try {
+      const state = await fetch('/api/slide/current').then(r => r.json());
+      if (typeof state.slide !== 'number') return;
+      const targetSlide = clamp(state.slide, 0, Math.max(0, slideIDs.length - 1));
+      const targetStep  = state.step || 0;
+      blank = !!state.blank;
+      if (targetSlide !== cur) {
+        cur = targetSlide;
+        stepIndex = targetStep;
+        renderCurrent();
+      } else if (targetStep !== stepIndex) {
+        stepIndex = targetStep;
+        applyPresenterStep(stepIndex);
+        updateStepChip();
+        updateNavButtons();
+      }
+    } catch {}
+  });
+}
+
+// /presenter is page-gated server-side, so anyone here has authenticated.
+// We still need a session-storage token (per-window) for POST /api/slide/goto,
+// so we proactively prompt for it on first load.
+async function refreshAuth() {
+  try {
+    const tok = await SlidesAuth.ensureToken();
+    canDrive = !!tok;
+  } catch {
+    canDrive = !!SlidesAuth.getToken();
+  }
+  footer.classList.toggle('hidden', !canDrive);
+}
+
+async function refreshSlideList() {
+  const ids = (deck && deck.slides) || [];
+  let list = [];
+  try { list = await fetch('/api/slides').then(r => r.json()); } catch {}
+  const hidden = new Set();
+  slideTitles = {};
+  for (const s of list) {
+    if (s && s.hidden) hidden.add(s.id);
+    if (s) slideTitles[s.id] = s.title || '';
+  }
+  slideIDs = ids.filter(id => !hidden.has(id));
+}
+
+function parseHashIndex() {
+  const m = /^#(\d+)/.exec(location.hash);
+  return m ? Math.max(0, parseInt(m[1], 10) - 1) : 0;
+}
+
+function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+
+// ─── Mermaid / QR / Chart wiring (mirrors viewer) ────────────────────────
+let mermaidPresenterSeq = 0;
+function wireMermaids(root) {
+  if (!window.mermaid) return;
+  root.querySelectorAll('.el-mermaid').forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    const src = node.querySelector('.el-mermaid-source');
+    const host = node.querySelector('.el-mermaid-render');
+    if (!src || !host) return;
+    const source = src.textContent || '';
+    const theme = node.dataset.mermaidTheme || 'default';
+    const id = 'mermaid-p-' + (++mermaidPresenterSeq);
+    try {
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme });
+      mermaid.render(id, source).then(({ svg }) => {
+        host.innerHTML = svg;
+        const sv = host.querySelector('svg');
+        if (sv) {
+          sv.style.maxWidth = '100%';
+          sv.style.maxHeight = '100%';
+          sv.style.width = '100%';
+          sv.style.height = '100%';
+        }
+      }).catch(err => {
+        host.textContent = 'Mermaid error: ' + (err && err.message || err);
+        host.style.color = '#c00';
+      });
+    } catch (err) {
+      host.textContent = 'Mermaid error: ' + (err && err.message || err);
+    }
+  });
+}
+
+function wireQRCodes(root) {
+  if (typeof qrcode !== 'function') return;
+  root.querySelectorAll('.el-qrcode').forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    const host = node.querySelector('.el-qrcode-render');
+    if (!host) return;
+    const text = node.dataset.text || '';
+    const ec = node.dataset.ec || 'M';
+    const bg = node.dataset.bg || '#ffffff';
+    const fg = node.dataset.fg || '#000000';
+    const margin = parseInt(node.dataset.margin || '4', 10);
+    try {
+      const qr = qrcode(0, ec);
+      qr.addData(text === '' ? ' ' : text);
+      qr.make();
+      host.innerHTML = qr.createSvgTag({ cellSize: 1, margin: Number.isFinite(margin) ? margin : 4, scalable: true });
+      const svg = host.querySelector('svg');
+      if (svg) {
+        svg.style.width = '100%';
+        svg.style.height = '100%';
+        svg.style.display = 'block';
+        svg.querySelectorAll('rect').forEach(r => r.setAttribute('fill', bg));
+        svg.querySelectorAll('path').forEach(p => p.setAttribute('fill', fg));
+      }
+    } catch (err) {
+      host.textContent = 'QR error: ' + (err && err.message || err);
+    }
+  });
+}
+
+function wireCharts(root) {
+  if (window.Slides && window.Slides.chart) {
+    window.Slides.chart.renderChartsIn(root, deck && deck.theme);
+  }
+}
+
+// ─── Slide rendering ──────────────────────────────────────────────────────
+async function renderCurrent() {
+  if (slideIDs.length === 0) {
+    scaler.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#888;">No slides yet</div>';
+    counterSlide.textContent = '0 / 0';
+    counterStepRow.hidden = true;
+    notesBody.textContent = '(no notes)';
+    notesBody.className = 'notes-empty';
+    nextThumbInner.innerHTML = '';
+    nextTitle.textContent = '';
+    return;
+  }
+  const id = slideIDs[cur];
+  const [slideData, html] = await Promise.all([
+    fetch('/api/slide?id=' + encodeURIComponent(id)).then(r => r.json()),
+    fetch('/api/slide/render?id=' + encodeURIComponent(id) + '&live=1').then(r => r.text()),
+  ]);
+
+  document.title = (slideData && slideData.title) || (deck && deck.title) || 'slides — presenter';
+
+  scaler.innerHTML = html;
+  if (window.Prism) Prism.highlightAllUnder(scaler);
+  wireMermaids(scaler);
+  wireQRCodes(scaler);
+  wireCharts(scaler);
+  fitScale();
+
+  // Notes (markdown).
+  const raw = (slideData && slideData.notes) || '';
+  if (raw.trim()) {
+    notesBody.innerHTML = window.Slides.md.render(raw);
+    notesBody.className = '';
+  } else {
+    notesBody.textContent = '(no notes)';
+    notesBody.className = 'notes-empty';
+  }
+  if (typeof updateNotesOverflow === 'function') {
+    requestAnimationFrame(updateNotesOverflow);
+  }
+
+  counterSlide.textContent = `${cur + 1} / ${slideIDs.length}`;
+  updateStepChip();
+  updateNavButtons();
+  history.replaceState(null, '', '#' + (cur + 1));
+
+  await renderNextThumb();
+}
+
+async function renderNextThumb() {
+  const nextIdx = cur + 1;
+  if (nextIdx >= slideIDs.length) {
+    nextThumbInner.innerHTML = '';
+    nextTitle.textContent = '(end of deck)';
+    nextThumb.classList.add('disabled');
+    nextThumbCache = { id: null };
+    return;
+  }
+  const id = slideIDs[nextIdx];
+  if (nextThumbCache.id === id) {
+    nextThumb.classList.remove('disabled');
+    return;
+  }
+  try {
+    const html = await fetch('/api/slide/render?id=' + encodeURIComponent(id)).then(r => r.text());
+    nextThumbInner.innerHTML = html;
+    if (window.Prism) Prism.highlightAllUnder(nextThumbInner);
+    wireMermaids(nextThumbInner);
+    wireQRCodes(nextThumbInner);
+    wireCharts(nextThumbInner);
+    fitNextThumb();
+    nextThumb.classList.remove('disabled');
+    nextThumbCache = { id };
+    nextTitle.textContent = slideTitles[id] || `Slide ${nextIdx + 1}`;
+  } catch {
+    nextThumbInner.innerHTML = '';
+    nextTitle.textContent = '(render failed)';
+  }
+}
+
+function fitNextThumb() {
+  if (!deck) return;
+  const cw = deck.canvas.width, ch = deck.canvas.height;
+  const tw = nextThumb.clientWidth, th = nextThumb.clientHeight;
+  if (!tw || !th) return;
+  const s = Math.min(tw / cw, th / ch);
+  // The renderer emits a `.slide-canvas` div sized in canvas px; size and
+  // scale the inner host explicitly.
+  nextThumbInner.style.width  = cw + 'px';
+  nextThumbInner.style.height = ch + 'px';
+  nextThumbInner.style.transform = `scale(${s})`;
+}
+
+function fitScale() {
+  if (!deck) return;
+  const cw = deck.canvas.width, ch = deck.canvas.height;
+  const vw = previewPane.clientWidth, vh = previewPane.clientHeight;
+  if (!vw || !vh) return;
+  const s = Math.min(vw / cw, vh / ch);
+  const sw = cw * s, sh = ch * s;
+  scaler.style.left   = ((vw - sw) / 2) + 'px';
+  scaler.style.top    = ((vh - sh) / 2) + 'px';
+  scaler.style.width  = cw + 'px';
+  scaler.style.height = ch + 'px';
+  scaler.style.transform = `scale(${s})`;
+  fitNextThumb();
+}
+
+// Use ResizeObserver so we re-fit whenever the preview pane changes size —
+// covers the splitter drag, window resize, and the initial layout pass
+// (clientWidth/clientHeight may be 0 the first time fitScale runs).
+const previewResizeObserver = new ResizeObserver(() => fitScale());
+const nextResizeObserver = new ResizeObserver(() => fitNextThumb());
+
+function updateStepChip() {
+  const total = stepCounts[slideIDs[cur]];
+  if (total && total > 0) {
+    counterStepRow.hidden = false;
+    counterStep.textContent = `${stepIndex} / ${total}`;
+  } else {
+    counterStepRow.hidden = true;
+  }
+}
+
+function updateNavButtons() {
+  if (!canDrive) return;
+  btnPrev.disabled = (cur === 0 && stepIndex === 0);
+  btnNext.disabled = (cur >= slideIDs.length - 1 && stepIndex >= (stepCounts[slideIDs[cur]] || 0));
+  const total = stepCounts[slideIDs[cur]] || 0;
+  btnStep.disabled = !(stepIndex < total);
+  btnBlank.classList.toggle('active', blank);
+}
+
+// ─── Live sync (SSE) ──────────────────────────────────────────────────────
+let slideEventSource = null;
+function ensureSlideEvents() {
+  if (slideEventSource) return;
+  try {
+    slideEventSource = new EventSource('/api/slide/events');
+    slideEventSource.addEventListener('goto', e => {
+      let payload = null;
+      try { payload = JSON.parse(e.data); } catch { return; }
+      if (!payload || typeof payload.index !== 'number') return;
+      if (payload.ts && payload.ts <= lastRemoteTs) return;
+      lastRemoteTs = payload.ts || 0;
+      const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
+      const targetStep  = payload.step || 0;
+      const becameBlank = !!payload.blank;
+      blank = becameBlank;
+      if (targetSlide !== cur) {
+        cur = targetSlide;
+        stepIndex = targetStep;
+        renderCurrent();
+      } else {
+        stepIndex = targetStep;
+        applyPresenterStep(stepIndex);
+        updateStepChip();
+        updateNavButtons();
+      }
+    });
+    slideEventSource.onerror = () => {};
+  } catch {}
+}
+
+function closeSlideEvents() {
+  if (!slideEventSource) return;
+  try { slideEventSource.close(); } catch {}
+  slideEventSource = null;
+}
+
+// ─── Driving the deck ─────────────────────────────────────────────────────
+async function broadcastGoto(index, step, blankFlag) {
+  if (!canDrive) return false;
+  try {
+    const r = await SlidesAuth.authedFetch('/api/slide/goto', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index, step: step || 0, blank: !!blankFlag }),
+    });
+    if (r.status === 401) {
+      // Lost session-storage token; re-prompt and try again.
+      canDrive = false;
+      footer.classList.add('hidden');
+      const tok = await SlidesAuth.ensureToken();
+      if (tok) { canDrive = true; footer.classList.remove('hidden'); }
+      return false;
+    }
+    return r.ok;
+  } catch { return false; }
+}
+
+function bindFooterButtons() {
+  btnPrev.addEventListener('click', () => navPrev());
+  btnNext.addEventListener('click', () => navNext());
+  btnStep.addEventListener('click', () => navStep());
+  btnBlank.addEventListener('click', () => navBlank());
+  nextThumb.addEventListener('click', () => {
+    if (!canDrive) return;
+    if (nextThumb.classList.contains('disabled')) return;
+    broadcastGoto(cur + 1, 0, false);
+  });
+}
+
+function bindKeyboard() {
+  window.addEventListener('keydown', e => {
+    // Don't hijack keys while the user is typing in the target input.
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+
+    // Always-available local shortcuts (no auth needed — they only affect
+    // this presenter window).
+    switch (e.key) {
+      case '+':
+      case '=': // unshifted '+'
+        e.preventDefault(); adjustNotesFontSize(+2); return;
+      case '-':
+      case '_':
+        e.preventDefault(); adjustNotesFontSize(-2); return;
+      case 'r':
+      case 'R':
+        e.preventDefault(); $('btn-elapsed-reset').click(); return;
+      case 't':
+      case 'T':
+        e.preventDefault(); $('target-input').focus(); return;
+      case 'Escape':
+        if (pickerEl) { closeSlidePicker(); return; }
+        break;
+    }
+
+    if (!canDrive) return;
+    switch (e.key) {
+      case 'ArrowLeft':
+      case 'PageUp':
+        e.preventDefault(); navPrev(); break;
+      case 'ArrowRight':
+      case 'PageDown':
+      case ' ': // space
+        e.preventDefault(); navNext(); break;
+      case 'Home':
+        e.preventDefault(); broadcastGoto(0, 0, false); break;
+      case 'End':
+        e.preventDefault(); broadcastGoto(slideIDs.length - 1, stepCounts[slideIDs[slideIDs.length - 1]] || 0, false); break;
+      case 'b':
+      case 'B':
+        e.preventDefault(); navBlank(); break;
+    }
+  });
+}
+
+function navPrev() {
+  if (stepIndex > 0) {
+    broadcastGoto(cur, stepIndex - 1, blank);
+  } else if (cur > 0) {
+    const prevID = slideIDs[cur - 1];
+    broadcastGoto(cur - 1, stepCounts[prevID] || 0, blank);
+  }
+}
+
+function navNext() {
+  const total = stepCounts[slideIDs[cur]] || 0;
+  if (stepIndex < total) {
+    broadcastGoto(cur, stepIndex + 1, blank);
+  } else if (cur < slideIDs.length - 1) {
+    broadcastGoto(cur + 1, 0, blank);
+  }
+}
+
+function navStep() {
+  const total = stepCounts[slideIDs[cur]] || 0;
+  if (stepIndex < total) broadcastGoto(cur, stepIndex + 1, blank);
+}
+
+function navBlank() {
+  broadcastGoto(cur, stepIndex, !blank);
+}
+
+// ─── Step-aware preview ───────────────────────────────────────────────────
+// After each slide render, build an action runtime against the preview
+// canvas. Auto actions play immediately; click-step changes received over
+// SSE play their cluster animated (forward) or snap (backward, since WAAPI
+// can't reliably reverse). Same runtime the viewer uses.
+let presenterRuntime = null;
+
+const _origRenderCurrent = renderCurrent;
+renderCurrent = async function() {
+  await _origRenderCurrent();
+  if (slideIDs.length === 0) {
+    presenterRuntime = null;
+    return;
+  }
+  presenterRuntime = window.Slides.actions.create(scaler);
+  presenterRuntime.build();
+  stepCounts[slideIDs[cur]] = presenterRuntime.stepCount;
+  // Project the audience's current step state into the preview. If we're
+  // catching up across multiple steps (e.g. late-join), do it instantly.
+  // Otherwise the slide just changed and we're at step 0 — nothing to apply.
+  const target = Math.min(stepIndex, presenterRuntime.stepCount);
+  if (target > 0) presenterRuntime.applyStepsInstant(target);
+  // Play any auto-trigger actions (fade-in chains, intros) now that the
+  // slide is on screen.
+  presenterRuntime.playAutoActions();
+  updateStepChip();
+  updateNavButtons();
+};
+
+// Mirror an audience step change on the preview. Forward jumps animate the
+// next cluster; backward jumps and multi-step jumps snap (WAAPI animations
+// can't be reversed reliably, so resetting and re-applying state is the
+// most predictable approach). Called from the SSE handler.
+async function applyPresenterStep(target) {
+  if (!presenterRuntime) return;
+  const clamped = Math.max(0, Math.min(target, presenterRuntime.stepCount));
+  const curStep = presenterRuntime.stepIndex;
+  if (clamped === curStep + 1 && clamped <= presenterRuntime.stepCount) {
+    // Single step forward — play the cluster animated.
+    const cluster = presenterRuntime.stepCluster(curStep);
+    presenterRuntime.stepIndex = clamped;
+    if (cluster) await presenterRuntime.playCluster(cluster);
+  } else {
+    presenterRuntime.applyStepsInstant(clamped);
+  }
+}
+
+// ─── Clock + elapsed timer ────────────────────────────────────────────────
+function pad(n) { return String(n).padStart(2, '0'); }
+
+function fmtClock(d) {
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtMs(ms) {
+  const sign = ms < 0 ? '-' : '';
+  ms = Math.abs(ms);
+  const total = Math.floor(ms / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return sign + (h ? pad(h) + ':' : '') + pad(m) + ':' + pad(s);
+}
+
+function startClock() {
+  const tick = () => {
+    chipClock.textContent = fmtClock(new Date());
+    updateElapsed();
+  };
+  tick();
+  setInterval(tick, 1000);
+}
+
+function elapsedMs() {
+  if (!elapsedRunning) return elapsedAccum;
+  return elapsedAccum + (Date.now() - elapsedStart);
+}
+
+function updateElapsed() {
+  const ms = elapsedMs();
+  let display, cls = 'chip';
+  if (targetMs > 0) {
+    const remaining = targetMs - ms;
+    display = fmtMs(remaining);
+    if (remaining <= 0) cls = 'chip elapsed-over';
+    else if (remaining < 60_000) cls = 'chip elapsed-danger';
+    else if (remaining < 5 * 60_000) cls = 'chip elapsed-warn';
+    else if (elapsedRunning) cls = 'chip elapsed-running';
+  } else {
+    display = fmtMs(ms);
+    if (elapsedRunning) cls = 'chip elapsed-running';
+  }
+  chipElapsed.textContent = display;
+  // Apply colour state to the surrounding time-row so the icon also tints.
+  const row = chipElapsed.closest('.time-row');
+  if (row) {
+    row.classList.remove('elapsed-running', 'elapsed-warn', 'elapsed-danger', 'elapsed-over');
+    const flag = cls.split(' ').find(c => c.startsWith('elapsed-'));
+    if (flag) row.classList.add(flag);
+  }
+}
+
+const ELAPSED_KEY_BASE = 'slides:presenter:elapsed';
+function elapsedKey() {
+  return ELAPSED_KEY_BASE + ':' + ((deck && deck.title) || 'default');
+}
+
+function loadElapsed() {
+  try {
+    const raw = localStorage.getItem(elapsedKey());
+    if (raw) {
+      const j = JSON.parse(raw);
+      if (typeof j.accum === 'number') elapsedAccum = j.accum;
+      if (typeof j.target === 'number') targetMs = j.target;
+    }
+  } catch {}
+  if (targetMs > 0) {
+    const total = Math.floor(targetMs / 1000);
+    const m = Math.floor(total / 60), s = total % 60;
+    $('target-input').value = pad(m) + ':' + pad(s);
+  }
+}
+
+function saveElapsed() {
+  try {
+    localStorage.setItem(elapsedKey(), JSON.stringify({
+      accum: elapsedMs(),
+      target: targetMs,
+    }));
+  } catch {}
+}
+
+function bindElapsedControls() {
+  $('btn-elapsed-toggle').addEventListener('click', () => {
+    if (elapsedRunning) {
+      elapsedAccum += Date.now() - elapsedStart;
+      elapsedRunning = false;
+      $('btn-elapsed-toggle').textContent = '▶';
+    } else {
+      elapsedStart = Date.now();
+      elapsedRunning = true;
+      $('btn-elapsed-toggle').textContent = '⏸';
+    }
+    updateElapsed();
+    saveElapsed();
+  });
+  $('btn-elapsed-reset').addEventListener('click', () => {
+    elapsedAccum = 0;
+    elapsedStart = Date.now();
+    updateElapsed();
+    saveElapsed();
+  });
+  $('big-elapsed').addEventListener('click', () => $('btn-elapsed-toggle').click());
+  const ti = $('target-input');
+  ti.addEventListener('change', () => {
+    const v = ti.value.trim();
+    if (!v) { targetMs = 0; }
+    else {
+      const m = /^(\d+):(\d{1,2})$/.exec(v) || /^(\d+)$/.exec(v);
+      if (m) {
+        const mins = parseInt(m[1], 10);
+        const secs = m[2] ? parseInt(m[2], 10) : 0;
+        targetMs = (mins * 60 + secs) * 1000;
+      }
+    }
+    updateElapsed();
+    saveElapsed();
+  });
+  // Persist on unload so a closed tab survives a refresh.
+  window.addEventListener('beforeunload', saveElapsed);
+}
+
+// ─── Splitter (resizable right column) ───────────────────────────────────
+const LAYOUT_KEY = 'slides:presenter:layout';
+
+function loadLayout() {
+  try {
+    const j = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}');
+    if (typeof j.notesFz === 'number' && j.notesFz >= 10 && j.notesFz <= 36) {
+      $('notes-pane').style.setProperty('--notes-fz', j.notesFz + 'px');
+      const slider = $('notes-fz-slider');
+      if (slider) slider.value = String(j.notesFz);
+    }
+    if (typeof j.topH === 'number' && j.topH >= 120 && j.topH <= 2000) {
+      $('main').style.setProperty('--top-h', j.topH + 'px');
+    }
+  } catch {}
+}
+
+function saveLayout(patch) {
+  let cur = {};
+  try { cur = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); } catch {}
+  Object.assign(cur, patch);
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(cur)); } catch {}
+}
+
+function bindNotesSplitter() {
+  const splitter = $('splitter-h');
+  if (!splitter) return;
+  const main = $('main');
+  let dragging = false;
+  let startY = 0;
+  let startTopH = 0;
+  splitter.addEventListener('mousedown', e => {
+    dragging = true;
+    startY = e.clientY;
+    // Measure the current top row's actual pixel height (the preview pane's
+    // bounding box reflects the resolved row height regardless of whether
+    // --top-h is currently a px value or a percentage).
+    startTopH = $('preview-pane').getBoundingClientRect().height;
+    splitter.classList.add('dragging');
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const dy = e.clientY - startY;
+    const next = Math.max(120, Math.min(window.innerHeight - 80, startTopH + dy));
+    main.style.setProperty('--top-h', next + 'px');
+    fitScale();
+  });
+  window.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove('dragging');
+    const px = $('preview-pane').getBoundingClientRect().height;
+    if (px > 0) saveLayout({ topH: Math.round(px) });
+  });
+  splitter.addEventListener('dblclick', () => {
+    main.style.removeProperty('--top-h');
+    main.style.setProperty('--top-h', '70%');
+    saveLayout({ topH: 0 }); // 0 = no override → use default 70%
+    fitScale();
+  });
+}
+
+function bindSplitter() {
+  bindNotesSplitter();
+  const splitter = $('splitter');
+  if (!splitter) return; // 3-column layout has no draggable column splitter
+  const main     = $('main');
+  let dragging = false;
+  let startX = 0;
+  let startCol = 0;
+  splitter.addEventListener('mousedown', e => {
+    dragging = true;
+    startX = e.clientX;
+    startCol = main.getBoundingClientRect().right
+             - $('preview-pane').getBoundingClientRect().right;
+    splitter.classList.add('dragging');
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const dx = startX - e.clientX;
+    const next = Math.max(220, Math.min(900, startCol + dx));
+    main.style.setProperty('--right-col', next + 'px');
+    fitScale();
+  });
+  window.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove('dragging');
+    const px = parseInt(getComputedStyle(main).getPropertyValue('--right-col'), 10);
+    if (!Number.isNaN(px)) saveLayout({ rightCol: px });
+  });
+  splitter.addEventListener('dblclick', () => {
+    main.style.setProperty('--right-col', '360px');
+    saveLayout({ rightCol: 360 });
+    fitScale();
+  });
+}
+
+// ─── Notes font size + overflow indicator ────────────────────────────────
+function setNotesFontSize(px) {
+  const np = $('notes-pane');
+  const next = Math.max(10, Math.min(36, px));
+  np.style.setProperty('--notes-fz', next + 'px');
+  const slider = $('notes-fz-slider');
+  if (slider && Number(slider.value) !== next) slider.value = String(next);
+  saveLayout({ notesFz: next });
+  updateNotesOverflow();
+}
+
+function adjustNotesFontSize(delta) {
+  const np = $('notes-pane');
+  const cs = getComputedStyle(np);
+  const cur = parseFloat(cs.getPropertyValue('--notes-fz')) || parseFloat(cs.fontSize) || 16;
+  setNotesFontSize(cur + delta);
+}
+
+function bindNotesSlider() {
+  const slider = $('notes-fz-slider');
+  if (!slider) return;
+  slider.addEventListener('input', () => setNotesFontSize(Number(slider.value)));
+}
+
+function updateNotesOverflow() {
+  const np = $('notes-pane');
+  if (!np) return;
+  const hasMore = np.scrollHeight - np.scrollTop - np.clientHeight > 4;
+  np.classList.toggle('has-more', hasMore);
+}
+
+function bindNotesOverflow() {
+  const np = $('notes-pane');
+  np.addEventListener('scroll', updateNotesOverflow);
+  // Re-evaluate on resize and when content changes (renderCurrent rewrites
+  // innerHTML, so we hook into that path too).
+  window.addEventListener('resize', updateNotesOverflow);
+}
+
+// ─── Slide-picker dropdown ───────────────────────────────────────────────
+let pickerEl = null;
+function openSlidePicker() {
+  closeSlidePicker();
+  if (slideIDs.length === 0) return;
+  pickerEl = document.createElement('div');
+  pickerEl.className = 'slide-picker';
+  for (let i = 0; i < slideIDs.length; i++) {
+    const id = slideIDs[i];
+    const t  = slideTitles[id] || `Slide ${i + 1}`;
+    const item = document.createElement('div');
+    item.className = 'picker-item' + (i === cur ? ' current' : '');
+    item.innerHTML = `<span class="picker-num">${i + 1}.</span>${escHTML(t)}`;
+    item.addEventListener('click', () => {
+      closeSlidePicker();
+      if (canDrive) broadcastGoto(i, 0, false);
+      else { cur = i; stepIndex = 0; renderCurrent(); }
+    });
+    pickerEl.appendChild(item);
+  }
+  document.body.appendChild(pickerEl);
+  const r = $('chip-slide').getBoundingClientRect();
+  pickerEl.style.left = r.left + 'px';
+  pickerEl.style.top  = (r.bottom + 4) + 'px';
+  // Defer to next tick so this same click doesn't immediately close it.
+  setTimeout(() => {
+    document.addEventListener('click', onPickerOutsideClick, { once: true });
+  }, 0);
+}
+
+function closeSlidePicker() {
+  if (!pickerEl) return;
+  pickerEl.remove();
+  pickerEl = null;
+}
+
+function onPickerOutsideClick(e) {
+  if (!pickerEl) return;
+  if (pickerEl.contains(e.target)) {
+    document.addEventListener('click', onPickerOutsideClick, { once: true });
+    return;
+  }
+  closeSlidePicker();
+}
+
+function escHTML(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+// ─── Wake lock (keep laptop awake during the talk) ───────────────────────
+let wakeLock = null;
+async function requestWakeLock() {
+  if (!('wakeLock' in navigator)) return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch {}
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !wakeLock) requestWakeLock();
+});
+
+// ─── Boot ─────────────────────────────────────────────────────────────────
+loadLayout();
+bindSplitter();
+bindNotesOverflow();
+bindNotesSlider();
+$('chip-slide').addEventListener('click', () => {
+  if (pickerEl) closeSlidePicker();
+  else openSlidePicker();
+});
+requestWakeLock();
+init().catch(e => { console.error(e); });
+</script>
+</body>
+</html>

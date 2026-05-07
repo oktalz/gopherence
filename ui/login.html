@@ -72,10 +72,19 @@
 <script>
   const $ = id => document.getElementById(id);
 
+  // Where to send the user after a successful sign-in. Honour ?next=… when
+  // present (so /presenter and /editor each return to themselves), but only
+  // accept same-origin paths to prevent open-redirect via the query.
+  function nextTarget() {
+    const raw = new URLSearchParams(location.search).get('next') || '';
+    if (raw.startsWith('/') && !raw.startsWith('//')) return raw;
+    return '/editor';
+  }
+
   async function boot() {
     const status = await fetch('/api/passcode/status').then(r => r.json());
     if (status.noAdmin) {
-      location.href = '/editor';
+      location.href = nextTarget();
       return;
     }
     if (status.username) $('user').value = status.username;
@@ -107,7 +116,7 @@
         sessionStorage.setItem('slides:authToken', j.token);
         sessionStorage.setItem('slides:authCsrf',  j.csrf);
         sessionStorage.setItem('slides:authUser',  j.username);
-        location.href = '/editor';
+        location.href = nextTarget();
       } else {
         $('err').textContent = await resp.text() || 'Unauthorized';
       }

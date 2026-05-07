@@ -15,6 +15,9 @@ var Print []byte
 //go:embed editor.html
 var Editor []byte
 
+//go:embed presenter.html
+var Presenter []byte
+
 //go:embed login.html
 var Login []byte
 

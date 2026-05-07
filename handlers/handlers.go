@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -142,6 +143,7 @@ type TerminalEvent struct {
 type SlideEvent struct {
 	Index int   `json:"index"`
 	Step  int   `json:"step"`
+	Blank bool  `json:"blank,omitempty"` // audience black-out flag, additive
 	Ts    int64 `json:"ts"`
 }
 
@@ -224,6 +226,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /{$}", d.serveViewer)
 	mux.HandleFunc("GET /view", d.serveViewer)
 	mux.HandleFunc("GET /print", d.servePrint)
+	mux.HandleFunc("GET /presenter", d.pageGate(d.servePresenter))
 	mux.HandleFunc("GET /login", d.serveLogin)
 	// /editor is gated via a "page-load" cookie (slides_page_ok) issued by
 	// /api/passcode/verify. The cookie is intentionally not used as a session
@@ -354,8 +357,8 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 				delete(d.tokens, token)
 				d.authMu.Unlock()
 			}
-			if r.URL.Path == "/editor" {
-				http.Redirect(w, r, "/login", http.StatusSeeOther)
+			if r.URL.Path == "/editor" || r.URL.Path == "/presenter" {
+				redirectToLogin(w, r)
 				return
 			}
 			http.Error(w, "invalid or expired token", http.StatusUnauthorized)
@@ -424,18 +427,33 @@ func (d *deps) pageGate(h http.HandlerFunc) http.HandlerFunc {
 		}
 		c, err := r.Cookie(pageGateCookie)
 		if err != nil || c.Value == "" {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			redirectToLogin(w, r)
 			return
 		}
 		d.pageGateMu.RLock()
 		_, ok := d.pageGateOK[c.Value]
 		d.pageGateMu.RUnlock()
 		if !ok {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			redirectToLogin(w, r)
 			return
 		}
 		h.ServeHTTP(w, r)
 	}
+}
+
+// redirectToLogin sends the user to /login with a `next` query param so the
+// login page can return them to where they were trying to go.
+func redirectToLogin(w http.ResponseWriter, r *http.Request) {
+	next := r.URL.Path
+	if r.URL.RawQuery != "" {
+		next += "?" + r.URL.RawQuery
+	}
+	// Only honour same-origin paths to prevent open-redirect via the query.
+	target := "/login"
+	if strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") {
+		target += "?next=" + url.QueryEscape(next)
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 // pageGateCookie is the cookie name used by pageGate above. Constant so
@@ -661,6 +679,15 @@ func (d *deps) serveEditor(w http.ResponseWriter, _ *http.Request) {
 func (d *deps) serveViewer(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(ui.Viewer)
+}
+
+func (d *deps) servePresenter(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// Match the static-asset cache policy: validate every load. The
+	// presenter is iterated frequently and silent caching here costs more
+	// than it saves.
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(ui.Presenter)
 }
 
 func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
@@ -1851,8 +1878,9 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 // so a presenter driving one tab moves every audience tab in lockstep.
 func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Index int `json:"index"`
-		Step  int `json:"step"`
+		Index int  `json:"index"`
+		Step  int  `json:"step"`
+		Blank bool `json:"blank"`
 	}
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
@@ -1864,7 +1892,7 @@ func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
 	if req.Step < 0 {
 		req.Step = 0
 	}
-	ev := SlideEvent{Index: req.Index, Step: req.Step, Ts: time.Now().UnixMilli()}
+	ev := SlideEvent{Index: req.Index, Step: req.Step, Blank: req.Blank, Ts: time.Now().UnixMilli()}
 	d.lastSlideEvMu.Lock()
 	d.lastSlideEv = &ev
 	d.lastSlideEvMu.Unlock()
@@ -1884,9 +1912,10 @@ func (d *deps) slideCurrentState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, _ := json.Marshal(struct {
-		Slide int `json:"slide"`
-		Step  int `json:"step"`
-	}{Slide: ev.Index, Step: ev.Step})
+		Slide int  `json:"slide"`
+		Step  int  `json:"step"`
+		Blank bool `json:"blank,omitempty"`
+	}{Slide: ev.Index, Step: ev.Step, Blank: ev.Blank})
 	w.Write(b)
 }
 
