@@ -56,19 +56,14 @@
 </head>
 <body>
 <div class="card">
-  <h1 id="title">Unlock Deck</h1>
-  <p id="sub">This deck requires a passcode to access the editor.</p>
-  
+  <h1>Unlock Deck</h1>
+  <p>This deck requires a passcode to access the editor.</p>
+
   <label for="user">Email</label>
   <input type="email" id="user" autocomplete="email" placeholder="you@example.com">
-  
+
   <label for="pass">Passcode</label>
   <input type="password" id="pass" placeholder="••••••••">
-
-  <div id="pass2-row" style="display:none">
-    <label for="pass2">Confirm Passcode</label>
-    <input type="password" id="pass2" placeholder="••••••••">
-  </div>
 
   <button id="btn">Sign In</button>
   <div id="err"></div>
@@ -76,20 +71,12 @@
 
 <script>
   const $ = id => document.getElementById(id);
-  let isSetMode = false;
 
   async function boot() {
     const status = await fetch('/api/passcode/status').then(r => r.json());
     if (status.noAdmin) {
       location.href = '/editor';
       return;
-    }
-    if (!status.set) {
-      isSetMode = true;
-      $('title').textContent = 'Set Passcode';
-      $('sub').textContent = 'No passcode is configured yet. Set one now to protect the editor.';
-      $('pass2-row').style.display = 'block';
-      $('btn').textContent = 'Create Passcode';
     }
     if (status.username) $('user').value = status.username;
     $('user').focus();
@@ -106,22 +93,11 @@
       $('err').textContent = 'Please enter a valid email address.';
       return;
     }
-
-    let url = '/api/passcode/verify';
-    let body = { username, passcode };
-
-    if (isSetMode) {
-      const p2 = $('pass2').value;
-      if (passcode.length < 4) { $('err').textContent = 'Passcode min 4 chars.'; return; }
-      if (passcode !== p2) { $('err').textContent = 'Passcodes do not match.'; return; }
-      url = '/api/passcode/set';
-    }
-
     try {
-      const resp = await fetch(url, {
+      const resp = await fetch('/api/passcode/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ username, passcode }),
       });
       if (resp.ok) {
         const j = await resp.json();
@@ -138,7 +114,7 @@
     }
   };
 
-  [$('user'), $('pass'), $('pass2')].forEach(inp => {
+  [$('user'), $('pass')].forEach(inp => {
     inp.onkeydown = e => { if (e.key === 'Enter') $('btn').click(); };
   });
 

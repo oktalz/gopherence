@@ -8,9 +8,13 @@ import (
 
 // RescaleCanvas changes the deck's canvas to newCanvas and rewrites every
 // slide so element positions, sizes, and px-valued fields scale by the same
-// factors. It is a single logical operation: the deck lock is held for the
-// duration so concurrent writes via PUT /api/deck or PUT /api/slide can't
-// interleave a partial state.
+// factors. It is a single logical operation: globalMu is held exclusively
+// for the duration so concurrent writes via PUT /api/deck or PUT /api/slide
+// (which take globalMu.RLock) can't interleave a partial state.
+//
+// Holding globalMu exclusively also means no other writer can race us, so
+// we don't take any per-slide locks during the rescan — every WriteSlide is
+// blocked at globalMu.RLock() until we're done.
 //
 // The function is idempotent: when newCanvas already equals the current
 // canvas it returns the deck unchanged without touching slides. Returns the
@@ -20,9 +24,8 @@ func (s *Store) RescaleCanvas(newCanvas model.Canvas) (model.Deck, error) {
 		return model.Deck{}, fmt.Errorf("invalid canvas size")
 	}
 
-	deckMu := s.lockFor("@deck")
-	deckMu.Lock()
-	defer deckMu.Unlock()
+	s.globalMu.Lock()
+	defer s.globalMu.Unlock()
 
 	deck, err := s.readDeckUnlocked()
 	if err != nil {
@@ -41,19 +44,14 @@ func (s *Store) RescaleCanvas(newCanvas model.Canvas) (model.Deck, error) {
 		return deck, err
 	}
 	for _, id := range ids {
-		slMu := s.lockFor(id)
-		slMu.Lock()
 		sl, err := s.readSlideUnlocked(id)
 		if err != nil {
-			slMu.Unlock()
 			return deck, fmt.Errorf("read slide %s: %w", id, err)
 		}
 		sl = model.RescaleSlide(sl, oldCanvas, newCanvas)
 		if _, err := s.writeSlideLocked(sl); err != nil {
-			slMu.Unlock()
 			return deck, fmt.Errorf("write slide %s: %w", id, err)
 		}
-		slMu.Unlock()
 	}
 
 	deck.Canvas = newCanvas

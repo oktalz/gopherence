@@ -8,8 +8,9 @@
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
-<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'loose' });</script>
+<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
 <script src="/static/qrcode/qrcode.min.js"></script>
+<script src="/static/chart.js"></script>
 <style>
   /*
    * Strategy: the printer's selected paper wins. We tell the browser to use
@@ -175,7 +176,7 @@
     const theme = node.dataset.mermaidTheme || 'default';
     const id = 'mermaid-p-' + (++seq);
     try {
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'loose', theme });
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme });
       mermaid.render(id, source).then(({ svg }) => {
         host.innerHTML = svg;
         const sv = host.querySelector('svg');
@@ -222,6 +223,15 @@
       host.textContent = 'QR error: ' + (err && err.message || err);
     }
   });
+})();
+
+// Render charts for print. ui/chart.js sizes by node.offsetWidth/Height,
+// which is correct here because each .el-chart is laid out at its FHD
+// pixel size inside the SVG <foreignObject>.
+(function renderCharts() {
+  if (window.Slides && window.Slides.chart) {
+    window.Slides.chart.renderChartsIn(document, null);
+  }
 })();
 
 (function () {

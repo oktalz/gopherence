@@ -32,6 +32,51 @@ const state = {
   activeContainerCell: null, // { tableID, row, col }
 };
 
+// ---------- Font-size helpers ----------
+
+// DEFAULT_THEME_FONT_SIZE mirrors model.DefaultThemeFontSize. Used as the
+// final fallback for plain text/url elements when neither the element nor
+// the deck theme specifies a font size.
+const DEFAULT_THEME_FONT_SIZE = '64px';
+
+// themeFontSize returns the cascade for plain text-like elements:
+// element override > deck theme > built-in default.
+function themeFontSize(elFontSize) {
+  if (elFontSize) return elFontSize;
+  const t = state.deck && state.deck.theme;
+  if (t && t.fontSize) return t.fontSize;
+  return DEFAULT_THEME_FONT_SIZE;
+}
+
+// normalizeFontSize coerces a user-typed value to a CSS length. Bare numbers
+// (e.g. "64", "64.5") become "64px". Values that already carry a CSS unit
+// (px, rem, em, %, vmin, vmax, vh, vw, ch, ex, pt, pc, in, cm, mm) or are
+// blank are returned unchanged. Whitespace is trimmed.
+function normalizeFontSize(s) {
+  if (s == null) return '';
+  s = String(s).trim();
+  if (!s) return '';
+  if (/^[\d.]+$/.test(s)) return s + 'px';
+  return s;
+}
+
+// wireFontSizeInput attaches input + change handlers to a font-size field so
+// the user can type either "64" or "64px" and the persisted value always
+// includes a unit. `setter(normalizedValue)` is called on every input event;
+// the input value is rewritten on blur once the user has stopped typing.
+function wireFontSizeInput(id, setter) {
+  const inp = $(id);
+  if (!inp) return;
+  inp.oninput = () => {
+    setter(normalizeFontSize(inp.value));
+  };
+  inp.onchange = () => {
+    const v = normalizeFontSize(inp.value);
+    if (v !== inp.value) inp.value = v;
+    setter(v);
+  };
+}
+
 // ---------- Container helpers ----------
 
 // findContainer returns the live container element by id, or null. Walks slide
@@ -622,7 +667,7 @@ const api = {
   delSlide:    id       => af('/api/slide?id=' + encodeURIComponent(id), { method: 'DELETE' }),
   duplicate:   id       => af('/api/slide/duplicate?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.json()),
   move:        (id, to) => af('/api/slide/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, to }) }).then(r => r.json()),
-  render:      id       => fetch('/api/slide/render?id=' + encodeURIComponent(id), { method: 'POST' }).then(r => r.text()),
+  render:      id       => fetch('/api/slide/render?id=' + encodeURIComponent(id)).then(r => r.text()),
 };
 
 // ---------- Presence ----------
@@ -1175,6 +1220,9 @@ function renderRail() {
     fitThumb(frame);
     renderMermaidsIn(frame);
     renderQRCodesIn(frame);
+    if (window.Slides && window.Slides.chart) {
+      window.Slides.chart.renderChartsIn(frame, state.deck && state.deck.theme);
+    }
     t.onclick = ev => {
       if (ev.target.closest('button')) return;
       selectSlide(id);
@@ -1402,6 +1450,7 @@ function buildElementNode(el) {
     case 'terminal': fillTerminal(node, el); break;
     case 'mermaid': fillMermaid(node, el); break;
     case 'qrcode': fillQRCode(node, el); break;
+    case 'chart':  fillChart(node, el);   break;
     case 'container': fillContainer(node, el); break;
     case 'table': fillTable(node, el); break;
     default:       node.textContent = '[unknown:' + el.type + ']';
@@ -1465,7 +1514,7 @@ function fillTable(node, el) {
   table.style.height = '100%';
   table.style.borderCollapse = 'collapse';
   table.style.tableLayout = 'fixed';
-  if (c.fontSize) table.style.fontSize = c.fontSize;
+  table.style.fontSize = themeFontSize(c.fontSize);
   if (c.fontFamily) table.style.fontFamily = c.fontFamily;
   if (c.color) table.style.color = c.color;
 
@@ -1802,7 +1851,7 @@ function fillText(node, el) {
   inner.style.width = '100%';
   inner.style.wordWrap = 'break-word';
   inner.style.whiteSpace = 'pre-wrap';
-  if (c.fontSize) inner.style.fontSize = c.fontSize;
+  inner.style.fontSize = themeFontSize(c.fontSize);
   if (c.color) inner.style.color = c.color;
   if (c.fontFamily) inner.style.fontFamily = c.fontFamily;
   if (c.bold) inner.style.fontWeight = '700';
@@ -1955,7 +2004,7 @@ function fillCode(node, el) {
   pre.style.boxSizing = 'border-box';
   pre.style.overflow = 'auto';
   pre.style.fontFamily = c.fontFamily || 'ui-monospace, SFMono-Regular, Menlo, monospace';
-  if (c.fontSize) pre.style.fontSize = c.fontSize;
+  pre.style.fontSize = themeFontSize(c.fontSize);
   const code = document.createElement('code');
   const lang = c.language || 'plaintext';
   code.className = 'language-' + lang;
@@ -2022,7 +2071,7 @@ function renderMermaidInto(host, source, theme) {
   }
   const id = 'mermaid-' + (++mermaidSeq);
   try {
-    mermaid.initialize({ startOnLoad: false, securityLevel: 'loose', theme: theme || 'default' });
+    mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: theme || 'default' });
     mermaid.render(id, source || '').then(({ svg }) => {
       host.innerHTML = svg;
       const sv = host.querySelector('svg');
@@ -2131,6 +2180,38 @@ function fillQRCode(node, el) {
   });
 }
 
+// fillChart renders a chart element by stamping the content JSON onto the
+// node's data-chart attribute and asking ui/chart.js to draw it. Live
+// inspector edits call renderCanvas() which rebuilds the element node from
+// scratch — so each edit gets a fresh SVG without manual diffing.
+function fillChart(node, el) {
+  const c = el.content || {};
+  if (c.style && c.style.background) node.style.background = c.style.background;
+  // Stash the JSON on the node so chart.js can read it from a single place.
+  try {
+    node.setAttribute('data-chart', JSON.stringify(c));
+  } catch (e) {
+    node.setAttribute('data-chart', '{}');
+  }
+  const host = document.createElement('div');
+  host.className = 'el-chart-render';
+  host.style.width = '100%';
+  host.style.height = '100%';
+  host.style.display = 'block';
+  host.style.overflow = 'hidden';
+  host.style.pointerEvents = 'none';
+  node.appendChild(host);
+  // Render after the node lands in the DOM with a real size. renderCanvas
+  // appends the node, then DOM layout flushes synchronously when offsetWidth
+  // is read inside chart.js, so calling immediately is enough.
+  if (window.Slides && window.Slides.chart) {
+    queueMicrotask(() => {
+      try { window.Slides.chart.renderChartNode(node, state.deck && state.deck.theme); }
+      catch (e) { /* swallow — error already shown by chart.js */ }
+    });
+  }
+}
+
 function fillTerminal(node, el) {
   const c = el.content || {};
   const box = document.createElement('div');
@@ -2142,7 +2223,7 @@ function fillTerminal(node, el) {
   box.style.background = c.background || '#1e1e1e';
   box.style.color = c.color || '#f0f0f0';
   box.style.fontFamily = c.fontFamily || 'ui-monospace, SFMono-Regular, Menlo, monospace';
-  box.style.fontSize = c.fontSize || '20px';
+  box.style.fontSize = themeFontSize(c.fontSize);
   box.style.overflow = 'auto';
   box.style.whiteSpace = 'pre-wrap';
   box.style.wordBreak = 'break-all';
@@ -2193,7 +2274,7 @@ function fillURL(node, el) {
     }
   };
 
-  if (c.fontSize) inner.style.fontSize = c.fontSize;
+  inner.style.fontSize = themeFontSize(c.fontSize);
   if (c.color) inner.style.color = c.color;
   if (c.fontFamily) inner.style.fontFamily = c.fontFamily;
   if (c.bold) inner.style.fontWeight = '700';
@@ -2277,7 +2358,7 @@ function inlineMd(s) {
       if (spaces >= 4) { padStr = '72px'; }
       else if (spaces >= 2) { padStr = '48px'; }
       const checked = (m[3].toLowerCase() === 'x') ? ' checked="checked"' : '';
-      htmlOut += `<li style="margin-left:${padStr}; list-style-type:none;"><input type="checkbox" disabled${checked}> ${renderInlineJS(m[4])}</li>`;
+      htmlOut += `<li style="margin-left:${padStr}; list-style-type:none;"><input type="checkbox" disabled${checked} style="width:1em; height:1em; vertical-align:-0.15em; margin-right:0.4em;"> ${renderInlineJS(m[4])}</li>`;
       continue;
     }
 
@@ -2335,8 +2416,8 @@ function renderInlineJS(s) {
 
   s = s.replace(/`(.*?)`/g, '<code>$1</code>');
   s = s.replace(/!\[(.*?)\]\((.*?)\)/g, '<img alt="$1" src="$2" />');
-  s = s.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank">$1</a>');
-  s = s.replace(/<(https?:\/\/.*?)>/g, '<a href="$1" target="_blank">$1</a>');
+  s = s.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  s = s.replace(/<(https?:\/\/.*?)>/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
 
   s = s.replace(/\*\*\*(.*?)\*\*\*/g, '<strong><em>$1</em></strong>');
   s = s.replace(/___(.*?)___/g, '<strong><em>$1</em></strong>');
@@ -3582,12 +3663,11 @@ function wireCellInspector(tableEl, ec) {
     };
   });
 
-  $('cell-fs').oninput = () => {
-    const v = $('cell-fs').value;
+  wireFontSizeInput('cell-fs', v => {
     if (v) cell.fontSize = v; else delete cell.fontSize;
     markDirty();
     renderCanvas();
-  };
+  });
 
   wireColorPicker('cell-col', val => {
     if (val) cell.color = val; else delete cell.color;
@@ -3777,10 +3857,16 @@ function slideInspectorHTML(sl) {
       <div><label>Theme bg</label>${colorPickerHTML('d-theme-bg', d.theme?.background || '#ffffff')}</div>
       <div><label>Theme color</label>${colorPickerHTML('d-theme-col', d.theme?.color || '#222222')}</div>
     </div>
-    <div class="row" style="margin-top:6px"><div style="flex:1">
-      <label>Theme font family</label>
-      ${fontFamilyPickerHTML('d-theme-ff', d.theme?.fontFamily)}
-    </div></div>
+    <div class="grid-2" style="margin-top:6px">
+      <div>
+        <label>Theme font family</label>
+        ${fontFamilyPickerHTML('d-theme-ff', d.theme?.fontFamily)}
+      </div>
+      <div>
+        <label>Default font size</label>
+        <input type="text" id="d-theme-fs" value="${escAttr(d.theme?.fontSize || '')}" placeholder="64px">
+      </div>
+    </div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Code Theme (Syntax)</label>
       <select id="d-theme-code">
@@ -3895,6 +3981,14 @@ function wireSlideInspector(sl) {
   wireFontFamilyPicker('d-theme-ff', val => {
     d.theme = d.theme || {}; d.theme.fontFamily = val; markDirty(); renderCanvas();
   });
+  $('d-theme-fs').oninput = () => {
+    const raw = $('d-theme-fs').value;
+    const v = normalizeFontSize(raw);
+    d.theme = d.theme || {};
+    if (v) d.theme.fontSize = v; else delete d.theme.fontSize;
+    if (v && v !== raw) $('d-theme-fs').value = v;
+    markDirty(); renderCanvas();
+  };
   $('d-theme-code').onchange = () => {
     d.theme = d.theme || {}; d.theme.codeTheme = $('d-theme-code').value;
     const themeLink = document.getElementById('prism-theme-link');
@@ -4328,7 +4422,7 @@ function contentEditorHTML(el) {
         <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '', 'Default (Theme)', 'code-bg-options')}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 16px"></div>
+        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="64px"></div>
         <div style="grid-column: 1 / -1"><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
       </div>
       <div style="margin-top:6px">
@@ -4448,11 +4542,11 @@ function contentEditorHTML(el) {
         <button data-v="right"  ${(!c.runButtonH || c.runButtonH === 'right') ? 'class=active' : ''}>Right</button>
       </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Run font size</label><input type="text" id="c-runfs" value="${escAttr(c.runFontSize || '')}" placeholder="14px"></div>
+        <div><label>Run font size</label><input type="text" id="c-runfs" value="${escAttr(c.runFontSize || '')}" placeholder="14px (button)"></div>
         <div><label>Run font family</label>${fontFamilyPickerHTML('c-runff', c.runFontFamily)}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="20px"></div>
+        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="64px"></div>
         <div><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
@@ -4467,6 +4561,188 @@ function contentEditorHTML(el) {
       <div style="margin-top:8px"><button id="c-run" style="width:100%;background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:6px;border-radius:3px;cursor:pointer">▶ Test run</button></div>
       <pre id="c-run-out" style="margin-top:6px;max-height:200px;overflow:auto;background:#111;color:#ddd;padding:8px;border-radius:3px;font-size:12px;display:none;white-space:pre-wrap;"></pre>
     `;
+    case 'chart': {
+      const chartType = c.type || 'bar';
+      const isScatter = chartType === 'scatter';
+      const isPieish = chartType === 'pie' || chartType === 'doughnut';
+      const cats = Array.isArray(c.categories) ? c.categories : [];
+      const series = Array.isArray(c.series) ? c.series : [];
+      const yAxis = c.yAxis || {};
+      const xAxis = c.xAxis || {};
+      const legend = c.legend || {};
+      const style = c.style || {};
+
+      // Build the data panel — categorical (values) or scatter (points).
+      let dataPanel = '';
+      if (isScatter) {
+        // One picker per series: header has the series name; below it a
+        // small two-column table of (X, Y) points.
+        let blocks = '';
+        for (let s = 0; s < series.length; s++) {
+          const seriesName = (series[s] && series[s].name) || ('Series ' + (s + 1));
+          const points = (series[s] && Array.isArray(series[s].points)) ? series[s].points : [];
+          let pointRows = '';
+          for (let p = 0; p < points.length; p++) {
+            const pt = points[p] || {};
+            pointRows += `<tr>`
+              + `<td><input type="number" step="any" data-pt-ser="${s}" data-pt-idx="${p}" data-pt-axis="x" value="${(pt.x === undefined || pt.x === null || Number.isNaN(pt.x)) ? '' : pt.x}" style="width:100%;box-sizing:border-box;padding:2px"></td>`
+              + `<td><input type="number" step="any" data-pt-ser="${s}" data-pt-idx="${p}" data-pt-axis="y" value="${(pt.y === undefined || pt.y === null || Number.isNaN(pt.y)) ? '' : pt.y}" style="width:100%;box-sizing:border-box;padding:2px"></td>`
+              + `<td style="width:24px;text-align:center"><button data-pt-del-ser="${s}" data-pt-del-idx="${p}" title="Delete point" style="padding:0 4px">×</button></td>`
+              + `</tr>`;
+          }
+          blocks += `
+          <div style="margin-top:6px;border:1px solid #333;border-radius:3px;padding:4px">
+            <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
+              <input type="text" data-ser-name-idx="${s}" value="${escAttr(seriesName)}" style="flex:1;padding:2px;font-weight:600">
+              <button data-pt-add-ser="${s}" title="Add point">+ Point</button>
+            </div>
+            <table style="width:100%;border-collapse:collapse;font-size:12px">
+              <thead><tr><th style="text-align:left;font-size:11px;color:#888;padding:2px 4px">X</th><th style="text-align:left;font-size:11px;color:#888;padding:2px 4px">Y</th><th></th></tr></thead>
+              <tbody>${pointRows}</tbody>
+            </table>
+          </div>`;
+        }
+        dataPanel = `
+        <h3 style="margin-top:10px">Data (X, Y points)</h3>
+        <div class="muted" style="font-size:11px;margin-bottom:4px">
+          Each series holds its own list of (X, Y) points.
+        </div>
+        ${blocks}
+        <div class="btn-group" style="margin-top:6px;flex-wrap:wrap">
+          <button id="c-chart-add-series">+ Series</button>
+          <button id="c-chart-del-series">− Series</button>
+        </div>`;
+      } else {
+        // Categorical: spreadsheet of categories (rows) × series (columns).
+        const colCount = series.length;
+        let dataRows = '';
+        for (let r = 0; r < cats.length; r++) {
+          let cells = `<td><input type="text" data-cat-idx="${r}" value="${escAttr(cats[r] || '')}" style="width:100%;box-sizing:border-box;padding:2px"></td>`;
+          for (let s = 0; s < colCount; s++) {
+            const v = series[s] && Array.isArray(series[s].values) ? series[s].values[r] : '';
+            cells += `<td><input type="number" step="any" data-ser-idx="${s}" data-row-idx="${r}" value="${(v === null || v === undefined || Number.isNaN(v)) ? '' : v}" style="width:100%;box-sizing:border-box;padding:2px"></td>`;
+          }
+          dataRows += `<tr>${cells}</tr>`;
+        }
+        let headerCells = `<th style="text-align:left;padding:2px 4px;font-size:11px;color:#888">Category</th>`;
+        for (let s = 0; s < colCount; s++) {
+          headerCells += `<th style="padding:2px 4px;font-size:11px;color:#888"><input type="text" data-ser-name-idx="${s}" value="${escAttr(series[s] && series[s].name || ('Series ' + (s + 1)))}" style="width:100%;box-sizing:border-box;padding:2px;font-weight:600"></th>`;
+        }
+        const seriesBtns = isPieish
+          ? `<button id="c-chart-add-row">+ Slice</button><button id="c-chart-del-row">− Slice</button>`
+          : `<button id="c-chart-add-row">+ Row</button><button id="c-chart-del-row">− Row</button><button id="c-chart-add-series">+ Series</button><button id="c-chart-del-series">− Series</button>`;
+        dataPanel = `
+        <h3 style="margin-top:10px">Data</h3>
+        <div class="muted" style="font-size:11px;margin-bottom:4px">
+          ${isPieish ? 'Each row is one slice. Pie / doughnut use the first series only.' : 'First column = X axis category. Other columns = series values.'}
+        </div>
+        <div style="overflow:auto;max-height:280px;border:1px solid #333;border-radius:3px">
+          <table id="c-chart-data" style="width:100%;border-collapse:collapse;font-size:12px">
+            <thead><tr>${headerCells}</tr></thead>
+            <tbody>${dataRows}</tbody>
+          </table>
+        </div>
+        <div class="btn-group" style="margin-top:6px;flex-wrap:wrap">
+          ${seriesBtns}
+          <button id="c-chart-paste-csv">Paste CSV…</button>
+        </div>`;
+      }
+      return `
+      <div class="grid-2">
+        <div>
+          <label>Type</label>
+          <select id="c-chart-type">
+            <option value="bar"      ${chartType === 'bar' ? 'selected' : ''}>Bar</option>
+            <option value="line"     ${chartType === 'line' ? 'selected' : ''}>Line</option>
+            <option value="area"     ${chartType === 'area' ? 'selected' : ''}>Area</option>
+            <option value="pie"      ${chartType === 'pie' ? 'selected' : ''}>Pie</option>
+            <option value="doughnut" ${chartType === 'doughnut' ? 'selected' : ''}>Doughnut</option>
+            <option value="scatter"  ${chartType === 'scatter' ? 'selected' : ''}>Scatter</option>
+          </select>
+        </div>
+        <div></div>
+      </div>
+      <label style="margin-top:6px">Title</label>
+      <input type="text" id="c-chart-title" value="${escAttr(c.title || '')}">
+      <label style="margin-top:6px">Subtitle</label>
+      <input type="text" id="c-chart-subtitle" value="${escAttr(c.subtitle || '')}">
+
+      ${dataPanel}
+
+      <h3 style="margin-top:10px">Axes</h3>
+      <div class="grid-2">
+        <div>
+          <label>X label</label>
+          <input type="text" id="c-chart-xlabel" value="${escAttr(xAxis.label || '')}">
+        </div>
+        <div>
+          <label>Y label</label>
+          <input type="text" id="c-chart-ylabel" value="${escAttr(yAxis.label || '')}">
+        </div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label style="display:flex;align-items:center;gap:6px">
+            <input type="checkbox" id="c-chart-xgrid" ${xAxis.grid ? 'checked' : ''}> X grid
+          </label>
+        </div>
+        <div>
+          <label style="display:flex;align-items:center;gap:6px">
+            <input type="checkbox" id="c-chart-ygrid" ${yAxis.grid ? 'checked' : ''}> Y grid
+          </label>
+        </div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Y format</label>
+          <select id="c-chart-yfmt">
+            <option value=""  ${!yAxis.format ? 'selected' : ''}>none</option>
+            <option value="%" ${yAxis.format === '%' ? 'selected' : ''}>percent (×100)</option>
+            <option value="$" ${yAxis.format === '$' ? 'selected' : ''}>$ currency</option>
+            <option value="k" ${yAxis.format === 'k' ? 'selected' : ''}>k / M suffix</option>
+            <option value="M" ${yAxis.format === 'M' ? 'selected' : ''}>M / B suffix</option>
+          </select>
+        </div>
+        <div></div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Y min</label>
+          <input type="number" step="any" id="c-chart-ymin" value="${yAxis.min === null || yAxis.min === undefined ? '' : yAxis.min}" placeholder="auto">
+        </div>
+        <div>
+          <label>Y max</label>
+          <input type="number" step="any" id="c-chart-ymax" value="${yAxis.max === null || yAxis.max === undefined ? '' : yAxis.max}" placeholder="auto">
+        </div>
+      </div>
+
+      <h3 style="margin-top:10px">Legend</h3>
+      <div class="grid-2">
+        <div>
+          <label style="display:flex;align-items:center;gap:6px">
+            <input type="checkbox" id="c-chart-legend-show" ${legend.show ? 'checked' : ''}> Show legend
+          </label>
+        </div>
+        <div>
+          <label>Position</label>
+          <select id="c-chart-legend-pos">
+            <option value="bottom" ${(!legend.position || legend.position === 'bottom') ? 'selected' : ''}>bottom</option>
+            <option value="top"    ${legend.position === 'top' ? 'selected' : ''}>top</option>
+          </select>
+        </div>
+      </div>
+
+      <h3 style="margin-top:10px">Style</h3>
+      <div class="grid-2">
+        <div><label>Background</label>${colorPickerHTML('c-chart-bg', style.background || '', 'transparent')}</div>
+        <div><label>Text color</label>${colorPickerHTML('c-chart-fg', style.color || '', 'theme')}</div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Font size</label><input type="text" id="c-chart-fs" value="${escAttr(style.fontSize || '')}" placeholder="auto"></div>
+        <div></div>
+      </div>
+      `;
+    }
     case 'table': {
       const rows = Array.isArray(c.rows) ? c.rows : [];
       const cols = Array.isArray(c.columns) ? c.columns : [];
@@ -4497,7 +4773,7 @@ function contentEditorHTML(el) {
       </div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Cell padding</label><input type="number" id="c-tbl-pad" min="0" value="${pad}"></div>
-        <div><label>Font size</label><input type="text" id="c-tbl-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 32px"></div>
+        <div><label>Font size</label><input type="text" id="c-tbl-fs" value="${escAttr(c.fontSize || '')}" placeholder="64px"></div>
       </div>
       <div style="margin-top:6px">
         <label>Font family</label>
@@ -5346,7 +5622,7 @@ function wireElementInspector(el) {
     case 'text':
       $('c-md').oninput = () => { el.content.markdown = $('c-md').value; markDirty(); renderCanvas(); };
       $('c-plain').onchange = () => { el.content.isPlaintext = $('c-plain').checked; markDirty(); renderCanvas(); };
-      $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
+      wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
@@ -5449,7 +5725,7 @@ function wireElementInspector(el) {
       $('c-name').oninput = () => { el.content.name = $('c-name').value; markDirty(); };
       $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderCanvas(); };
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
-      $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
+      wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-edit').onchange = () => { el.content.editable = $('c-edit').checked; markDirty(); renderCanvas(); };
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
@@ -5511,7 +5787,7 @@ function wireElementInspector(el) {
     case 'url':
       $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvas(); };
       $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvas(); };
-      $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
+      wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
@@ -5527,9 +5803,9 @@ function wireElementInspector(el) {
       $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
         el.content.runButtonH = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
       });
-      $('c-runfs').oninput = () => { el.content.runFontSize = $('c-runfs').value; markDirty(); renderCanvas(); };
+      wireFontSizeInput('c-runfs', v => { el.content.runFontSize = v; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-runff', val => { el.content.runFontFamily = val; markDirty(); renderCanvas(); });
-      $('c-fs').oninput = () => { el.content.fontSize = $('c-fs').value; markDirty(); renderCanvas(); };
+      wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
@@ -5559,6 +5835,248 @@ function wireElementInspector(el) {
         });
       };
       break;
+    case 'chart': {
+      const c = el.content;
+      c.categories = Array.isArray(c.categories) ? c.categories : [];
+      c.series = Array.isArray(c.series) ? c.series : [];
+      c.yAxis = c.yAxis || {};
+      c.xAxis = c.xAxis || {};
+      c.legend = c.legend || {};
+      c.style = c.style || {};
+      const isScatter = c.type === 'scatter';
+      const isPieish = c.type === 'pie' || c.type === 'doughnut';
+
+      function ensureSeriesShape() {
+        if (isScatter) {
+          // Scatter: each series carries its own points list. Normalize.
+          c.series.forEach(s => {
+            if (!Array.isArray(s.points)) s.points = [];
+            // Drop any leftover values when in scatter mode.
+            delete s.values;
+          });
+        } else {
+          // Categorical: pad/truncate values to category length, drop points.
+          c.series.forEach(s => {
+            if (!Array.isArray(s.values)) s.values = [];
+            while (s.values.length < c.categories.length) s.values.push(0);
+            s.values.length = c.categories.length;
+            delete s.points;
+          });
+        }
+      }
+      function refresh() {
+        ensureSeriesShape();
+        markDirty();
+        renderCanvas();
+        renderInspector();
+      }
+      // Type change: convert data shape to match the new chart type so the
+      // validator doesn't reject the slide on save.
+      const onTypeChange = () => {
+        const next = $('c-chart-type').value;
+        const wasScatter = c.type === 'scatter';
+        const goingScatter = next === 'scatter';
+        c.type = next;
+        if (goingScatter && !wasScatter) {
+          // Convert categorical data to a single scatter series with X = index.
+          const points = [];
+          for (let i = 0; i < c.categories.length; i++) {
+            const v = c.series[0] && c.series[0].values ? c.series[0].values[i] : 0;
+            points.push({ x: i, y: typeof v === 'number' && isFinite(v) ? v : 0 });
+          }
+          c.series = [{ name: (c.series[0] && c.series[0].name) || 'Series 1', points }];
+        } else if (!goingScatter && wasScatter) {
+          // Convert scatter back to categorical: synthesize categories.
+          const pts = (c.series[0] && c.series[0].points) || [];
+          c.categories = pts.map((_, i) => 'P' + (i + 1));
+          c.series = [{ name: (c.series[0] && c.series[0].name) || 'Series 1',
+                        values: pts.map(p => typeof p.y === 'number' && isFinite(p.y) ? p.y : 0) }];
+        }
+        // Pie / doughnut take exactly one series. Trim and clamp negatives.
+        if ((next === 'pie' || next === 'doughnut') && c.series.length > 1) {
+          c.series = [c.series[0]];
+        }
+        if (next === 'pie' || next === 'doughnut') {
+          const s0 = c.series[0];
+          if (s0 && Array.isArray(s0.values)) {
+            s0.values = s0.values.map(v => typeof v === 'number' && isFinite(v) ? Math.max(0, v) : 0);
+          }
+        }
+        refresh();
+      };
+      $('c-chart-type').onchange = onTypeChange;
+      $('c-chart-title').oninput = () => { c.title = $('c-chart-title').value; markDirty(); renderCanvas(); };
+      $('c-chart-subtitle').oninput = () => { c.subtitle = $('c-chart-subtitle').value; markDirty(); renderCanvas(); };
+
+      // Series-name inputs are common to both modes.
+      document.querySelectorAll('input[data-ser-name-idx]').forEach(inp => {
+        inp.oninput = () => {
+          const s = parseInt(inp.getAttribute('data-ser-name-idx'), 10);
+          if (c.series[s]) c.series[s].name = inp.value;
+          markDirty(); renderCanvas();
+        };
+      });
+
+      if (isScatter) {
+        // Per-point inputs.
+        document.querySelectorAll('input[data-pt-ser]').forEach(inp => {
+          inp.oninput = () => {
+            const s = parseInt(inp.getAttribute('data-pt-ser'), 10);
+            const p = parseInt(inp.getAttribute('data-pt-idx'), 10);
+            const axis = inp.getAttribute('data-pt-axis');
+            const v = parseFloat(inp.value);
+            if (!c.series[s]) return;
+            if (!Array.isArray(c.series[s].points)) c.series[s].points = [];
+            if (!c.series[s].points[p]) c.series[s].points[p] = { x: 0, y: 0 };
+            c.series[s].points[p][axis] = isNaN(v) ? 0 : v;
+            markDirty(); renderCanvas();
+          };
+        });
+        // Add point per series.
+        document.querySelectorAll('button[data-pt-add-ser]').forEach(btn => {
+          btn.onclick = () => {
+            const s = parseInt(btn.getAttribute('data-pt-add-ser'), 10);
+            if (!c.series[s]) return;
+            if (!Array.isArray(c.series[s].points)) c.series[s].points = [];
+            const last = c.series[s].points[c.series[s].points.length - 1];
+            const newX = last && typeof last.x === 'number' ? last.x + 1 : c.series[s].points.length;
+            c.series[s].points.push({ x: newX, y: 0 });
+            refresh();
+          };
+        });
+        // Delete point.
+        document.querySelectorAll('button[data-pt-del-ser]').forEach(btn => {
+          btn.onclick = () => {
+            const s = parseInt(btn.getAttribute('data-pt-del-ser'), 10);
+            const p = parseInt(btn.getAttribute('data-pt-del-idx'), 10);
+            if (c.series[s] && Array.isArray(c.series[s].points)) {
+              c.series[s].points.splice(p, 1);
+              refresh();
+            }
+          };
+        });
+        // +/- series for scatter.
+        const addSer = $('c-chart-add-series');
+        const delSer = $('c-chart-del-series');
+        if (addSer) addSer.onclick = () => {
+          c.series.push({ name: 'Series ' + (c.series.length + 1), points: [{ x: 0, y: 0 }] });
+          refresh();
+        };
+        if (delSer) delSer.onclick = () => {
+          if (c.series.length <= 1) return;
+          c.series.pop();
+          refresh();
+        };
+      } else {
+        // Categorical data table.
+        const tbl = $('c-chart-data');
+        if (tbl) {
+          tbl.querySelectorAll('input[data-cat-idx]').forEach(inp => {
+            inp.oninput = () => {
+              const i = parseInt(inp.getAttribute('data-cat-idx'), 10);
+              c.categories[i] = inp.value;
+              markDirty(); renderCanvas();
+            };
+          });
+          tbl.querySelectorAll('input[data-ser-idx][data-row-idx]').forEach(inp => {
+            inp.oninput = () => {
+              const s = parseInt(inp.getAttribute('data-ser-idx'), 10);
+              const r = parseInt(inp.getAttribute('data-row-idx'), 10);
+              const v = parseFloat(inp.value);
+              if (!c.series[s].values) c.series[s].values = [];
+              c.series[s].values[r] = isNaN(v) ? 0 : v;
+              markDirty(); renderCanvas();
+            };
+          });
+        }
+        const addRow = $('c-chart-add-row');
+        const delRow = $('c-chart-del-row');
+        const addSer = $('c-chart-add-series');
+        const delSer = $('c-chart-del-series');
+        const pasteCSV = $('c-chart-paste-csv');
+        if (addRow) addRow.onclick = () => {
+          const labelPrefix = isPieish ? 'Slice' : 'Row';
+          c.categories.push(labelPrefix + ' ' + (c.categories.length + 1));
+          c.series.forEach(s => { (s.values = s.values || []).push(0); });
+          refresh();
+        };
+        if (delRow) delRow.onclick = () => {
+          if (c.categories.length <= 1) return;
+          c.categories.pop();
+          c.series.forEach(s => { if (Array.isArray(s.values)) s.values.pop(); });
+          refresh();
+        };
+        if (addSer) addSer.onclick = () => {
+          const n = c.series.length + 1;
+          c.series.push({ name: 'Series ' + n, values: c.categories.map(() => 0) });
+          refresh();
+        };
+        if (delSer) delSer.onclick = () => {
+          if (c.series.length <= 1) return;
+          c.series.pop();
+          refresh();
+        };
+        if (pasteCSV) pasteCSV.onclick = async () => {
+          let text = '';
+          try { text = await navigator.clipboard.readText(); }
+          catch (e) {
+            text = window.prompt('Paste CSV here (commas or tabs as separators, newlines between rows):') || '';
+          }
+          text = text.trim();
+          if (!text) return;
+          const sep = text.indexOf('\t') >= 0 ? '\t' : ',';
+          const rows = text.split(/\r?\n/).map(r => r.split(sep));
+          if (!rows.length) return;
+          const firstHasText = rows[0].slice(1).some(v => v && isNaN(parseFloat(v)));
+          let header = null;
+          let body = rows;
+          if (firstHasText) { header = rows[0]; body = rows.slice(1); }
+          c.categories = [];
+          c.series = [];
+          const seriesCount = Math.max(0, (body[0] ? body[0].length - 1 : 0));
+          for (let s = 0; s < seriesCount; s++) {
+            c.series.push({ name: header ? (header[s + 1] || ('Series ' + (s + 1))) : ('Series ' + (s + 1)), values: [] });
+          }
+          for (const row of body) {
+            if (!row.length) continue;
+            c.categories.push(row[0] || '');
+            for (let s = 0; s < seriesCount; s++) {
+              const v = parseFloat(row[s + 1]);
+              c.series[s].values.push(isNaN(v) ? 0 : v);
+            }
+          }
+          refresh();
+        };
+      }
+
+      // Axes
+      $('c-chart-xlabel').oninput = () => { c.xAxis.label = $('c-chart-xlabel').value; markDirty(); renderCanvas(); };
+      $('c-chart-ylabel').oninput = () => { c.yAxis.label = $('c-chart-ylabel').value; markDirty(); renderCanvas(); };
+      $('c-chart-xgrid').onchange = () => { c.xAxis.grid = $('c-chart-xgrid').checked; markDirty(); renderCanvas(); };
+      $('c-chart-ygrid').onchange = () => { c.yAxis.grid = $('c-chart-ygrid').checked; markDirty(); renderCanvas(); };
+      $('c-chart-yfmt').onchange = () => {
+        const v = $('c-chart-yfmt').value;
+        if (v === '') delete c.yAxis.format; else c.yAxis.format = v;
+        markDirty(); renderCanvas();
+      };
+      const setNumOrUndef = (key, val) => {
+        const f = parseFloat(val);
+        if (val === '' || isNaN(f)) delete c.yAxis[key];
+        else c.yAxis[key] = f;
+      };
+      $('c-chart-ymin').oninput = () => { setNumOrUndef('min', $('c-chart-ymin').value); markDirty(); renderCanvas(); };
+      $('c-chart-ymax').oninput = () => { setNumOrUndef('max', $('c-chart-ymax').value); markDirty(); renderCanvas(); };
+
+      // Legend
+      $('c-chart-legend-show').onchange = () => { c.legend.show = $('c-chart-legend-show').checked; markDirty(); renderCanvas(); };
+      $('c-chart-legend-pos').onchange = () => { c.legend.position = $('c-chart-legend-pos').value; markDirty(); renderCanvas(); };
+
+      // Style
+      wireColorPicker('c-chart-bg', val => { c.style.background = val; markDirty(); renderCanvas(); });
+      wireColorPicker('c-chart-fg', val => { c.style.color = val; markDirty(); renderCanvas(); });
+      wireFontSizeInput('c-chart-fs', v => { c.style.fontSize = v; markDirty(); renderCanvas(); });
+      break;
+    }
     case 'table': {
       const c = el.content;
       c.rows = Array.isArray(c.rows) ? c.rows : [];
@@ -5621,7 +6139,7 @@ function wireElementInspector(el) {
         c.cellPadding = Number.isFinite(v) && v >= 0 ? v : 0;
         markDirty(); renderCanvas();
       };
-      $('c-tbl-fs').oninput = () => { c.fontSize = $('c-tbl-fs').value; markDirty(); renderCanvas(); };
+      wireFontSizeInput('c-tbl-fs', v => { c.fontSize = v; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-tbl-ff', val => { c.fontFamily = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-tbl-col', val => { c.color = val; markDirty(); renderCanvas(); });
 
@@ -5712,6 +6230,7 @@ function wireElementInspector(el) {
   }
 }
 
+
 // ---------- Add element ----------
 
 function addElement(type) {
@@ -5755,6 +6274,7 @@ function addElement(type) {
   if (type === 'container') { w = 800; h = 600; }
   if (type === 'video' || type === 'gif') { w = 960; h = 540; } // 16:9
   if (type === 'audio') { w = 600; h = 80; }                    // skinny control bar
+  if (type === 'chart')   { w = 900; h = 600; }                 // give axes room
   if (w > frameW) w = Math.max(40, Math.floor(frameW * 0.8));
   if (h > frameH) h = Math.max(40, Math.floor(frameH * 0.8));
   const maxZ = owner.reduce((m, e) => Math.max(m, e.z || 0), 0);
@@ -5777,7 +6297,7 @@ function addElement(type) {
 
 function defaultContent(type) {
   switch (type) {
-    case 'text':  return { markdown: 'Text', fontSize: '64px', color: '#222' };
+    case 'text':  return { markdown: 'Text', color: '#222' };
     case 'image': return { src: '', fit: 'contain' };
     case 'gif':   return { src: '', fit: 'contain' };
     case 'video': return { src: '', fit: 'contain', controls: true };
@@ -5785,14 +6305,13 @@ function defaultContent(type) {
     case 'shape': return { shape: 'rect', fill: '#3366ff', radius: 16 };
     case 'code':  return { language: 'go', source: 'fmt.Println("hello")' };
     case 'embed': return { html: '<h1 style="font-family:sans-serif">Embed</h1>' };
-    case 'url':   return { url: 'https://', text: 'Click here', fontSize: '64px', color: '#0066cc' };
+    case 'url':   return { url: 'https://', text: 'Click here', color: '#0066cc' };
     case 'terminal': return {
       command: 'echo hello && date',
       cwd: '',
       autoRun: false,
       runButtonH: 'right',
       prompt: '$ ',
-      fontSize: '20px',
       background: '#1e1e1e',
       color: '#f0f0f0',
     };
@@ -5820,9 +6339,18 @@ function defaultContent(type) {
       columns: [{ width: null }, { width: null }],
       headerRow: true,
       cellPadding: 8,
-      fontSize: '32px',
       color: '#222',
       border: { color: '#cccccc', width: 0 },
+    };
+    case 'chart': return {
+      type: 'bar',
+      title: '',
+      categories: ['Q1', 'Q2', 'Q3', 'Q4'],
+      series: [
+        { name: 'Revenue', values: [120, 150, 180, 210] },
+      ],
+      yAxis: { grid: true },
+      legend: { show: false, position: 'bottom' },
     };
   }
   return {};

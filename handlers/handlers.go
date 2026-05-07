@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -93,11 +94,21 @@ type deps struct {
 
 	presSubMu sync.Mutex
 	presSubs  map[chan PresenceEvent]struct{}
+
+	// Per-IP rate limiter for POST /api/passcode/verify. In-memory only.
+	verifyRL *rateLimiter
 }
 
 type authToken struct {
 	username string
 	expires  time.Time
+	// csrf is a per-session double-submit token. It's set as the non-HttpOnly
+	// `slides_csrf` cookie at issue time and must be echoed back in the
+	// `X-CSRF-Token` header on every state-changing request. SameSite=Strict
+	// already blocks most cross-origin POSTs from carrying our session cookie;
+	// the CSRF token is the second line of defence (e.g. against a same-site
+	// embedded subdomain or a misconfigured proxy that strips SameSite).
+	csrf string
 }
 
 type TerminalLine struct {
@@ -136,6 +147,49 @@ type DeckEvent struct {
 	Ts      int64  `json:"ts"`
 }
 
+// SecurityHeaders is the per-response middleware that emits the baseline
+// security headers and a Content-Security-Policy. The server wraps the mux
+// with this so every handler in the package gets the same guarantees
+// without each one having to remember.
+//
+// CSP design notes:
+//   - 'unsafe-inline' is required for script-src and style-src because the
+//     editor/viewer/print pages contain inline <script> blocks (mermaid init,
+//     bootstrap glue) and the slide renderer emits inline `style=`
+//     attributes for every absolutely-positioned element. Tightening this
+//     to nonces is a future-work item — for now CSP still blocks the much
+//     larger problem (cross-origin script injection, mixed-content fetch,
+//     clickjacking via iframe).
+//   - img-src/media-src allow https: so Gravatar avatars and remote video/
+//     audio assets keep working. data: and blob: cover canvas/image exports.
+//   - frame-ancestors 'self' replaces X-Frame-Options for clickjacking
+//     defense; X-Frame-Options is still emitted as a fallback for old UAs.
+//   - object-src 'none' kills <object>/<embed> entirely (the slide "embed"
+//     element uses an <iframe srcdoc> which CSP scopes via frame-src).
+const cspPolicy = "default-src 'self'; " +
+	"script-src 'self' 'unsafe-inline'; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob: https:; " +
+	"font-src 'self' data:; " +
+	"media-src 'self' https:; " +
+	"connect-src 'self'; " +
+	"frame-src 'self'; " +
+	"object-src 'none'; " +
+	"base-uri 'self'; " +
+	"form-action 'self'; " +
+	"frame-ancestors 'self'"
+
+func SecurityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := w.Header()
+		hdr.Set("X-Content-Type-Options", "nosniff")
+		hdr.Set("X-Frame-Options", "SAMEORIGIN")
+		hdr.Set("Referrer-Policy", "no-referrer")
+		hdr.Set("Content-Security-Policy", cspPolicy)
+		h.ServeHTTP(w, r)
+	})
+}
+
 func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &deps{
@@ -149,6 +203,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		subscribers:    map[chan TerminalEvent]struct{}{},
 		slideSubs:      map[chan SlideEvent]struct{}{},
 		deckSubs:       map[chan DeckEvent]struct{}{},
+		verifyRL:       newRateLimiter(),
 	}
 	d.initPresence()
 
@@ -168,15 +223,16 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 
 	// Auth surface (unauthenticated by design)
 	mux.HandleFunc("GET /api/passcode/status", d.passcodeStatus)
-	mux.HandleFunc("POST /api/passcode/set", d.passcodeSet)
 	mux.HandleFunc("POST /api/passcode/verify", d.passcodeVerify)
 	mux.HandleFunc("GET /api/me", d.me)
 
-	// Read-only / public endpoints
+	// Read-only / public endpoints. Everything in this block is GET (or SSE
+	// stream) because viewers must reach it without a session. Anything that
+	// changes server state lives below in the gated block.
 	mux.HandleFunc("GET /api/deck", d.getDeck)
 	mux.HandleFunc("GET /api/slides", d.listSlides)
 	mux.HandleFunc("GET /api/slide", d.getSlide)
-	mux.HandleFunc("POST /api/slide/render", d.renderSlide)
+	mux.HandleFunc("GET /api/slide/render", d.renderSlide)
 	mux.HandleFunc("GET /api/assets", d.listAssets)
 	mux.HandleFunc("GET /api/asset/refs", d.countAssetRefs)
 	mux.HandleFunc("GET /api/file", d.readFile)
@@ -237,11 +293,18 @@ func (d *deps) Shutdown() {
 		delete(d.presSubs, ch)
 	}
 	d.presSubMu.Unlock()
+	if d.verifyRL != nil {
+		d.verifyRL.shutdown()
+	}
 }
 
 // auth wraps a handler so it requires a valid bearer token issued by
-// /api/passcode/verify. Returns 401 when no passcode has been set yet (the
-// client should pop the "create passcode" dialog) or when the token is bad.
+// /api/passcode/verify. Returns 401 when the token is missing or expired
+// (and redirects /editor to /login so the user can sign in).
+//
+// The server bootstraps a passcode at startup if the deck doesn't have
+// one (see ensurePasscode in server/server.go), so the "passcode not yet
+// configured" state never reaches this middleware.
 //
 // When the server was started with --no-admin, this middleware is a no-op
 // and just forwards every request.
@@ -250,19 +313,6 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 		if d.noAdmin {
 			h.ServeHTTP(w, r)
 			return
-		}
-		_, set, err := d.st.ReadPasscode()
-		if err != nil {
-			httpErr(w, err)
-			return
-		}
-		if !set {
-			// Even if not set, redirect /editor to /login so the user can
-			// perform the initial "set passcode" flow there.
-			if r.URL.Path == "/editor" {
-				http.Redirect(w, r, "/login", http.StatusSeeOther)
-				return
-			}
 		}
 		token := ""
 		hdr := r.Header.Get("Authorization")
@@ -298,8 +348,29 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "invalid or expired token", http.StatusUnauthorized)
 			return
 		}
+		// CSRF double-submit check for mutating methods. GETs (HTML pages and
+		// read APIs) are exempt — they have no side effects. The token is
+		// bound 1:1 to the bearer session, so leaking the cookie alone is not
+		// enough to forge requests from another origin.
+		if csrfRequiredFor(r.Method) {
+			supplied := r.Header.Get("X-CSRF-Token")
+			if supplied == "" || supplied != entry.csrf {
+				http.Error(w, "missing or invalid CSRF token", http.StatusForbidden)
+				return
+			}
+		}
 		h.ServeHTTP(w, r)
 	}
+}
+
+// csrfRequiredFor reports whether a request method needs the X-CSRF-Token
+// double-submit check. Read-only methods (GET, HEAD, OPTIONS) are exempt.
+func csrfRequiredFor(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	return true
 }
 
 // passcodeStatus reports whether the deck has a passcode and (if so) the
@@ -323,59 +394,35 @@ func (d *deps) passcodeStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, resp)
 }
 
-// passcodeSet creates the passcode the first time. Refuses if one already
-// exists — rotating it would need a separate authenticated endpoint.
-func (d *deps) passcodeSet(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Username string `json:"username"`
-		Passcode string `json:"passcode"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
-		return
-	}
-	if strings.TrimSpace(req.Username) == "" || len(req.Passcode) < 4 {
-		http.Error(w, "username required, passcode min 4 chars", http.StatusBadRequest)
-		return
-	}
-	if _, set, err := d.st.ReadPasscode(); err != nil {
-		httpErr(w, err)
-		return
-	} else if set {
-		http.Error(w, "passcode already set", http.StatusConflict)
-		return
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Passcode), 12)
-	if err != nil {
-		httpErr(w, err)
-		return
-	}
-	if err := d.st.WritePasscode(store.Passcode{Username: req.Username, Hash: string(hash)}); err != nil {
-		httpErr(w, err)
-		return
-	}
-	tok := d.issueToken(req.Username)
-	http.SetCookie(w, &http.Cookie{
-		Name:     "slides_token",
-		Value:    tok,
-		Path:     "/",
-		Expires:  time.Now().Add(12 * time.Hour),
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
-	writeJSON(w, map[string]string{"token": tok, "username": req.Username})
-}
-
 // passcodeVerify checks the passcode and (on success) issues a session token.
 // The provided username is accepted as-is — the bcrypt comparison is the
 // authoritative gate. Username is logged for audit.
+//
+// Brute-force protection: a per-IP token bucket caps attempt rate, and a
+// streak of consecutive failures triggers exponential backoff. State is
+// in-memory and tied to the client IP returned by clientIP() — which
+// honors RFC 7239 Forwarded and X-Forwarded-For so that a real reverse
+// proxy in front doesn't collapse every visitor onto one bucket.
 func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	now := time.Now()
+	if ok, retry := d.verifyRL.allow(ip, now); !ok {
+		// Round up to whole seconds; never send 0 to avoid hot retry loops.
+		secs := int(retry / time.Second)
+		if retry%time.Second != 0 || secs == 0 {
+			secs++
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		log.Printf("auth: rate limited passcode verify ip=%s retry=%ds", ip, secs)
+		http.Error(w, "too many attempts; try again later", http.StatusTooManyRequests)
+		return
+	}
+
 	var req struct {
 		Username string `json:"username"`
 		Passcode string `json:"passcode"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
 	p, set, err := d.st.ReadPasscode()
@@ -391,24 +438,19 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 		// Constant-ish delay so timing differences between "no such user" and
 		// "bad password" stay tiny. Bcrypt's own runtime dominates anyway.
 		time.Sleep(150 * time.Millisecond)
+		d.verifyRL.recordFailure(ip, time.Now())
 		http.Error(w, "incorrect passcode", http.StatusUnauthorized)
 		return
 	}
+	d.verifyRL.recordSuccess(ip, time.Now())
 	username := strings.TrimSpace(req.Username)
 	if username == "" {
 		username = p.Username
 	}
 	log.Printf("auth: passcode accepted for user=%q (stored=%q)", username, p.Username)
-	tok := d.issueToken(username)
-	http.SetCookie(w, &http.Cookie{
-		Name:     "slides_token",
-		Value:    tok,
-		Path:     "/",
-		Expires:  time.Now().Add(12 * time.Hour),
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
-	writeJSON(w, map[string]string{"token": tok, "username": username})
+	tok, csrf := d.issueToken(username)
+	setAuthCookies(w, tok, csrf)
+	writeJSON(w, map[string]string{"token": tok, "csrf": csrf, "username": username})
 }
 
 // tokenFromRequest extracts the bearer token from either the Authorization
@@ -467,14 +509,46 @@ func (d *deps) me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"username": name})
 }
 
-func (d *deps) issueToken(username string) string {
-	var b [24]byte
-	_, _ = rand.Read(b[:])
-	tok := hex.EncodeToString(b[:])
+func (d *deps) issueToken(username string) (token, csrf string) {
+	var tb [24]byte
+	_, _ = rand.Read(tb[:])
+	token = hex.EncodeToString(tb[:])
+	var cb [24]byte
+	_, _ = rand.Read(cb[:])
+	csrf = hex.EncodeToString(cb[:])
 	d.authMu.Lock()
-	d.tokens[tok] = authToken{username: username, expires: time.Now().Add(12 * time.Hour)}
+	d.tokens[token] = authToken{
+		username: username,
+		expires:  time.Now().Add(12 * time.Hour),
+		csrf:     csrf,
+	}
 	d.authMu.Unlock()
-	return tok
+	return token, csrf
+}
+
+// setAuthCookies writes the session cookie pair: HttpOnly+SameSite=Strict for
+// the bearer token and a JS-readable companion `slides_csrf` whose value the
+// client must echo in X-CSRF-Token on every state-changing request. Strict
+// keeps both cookies off cross-origin top-level navigations, which closes the
+// remaining browser-driven CSRF window for the terminal endpoint.
+func setAuthCookies(w http.ResponseWriter, token, csrf string) {
+	expires := time.Now().Add(12 * time.Hour)
+	http.SetCookie(w, &http.Cookie{
+		Name:     "slides_token",
+		Value:    token,
+		Path:     "/",
+		Expires:  expires,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     "slides_csrf",
+		Value:    csrf,
+		Path:     "/",
+		Expires:  expires,
+		HttpOnly: false, // JS must read this to put it in the X-CSRF-Token header
+		SameSite: http.SameSiteStrictMode,
+	})
 }
 
 func (d *deps) serveLogin(w http.ResponseWriter, _ *http.Request) {
@@ -551,7 +625,11 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	}
 
 	page := strings.ReplaceAll(string(ui.Print), "<!--SLIDES-->", body.String())
-	page = strings.ReplaceAll(page, "<!--TITLE-->", htmlEscape(deck.Title))
+	title := strings.TrimSpace(deck.Title)
+	if title == "" {
+		title = "slides"
+	}
+	page = strings.ReplaceAll(page, "<!--TITLE-->", htmlEscape(title))
 	page = strings.ReplaceAll(page, "<!--CW-->", fmt.Sprintf("%d", deck.Canvas.Width))
 	page = strings.ReplaceAll(page, "<!--CH-->", fmt.Sprintf("%d", deck.Canvas.Height))
 
@@ -568,11 +646,15 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 
 func (d *deps) serveAsset(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/assets/")
-	if rel == "" || strings.Contains(rel, "..") {
+	if rel == "" {
 		http.NotFound(w, r)
 		return
 	}
-	http.ServeFile(w, r, filepath.Join(d.st.AssetsDir(), rel))
+	// http.ServeFileFS through assetsRoot.FS() is what enforces the boundary —
+	// the os.Root rejects any path that walks outside <deck>/assets via "..",
+	// absolute paths, or symlink targets pointing outside the root. The
+	// previous strings.Contains("..") check let symlinked escapes through.
+	http.ServeFileFS(w, r, d.st.AssetsRoot().FS(), rel)
 }
 
 func (d *deps) getDeck(w http.ResponseWriter, _ *http.Request) {
@@ -586,8 +668,7 @@ func (d *deps) getDeck(w http.ResponseWriter, _ *http.Request) {
 
 func (d *deps) putDeck(w http.ResponseWriter, r *http.Request) {
 	var deck model.Deck
-	if err := json.NewDecoder(r.Body).Decode(&deck); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodyLarge, &deck) {
 		return
 	}
 	expected := parseIfMatch(r) // 0 = no check (legacy clients)
@@ -612,8 +693,7 @@ func (d *deps) putDeck(w http.ResponseWriter, r *http.Request) {
 // editor/viewer reloads with the new size.
 func (d *deps) rescaleCanvas(w http.ResponseWriter, r *http.Request) {
 	var c model.Canvas
-	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &c) {
 		return
 	}
 	if c.Width <= 0 || c.Height <= 0 {
@@ -655,6 +735,10 @@ func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
 func (d *deps) createSlide(w http.ResponseWriter, r *http.Request) {
 	var sl model.Slide
 	if r.ContentLength > 0 {
+		// Body is optional here (callers often POST empty), so don't surface
+		// decode errors — but still cap the body so a hostile client can't
+		// stream gigabytes "to seed a new slide".
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyLarge)
 		_ = json.NewDecoder(r.Body).Decode(&sl)
 	}
 	sl.ID = store.NewID()
@@ -707,8 +791,7 @@ func (d *deps) getSlide(w http.ResponseWriter, r *http.Request) {
 func (d *deps) putSlide(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	var sl model.Slide
-	if err := json.NewDecoder(r.Body).Decode(&sl); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodyLarge, &sl) {
 		return
 	}
 	sl.ID = id
@@ -805,8 +888,7 @@ func (d *deps) moveSlide(w http.ResponseWriter, r *http.Request) {
 		ID string `json:"id"`
 		To int    `json:"to"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
 	deck, err := d.st.ReadDeck()
@@ -845,8 +927,17 @@ func (d *deps) moveSlide(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) upload(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(64 << 20); err != nil {
-		http.Error(w, "bad multipart: "+err.Error(), http.StatusBadRequest)
+	// Two layers: MaxBytesReader caps the raw body (so streaming-to-disk can't
+	// blow past the limit), ParseMultipartForm caps in-memory buffering. Same
+	// number for both — the hard ceiling is what matters.
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyUpload)
+	if err := r.ParseMultipartForm(maxBodyUpload); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			http.Error(w, "upload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		httpErrCode(w, err, http.StatusBadRequest, "bad multipart")
 		return
 	}
 	f, fh, err := r.FormFile("file")
@@ -868,16 +959,18 @@ func (d *deps) upload(w http.ResponseWriter, r *http.Request) {
 			name = cleanPath
 		}
 	}
-	dst := filepath.Join(d.st.AssetsDir(), name)
+	root := d.st.AssetsRoot()
 	// avoid clobbering: append -1, -2, ... if needed
-	dst, name = uniquePath(d.st.AssetsDir(), name)
+	name = uniqueRootName(root, name)
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		httpErr(w, err)
-		return
+	if dir := filepath.Dir(name); dir != "" && dir != "." {
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			httpErr(w, err)
+			return
+		}
 	}
 
-	out, err := os.Create(dst)
+	out, err := root.Create(name)
 	if err != nil {
 		httpErr(w, err)
 		return
@@ -900,17 +993,14 @@ func (d *deps) listAssets(w http.ResponseWriter, _ *http.Request) {
 	}
 	var out []asset
 
-	baseDir := d.st.AssetsDir()
-	err := filepath.WalkDir(baseDir, func(path string, e os.DirEntry, err error) error {
+	// Walk through the assets os.Root via its fs.FS view so the walker can
+	// never follow a symlink out of the assets tree (the kernel rejects
+	// escapes at the fs.FS layer).
+	err := fs.WalkDir(d.st.AssetsRoot().FS(), ".", func(rel string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if path == baseDir {
-			return nil
-		}
-
-		rel, err := filepath.Rel(baseDir, path)
-		if err != nil {
+		if rel == "." {
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
@@ -948,8 +1038,7 @@ func (d *deps) renameAsset(w http.ResponseWriter, r *http.Request) {
 		From string `json:"from"`
 		To   string `json:"to"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
 	from := safeAssetName(req.From)
@@ -966,16 +1055,15 @@ func (d *deps) renameAsset(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"name": to, "path": "assets/" + to, "updatedSlides": 0})
 		return
 	}
-	src := filepath.Join(d.st.AssetsDir(), from)
-	if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+	root := d.st.AssetsRoot()
+	if _, err := root.Stat(from); errors.Is(err, os.ErrNotExist) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	} else if err != nil {
 		httpErr(w, err)
 		return
 	}
-	dst := filepath.Join(d.st.AssetsDir(), to)
-	if _, err := os.Stat(dst); err == nil {
+	if _, err := root.Stat(to); err == nil {
 		http.Error(w, "destination exists", http.StatusConflict)
 		return
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -983,23 +1071,25 @@ func (d *deps) renameAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		httpErr(w, err)
-		return
+	if dir := filepath.Dir(to); dir != "" && dir != "." {
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			httpErr(w, err)
+			return
+		}
 	}
 
-	if err := os.Rename(src, dst); err != nil {
+	if err := root.Rename(from, to); err != nil {
 		httpErr(w, err)
 		return
 	}
 
 	updated, err := d.st.RewriteAssetRefs(from, to)
 	if err != nil {
-		// File was renamed but reference rewrite failed — surface the error,
-		// the user can manually fix or rename back.
-		log.Printf("rename: file moved but rewrite failed: %v", err)
-		http.Error(w, "renamed but reference rewrite failed: "+err.Error(),
-			http.StatusInternalServerError)
+		// File was renamed but reference rewrite failed — log full detail
+		// server-side, surface a generic message + correlation id so the
+		// user can manually fix or rename back without us leaking paths.
+		httpErrCode(w, err, http.StatusInternalServerError,
+			"renamed but reference rewrite failed")
 		return
 	}
 	writeJSON(w, map[string]any{
@@ -1016,8 +1106,7 @@ func (d *deps) deleteAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid name", http.StatusBadRequest)
 		return
 	}
-	full := filepath.Join(d.st.AssetsDir(), clean)
-	if err := os.Remove(full); err != nil {
+	if err := d.st.AssetsRoot().Remove(clean); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
@@ -1028,33 +1117,31 @@ func (d *deps) deleteAsset(w http.ResponseWriter, r *http.Request) {
 	// Clear any slide references so dangling links don't render as broken images.
 	updated, err := d.st.RewriteAssetRefs(clean, "")
 	if err != nil {
-		log.Printf("delete asset %s: file removed but reference cleanup failed: %v", clean, err)
-		http.Error(w, "asset removed but reference cleanup failed: "+err.Error(),
-			http.StatusInternalServerError)
+		httpErrCode(w, fmt.Errorf("asset=%s: %w", clean, err),
+			http.StatusInternalServerError,
+			"asset removed but reference cleanup failed")
 		return
 	}
 	writeJSON(w, map[string]any{"name": clean, "updatedSlides": updated})
 }
 
-// countAssetRefs powers the optional "preview impact before deleting" flow.
+// readFile serves the contents of a file inside the deck's assets/ directory
+// as text/plain. Public (unauthenticated) by design — the viewer needs it to
+// render dynamic code elements before the audience has any session — but
+// confined to the assets os.Root so deck.json, slide JSON, and .passcode.json
+// (which lives outside assets/) are unreachable. The kernel rejects "..",
+// absolute paths, and symlinks pointing outside the root.
 func (d *deps) readFile(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
-	if path == "" {
-		http.Error(w, "missing path", http.StatusBadRequest)
-		return
-	}
-	// Basic security to avoid obvious absolute paths or deep escapes if we wanted to enforce it,
-	// but the `slides` server is a local developer tool, so we allow reading relative to CWD.
-	cleanPath := filepath.Clean(filepath.ToSlash(path))
-	if strings.HasPrefix(cleanPath, "../") || cleanPath == ".." || filepath.IsAbs(cleanPath) {
-		http.Error(w, "invalid path", http.StatusBadRequest)
-		return
-	}
-
-	fullPath := filepath.Join(d.st.Root(), cleanPath)
-	b, err := os.ReadFile(fullPath)
+	rel, err := resolveAssetPath(path)
 	if err != nil {
-		http.Error(w, "failed to read file: "+err.Error(), http.StatusNotFound)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	b, err := d.st.AssetsRoot().ReadFile(rel)
+	if err != nil {
+		// Don't echo the underlying error — it leaks the absolute path.
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -1065,8 +1152,7 @@ func (d *deps) createFolder(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
 
@@ -1076,8 +1162,7 @@ func (d *deps) createFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dst := filepath.Join(d.st.AssetsDir(), clean)
-	if err := os.MkdirAll(dst, 0755); err != nil {
+	if err := d.st.AssetsRoot().MkdirAll(clean, 0755); err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -1154,9 +1239,117 @@ func uniquePath(dir, name string) (string, string) {
 	return full, name
 }
 
-// resolveDeckPath turns a deck-relative path into a vetted absolute path
-// rooted at the deck dir. Rejects "..", absolute, or empty paths.
-func (d *deps) resolveDeckPath(rel string) (string, error) {
+// pathInRoot returns p expressed relative to root, or ("", false) if p does
+// not lie inside the root. interp's handlers receive paths that are either
+// absolute (because we set interp.Dir to root.Name()+sub) or already cwd-
+// joined to absolute, so we strip the root prefix here. Symlink-escapes are
+// caught at the os.Root call sites — this helper only handles textual paths.
+func pathInRoot(root *os.Root, p string) (string, bool) {
+	base := root.Name()
+	if p == base {
+		return ".", true
+	}
+	rel, err := filepath.Rel(base, p)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+// rootOpenHandler returns an interp.OpenHandlerFunc that confines every shell
+// file open to the os.Root: redirections like `> /etc/passwd`, `cat ../../x`,
+// and symlink escapes are all rejected by the kernel rather than by string
+// checks. Returns *os.PathError so the interpreter prints "permission denied"
+// style messages instead of halting the run.
+func rootOpenHandler(root *os.Root) interp.OpenHandlerFunc {
+	return func(ctx context.Context, path string, flag int, perm os.FileMode) (io.ReadWriteCloser, error) {
+		hc := interp.HandlerCtx(ctx)
+		full := path
+		if full != "" && !filepath.IsAbs(full) {
+			full = filepath.Join(hc.Dir, full)
+		}
+		rel, ok := pathInRoot(root, full)
+		if !ok {
+			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrPermission}
+		}
+		return root.OpenFile(rel, flag, perm)
+	}
+}
+
+// rootStatHandler is the Stat counterpart of rootOpenHandler.
+func rootStatHandler(root *os.Root) interp.StatHandlerFunc {
+	return func(ctx context.Context, name string, followSymlinks bool) (fs.FileInfo, error) {
+		hc := interp.HandlerCtx(ctx)
+		full := name
+		if full != "" && !filepath.IsAbs(full) {
+			full = filepath.Join(hc.Dir, full)
+		}
+		rel, ok := pathInRoot(root, full)
+		if !ok {
+			return nil, &os.PathError{Op: "stat", Path: name, Err: os.ErrPermission}
+		}
+		if followSymlinks {
+			return root.Stat(rel)
+		}
+		return root.Lstat(rel)
+	}
+}
+
+// rootReadDirHandler is the ReadDir counterpart of rootOpenHandler — used for
+// shell globbing (`echo *.png`) so glob expansion can never enumerate files
+// outside the assets tree.
+func rootReadDirHandler(root *os.Root) interp.ReadDirHandlerFunc2 {
+	return func(ctx context.Context, path string) ([]fs.DirEntry, error) {
+		hc := interp.HandlerCtx(ctx)
+		full := path
+		if full != "" && !filepath.IsAbs(full) {
+			full = filepath.Join(hc.Dir, full)
+		}
+		rel, ok := pathInRoot(root, full)
+		if !ok {
+			return nil, &os.PathError{Op: "readdir", Path: path, Err: os.ErrPermission}
+		}
+		f, err := root.Open(rel)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return f.ReadDir(-1)
+	}
+}
+
+// uniqueRootName is uniquePath confined to an os.Root: returns name unchanged
+// if it doesn't yet exist inside root, otherwise appends -1, -2, … to the
+// stem. The returned name is always relative to root.
+func uniqueRootName(root *os.Root, name string) string {
+	if _, err := root.Stat(name); errors.Is(err, os.ErrNotExist) {
+		return name
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 1; i < 1000; i++ {
+		cand := fmt.Sprintf("%s-%d%s", stem, i, ext)
+		if _, err := root.Stat(cand); errors.Is(err, os.ErrNotExist) {
+			return cand
+		}
+	}
+	return name
+}
+
+// resolveAssetPath normalises a user-supplied path so it can be passed to the
+// assets os.Root. Accepts both the editor's `assets/foo.go` form (the asset
+// picker prefixes everything with `assets/`) and bare `foo.go`. Rejects "..",
+// absolute paths, and empty strings; the os.Root call will additionally
+// reject any symlink that escapes the assets tree.
+//
+// Returning the relative form means the snapshot map (used by spliceCode /
+// restoreCode) gets a stable key regardless of which form the client sent —
+// `assets/foo.go` and `foo.go` map to the same snapshot.
+func resolveAssetPath(rel string) (string, error) {
 	if rel == "" {
 		return "", errors.New("missing path")
 	}
@@ -1164,40 +1357,52 @@ func (d *deps) resolveDeckPath(rel string) (string, error) {
 	if strings.HasPrefix(clean, "../") || clean == ".." || filepath.IsAbs(clean) {
 		return "", errors.New("invalid path")
 	}
-	return filepath.Join(d.st.Root(), clean), nil
+	// Strip a leading "assets/" so `assets/foo.go` and `foo.go` both resolve
+	// to the same root-relative key. `assets` alone is the root itself —
+	// rejected as not a writable target.
+	clean = strings.TrimPrefix(clean, "assets/")
+	if clean == "" || clean == "assets" {
+		return "", errors.New("invalid path")
+	}
+	return clean, nil
 }
 
 // saveCode writes content to a deck-relative path. Used by the code element's
-// "Save to file" button (non-dynamic mode).
+// "Save to file" button (non-dynamic mode). Writes are confined to the deck's
+// assets/ directory via os.Root: deck.json, slide JSON, .passcode.json, and
+// anything outside the deck are unreachable. The kernel rejects "..",
+// absolute paths, and symlinks pointing outside the root.
 func (d *deps) saveCode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodyLarge, &req) {
 		return
 	}
-	full, err := d.resolveDeckPath(req.Path)
+	rel, err := resolveAssetPath(req.Path)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-		httpErr(w, err)
-		return
+	root := d.st.AssetsRoot()
+	if dir := filepath.Dir(rel); dir != "" && dir != "." {
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			httpErr(w, err)
+			return
+		}
 	}
-	if err := os.WriteFile(full, []byte(req.Content), 0644); err != nil {
+	if err := root.WriteFile(rel, []byte(req.Content), 0644); err != nil {
 		httpErr(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "bytes": len(req.Content)})
 }
 
-// spliceCode writes content into a deck-relative file. If startLine > 0 and
+// spliceCode writes content into an assets-relative file. If startLine > 0 and
 // lines > 0, only that range is replaced; otherwise the whole file is overwritten.
 // On first splice for a given path, the original file bytes are stashed in memory
-// for restoreCode to put back later.
+// for restoreCode to put back later. Confined to <deck>/assets via os.Root.
 func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path      string `json:"path"`
@@ -1205,17 +1410,17 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 		StartLine int    `json:"startLine"`
 		Lines     int    `json:"lines"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodyLarge, &req) {
 		return
 	}
-	full, err := d.resolveDeckPath(req.Path)
+	rel, err := resolveAssetPath(req.Path)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	root := d.st.AssetsRoot()
 
-	original, readErr := os.ReadFile(full)
+	original, readErr := root.ReadFile(rel)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		httpErr(w, readErr)
 		return
@@ -1223,15 +1428,17 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 
 	// Stash original bytes once per path. Subsequent splices don't overwrite
 	// the snapshot, so restore always returns to the pre-modification state.
+	// Snapshot key is the root-relative path so restore matches splice even
+	// if the client sent `assets/foo.go` once and `foo.go` the next time.
 	d.snapMu.Lock()
-	if _, stashed := d.snapshots[full]; !stashed {
+	if _, stashed := d.snapshots[rel]; !stashed {
 		// nil for missing file is fine — restore will delete the file then.
 		if readErr == nil {
 			cp := make([]byte, len(original))
 			copy(cp, original)
-			d.snapshots[full] = cp
+			d.snapshots[rel] = cp
 		} else {
-			d.snapshots[full] = nil
+			d.snapshots[rel] = nil
 		}
 	}
 	d.snapMu.Unlock()
@@ -1260,11 +1467,13 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 		newContent = []byte(req.Content)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-		httpErr(w, err)
-		return
+	if dir := filepath.Dir(rel); dir != "" && dir != "." {
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			httpErr(w, err)
+			return
+		}
 	}
-	if err := os.WriteFile(full, newContent, 0644); err != nil {
+	if err := root.WriteFile(rel, newContent, 0644); err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -1272,38 +1481,38 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 }
 
 // restoreCode writes the stashed original bytes back to a path and drops the
-// stash entry. If no snapshot exists, returns 404.
+// stash entry. If no snapshot exists, returns 404. Confined to assets/.
 func (d *deps) restoreCode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
-	full, err := d.resolveDeckPath(req.Path)
+	rel, err := resolveAssetPath(req.Path)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	d.snapMu.Lock()
-	original, ok := d.snapshots[full]
-	delete(d.snapshots, full)
+	original, ok := d.snapshots[rel]
+	delete(d.snapshots, rel)
 	d.snapMu.Unlock()
 	if !ok {
 		http.Error(w, "no snapshot", http.StatusNotFound)
 		return
 	}
+	root := d.st.AssetsRoot()
 	if original == nil {
 		// File didn't exist when first spliced — restore by removing it.
-		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 			httpErr(w, err)
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "removed": true})
 		return
 	}
-	if err := os.WriteFile(full, original, 0644); err != nil {
+	if err := root.WriteFile(rel, original, 0644); err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -1323,8 +1532,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		SlideID string `json:"slideId"`
 		ElID    string `json:"elId"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
 	if strings.TrimSpace(req.Command) == "" {
@@ -1343,14 +1551,31 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	workDir := d.st.Root()
+	// Confine the shell's filesystem view to <deck>/assets via os.Root. The
+	// kernel rejects "..", absolute paths, and symlink escapes for every
+	// open/stat/readdir the interpreter performs through the handlers we
+	// install below. The interpreter still receives an absolute string for
+	// its Dir (mvdan.cc/sh/v3 expects one), but every file operation goes
+	// through assetsRoot so what *that* string points to outside the root is
+	// unreachable.
+	root := d.st.AssetsRoot()
+	workDir := root.Name()
 	if req.Cwd != "" {
 		clean := filepath.Clean(filepath.ToSlash(req.Cwd))
 		if strings.HasPrefix(clean, "../") || clean == ".." || filepath.IsAbs(clean) {
 			sseWrite(w, flusher, "error", "invalid cwd")
 			return
 		}
-		workDir = filepath.Join(d.st.Root(), clean)
+		// Validate the cwd is reachable inside the assets root before we hand
+		// the absolute path to the interpreter. Stat through the root so a
+		// dangling symlink cwd is rejected too.
+		if clean != "." {
+			if _, err := root.Stat(clean); err != nil {
+				sseWrite(w, flusher, "error", "invalid cwd")
+				return
+			}
+			workDir = filepath.Join(root.Name(), clean)
+		}
 	}
 
 	// Capture every emitted line so we can persist the run and broadcast it
@@ -1380,6 +1605,9 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		interp.Dir(workDir),
 		interp.Env(nil),
 		interp.StdIO(nil, stdoutW, stderrW),
+		interp.OpenHandler(rootOpenHandler(root)),
+		interp.StatHandler(rootStatHandler(root)),
+		interp.ReadDirHandler2(rootReadDirHandler(root)),
 	)
 	if err != nil {
 		sseWriteJSON(w, flusher, "stderr", map[string]string{"line": "init error: " + err.Error()})
@@ -1529,8 +1757,7 @@ func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
 		Index int `json:"index"`
 		Step  int `json:"step"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
 	if req.Index < 0 {
@@ -1806,6 +2033,47 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = enc.Encode(v)
 }
 
+// Per-endpoint request-body size limits. Anything larger is short-circuited
+// by http.MaxBytesReader before the JSON decoder allocates, so a malicious
+// client can't OOM the server with a 10 GB body.
+//
+// Sized in three buckets:
+//   - small:  control-plane and reference-only payloads (auth, ids, splice
+//             coords, presence, slide-goto, terminal command). 64 KiB is
+//             plenty for any of these.
+//   - large:  slide / deck JSON and code-file content. 4 MiB easily fits a
+//             dense slide with hundreds of elements or a multi-thousand-line
+//             code file; legitimate use never reaches it.
+//   - upload: multipart asset uploads (images, audio, video). Already capped
+//             via ParseMultipartForm; same cap reused here for consistency.
+const (
+	maxBodySmall  int64 = 64 << 10  // 64 KiB
+	maxBodyLarge  int64 = 4 << 20   // 4 MiB
+	maxBodyUpload int64 = 64 << 20  // 64 MiB
+)
+
+// decodeJSON wraps r.Body with http.MaxBytesReader, then decodes into out.
+// Returns true on success. On failure it has already written an HTTP error
+// (400 for malformed JSON, 413 for over-limit) — caller just returns.
+//
+// Use this instead of bare `json.NewDecoder(r.Body).Decode(...)` so the
+// request body has a hard size cap and a single, consistent error path.
+func decodeJSON(w http.ResponseWriter, r *http.Request, max int64, out any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, max)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(out); err != nil {
+		// http.MaxBytesReader sets *http.MaxBytesError when the cap is hit.
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
 // parseIfMatch reads the optional If-Match header as a base-10 version number.
 // 0 means "no header / unparseable" → caller should fall back to an
 // unconditional write so legacy clients without versioning still work.
@@ -1845,13 +2113,45 @@ func encodeConflictReport(r store.ConflictReport) string {
 	return strings.Join(parts, ";")
 }
 
+// newErrID returns a short opaque token used to correlate a server-side
+// log entry with the message returned to the client. 8 hex chars (32 bits)
+// is plenty for a local-tool deployment where collisions inside a single
+// log file are vanishingly unlikely. crypto/rand is overkill for this but
+// it's already imported and the cost is negligible.
+func newErrID() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// Fall back to the nanosecond clock — still unique enough for log
+		// correlation; only ever hit on a broken /dev/urandom.
+		return fmt.Sprintf("%08x", time.Now().UnixNano()&0xffffffff)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// httpErr maps an internal error to an HTTP response. ErrNotFound is
+// surfaced as a plain 404 (it carries no sensitive detail). Everything
+// else is logged in full server-side under an opaque error ID; the client
+// gets a generic 500 with that ID so a user can quote it when reporting
+// an issue without us leaking filesystem paths, permission bits, or
+// "file does not exist" vs. "permission denied" distinctions.
 func httpErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, store.ErrNotFound) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	log.Printf("err: %v", err)
-	http.Error(w, err.Error(), http.StatusInternalServerError)
+	id := newErrID()
+	log.Printf("err [%s]: %v", id, err)
+	http.Error(w, "internal error (id: "+id+")", http.StatusInternalServerError)
+}
+
+// httpErrCode is the same idea as httpErr but for cases where the caller
+// already knows the status code and wants a custom user-facing summary.
+// The full err is logged with an opaque ID; the client receives
+// "<msg> (id: <id>)".
+func httpErrCode(w http.ResponseWriter, err error, status int, msg string) {
+	id := newErrID()
+	log.Printf("err [%s] %d %s: %v", id, status, msg, err)
+	http.Error(w, msg+" (id: "+id+")", status)
 }
 
 func htmlEscape(s string) string {

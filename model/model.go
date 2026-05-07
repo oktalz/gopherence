@@ -42,8 +42,28 @@ func DefaultCanvas() Canvas {
 type Theme struct {
 	Background string `json:"background,omitempty"`
 	FontFamily string `json:"fontFamily,omitempty"`
+	FontSize   string `json:"fontSize,omitempty"`
 	Color      string `json:"color,omitempty"`
 	CodeTheme  string `json:"codeTheme,omitempty"`
+}
+
+// DefaultThemeFontSize is the deck-wide default applied to text/url elements
+// when neither the element nor the deck theme specify a font size. Code,
+// terminal, table, and chart elements have their own type-appropriate
+// defaults and do NOT fall through to this value.
+const DefaultThemeFontSize = "64px"
+
+// ThemeFontSize returns the cascade for plain text-like elements:
+// element-local override > deck Theme.FontSize > built-in default.
+// elFontSize may be an empty string when the element has no override.
+func ThemeFontSize(deck Deck, elFontSize string) string {
+	if elFontSize != "" {
+		return elFontSize
+	}
+	if deck.Theme.FontSize != "" {
+		return deck.Theme.FontSize
+	}
+	return DefaultThemeFontSize
 }
 
 type Slide struct {
@@ -362,6 +382,159 @@ type QRCodeContent struct {
 	Background      string `json:"background,omitempty"`      // default #ffffff
 	Foreground      string `json:"foreground,omitempty"`      // default #000000
 	Margin          int    `json:"margin,omitempty"`          // module-count margin; default 4
+}
+
+// ChartContent is a data-driven graph rendered as inline SVG by ui/chart.js.
+// The Go side never produces SVG; the renderer emits a placeholder div with
+// data-chart=<JSON> and the browser does the drawing.
+//
+// Type is a closed enum: bar | line | pie | doughnut | area | scatter.
+// Each series carries either Values (categorical types) or Points (scatter).
+type ChartContent struct {
+	Type       string        `json:"type"`
+	Title      string        `json:"title,omitempty"`
+	Subtitle   string        `json:"subtitle,omitempty"`
+	Categories []string      `json:"categories,omitempty"`
+	Series     []ChartSeries `json:"series"`
+	XAxis      ChartAxis     `json:"xAxis,omitempty"`
+	YAxis      ChartAxis     `json:"yAxis,omitempty"`
+	Style      *ChartStyle   `json:"style,omitempty"`
+	Legend     ChartLegend   `json:"legend,omitempty"`
+}
+
+type ChartSeries struct {
+	Name   string       `json:"name,omitempty"`
+	Values []float64    `json:"values,omitempty"` // bar/line/area/pie/doughnut
+	Points []ChartPoint `json:"points,omitempty"` // scatter only
+	Color  string       `json:"color,omitempty"`
+	Smooth bool         `json:"smooth,omitempty"` // line/area: cubic vs straight
+}
+
+type ChartPoint struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+type ChartAxis struct {
+	Label  string   `json:"label,omitempty"`
+	Min    *float64 `json:"min,omitempty"`
+	Max    *float64 `json:"max,omitempty"`
+	Format string   `json:"format,omitempty"` // "" | "%" | "$" | "k" | "M"
+	Grid   bool     `json:"grid,omitempty"`
+}
+
+type ChartStyle struct {
+	Palette    []string `json:"palette,omitempty"`
+	Background string   `json:"background,omitempty"`
+	FontSize   string   `json:"fontSize,omitempty"`
+	FontFamily string   `json:"fontFamily,omitempty"`
+	Color      string   `json:"color,omitempty"`
+}
+
+type ChartLegend struct {
+	Show     bool   `json:"show,omitempty"`
+	Position string `json:"position,omitempty"` // top | bottom | left | right
+}
+
+// chartTypes is the closed set accepted by the validator. v1 ships bar+line
+// in the renderer; the rest pass validation but render as placeholders until
+// their renderer lands.
+var chartTypes = map[string]bool{
+	"bar": true, "line": true, "pie": true,
+	"doughnut": true, "area": true, "scatter": true,
+}
+
+// ValidateChartContent checks the content blob of a chart element. Returns a
+// nil error on success and a descriptive error otherwise. Called by the store
+// at write time.
+func ValidateChartContent(elID string, raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return fmt.Errorf("chart %s has empty content", elID)
+	}
+	var c ChartContent
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return fmt.Errorf("chart %s: invalid content: %w", elID, err)
+	}
+	if !chartTypes[c.Type] {
+		return fmt.Errorf("chart %s: unknown type %q", elID, c.Type)
+	}
+	if len(c.Series) == 0 {
+		return fmt.Errorf("chart %s: needs at least one series", elID)
+	}
+	scatter := c.Type == "scatter"
+	pieish := c.Type == "pie" || c.Type == "doughnut"
+	if pieish && len(c.Series) != 1 {
+		return fmt.Errorf("chart %s: %s charts take exactly one series, got %d",
+			elID, c.Type, len(c.Series))
+	}
+	for i, s := range c.Series {
+		hasVals := len(s.Values) > 0
+		hasPts := len(s.Points) > 0
+		if scatter {
+			if hasVals {
+				return fmt.Errorf("chart %s: scatter series %d uses points, not values", elID, i)
+			}
+			if !hasPts {
+				return fmt.Errorf("chart %s: scatter series %d has no points", elID, i)
+			}
+		} else {
+			if hasPts {
+				return fmt.Errorf("chart %s: %s series %d uses values, not points",
+					elID, c.Type, i)
+			}
+			if !hasVals {
+				return fmt.Errorf("chart %s: series %d has no values", elID, i)
+			}
+			if pieish {
+				for j, v := range s.Values {
+					if v < 0 {
+						return fmt.Errorf("chart %s: %s value [%d] is negative (%g); pie/doughnut requires non-negative",
+							elID, c.Type, j, v)
+					}
+				}
+			}
+			if len(c.Categories) > 0 && len(s.Values) != len(c.Categories) {
+				return fmt.Errorf("chart %s: series %d has %d values but %d categories",
+					elID, i, len(s.Values), len(c.Categories))
+			}
+		}
+	}
+	if c.XAxis.Min != nil && c.XAxis.Max != nil && *c.XAxis.Min >= *c.XAxis.Max {
+		return fmt.Errorf("chart %s: xAxis min (%g) must be less than max (%g)",
+			elID, *c.XAxis.Min, *c.XAxis.Max)
+	}
+	if c.YAxis.Min != nil && c.YAxis.Max != nil && *c.YAxis.Min >= *c.YAxis.Max {
+		return fmt.Errorf("chart %s: yAxis min (%g) must be less than max (%g)",
+			elID, *c.YAxis.Min, *c.YAxis.Max)
+	}
+	return nil
+}
+
+// ValidateCharts walks slide elements (including container and table-cell
+// children) and runs ValidateChartContent on every chart it finds.
+func ValidateCharts(elements []Element) error {
+	for _, el := range elements {
+		if el.Type == "chart" {
+			if err := ValidateChartContent(el.ID, el.Content); err != nil {
+				return err
+			}
+		}
+		switch el.Type {
+		case "container":
+			if err := ValidateCharts(ContainerChildren(el)); err != nil {
+				return err
+			}
+		case "table":
+			for _, cell := range TableCells(el) {
+				if cell.IsContainerCell() {
+					if err := ValidateCharts(cell.Elements); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 type TerminalContent struct {

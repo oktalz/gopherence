@@ -52,7 +52,12 @@ func (s *Store) MergeSlide(incoming model.Slide, baseVersion int64) (model.Slide
 	if err := model.ValidateNoNestedContainers(incoming.Elements); err != nil {
 		return incoming, report, fmt.Errorf("invalid slide: %w", err)
 	}
+	if err := model.ValidateCharts(incoming.Elements); err != nil {
+		return incoming, report, fmt.Errorf("invalid slide: %w", err)
+	}
 
+	s.globalMu.RLock()
+	defer s.globalMu.RUnlock()
 	m := s.lockFor(incoming.ID)
 	m.Lock()
 	defer m.Unlock()
@@ -103,7 +108,7 @@ var ErrSlideDeleted = errors.New("slide deleted concurrently")
 // hold it (used by merge after we've already locked).
 func (s *Store) readSlideUnlocked(id string) (model.Slide, error) {
 	var sl model.Slide
-	b, err := os.ReadFile(s.slidePath(id))
+	b, err := s.slidesRoot.ReadFile(id + ".json")
 	if errors.Is(err, os.ErrNotExist) {
 		return sl, ErrNotFound
 	}
@@ -352,6 +357,8 @@ func mergeTransitionField(in, cur, base *model.Transition, haveBase bool, confli
 // unconditional write.
 func (s *Store) MergeDeck(incoming model.Deck, baseVersion int64) (model.Deck, ConflictReport, error) {
 	var report ConflictReport
+	s.globalMu.RLock()
+	defer s.globalMu.RUnlock()
 	m := s.lockFor("@deck")
 	m.Lock()
 	defer m.Unlock()

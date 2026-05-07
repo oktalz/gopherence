@@ -16,13 +16,20 @@ type Config struct {
 }
 
 func Get() Config {
+	// Default bind is loopback only — the slides server runs arbitrary shell
+	// (terminal endpoint), so listening on every interface by default would
+	// turn any LAN visitor into a remote-code-execution client. Opt in to
+	// non-loopback exposure with --address=0.0.0.0 (or any other interface).
+	// SLIDES_ADDRESS is the new env var; SLIDES_ADDR is kept for back-compat.
+	defaultAddr := envStr("SLIDES_ADDRESS", envStr("SLIDES_ADDR", "127.0.0.1"))
 	c := Config{
-		Addr:    envStr("SLIDES_ADDR", ""),
+		Addr:    defaultAddr,
 		Port:    envInt("SLIDES_PORT", 8080),
 		Dir:     envStr("SLIDES_DIR", ""),
 		NoAdmin: envBool("SLIDES_NO_ADMIN", false),
 	}
-	flag.StringVar(&c.Addr, "addr", c.Addr, "bind address (empty = all interfaces)")
+	flag.StringVar(&c.Addr, "address", c.Addr, "bind address (default 127.0.0.1; use 0.0.0.0 for all interfaces)")
+	flag.StringVar(&c.Addr, "addr", c.Addr, "alias for --address (deprecated)")
 	flag.IntVar(&c.Port, "port", c.Port, "HTTP port")
 	flag.StringVar(&c.Dir, "dir", c.Dir, "deck directory (default: cwd)")
 	flag.BoolVar(&c.Version, "version", false, "print version and exit")

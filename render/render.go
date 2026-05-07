@@ -81,7 +81,7 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 	case "text":
 		var c model.TextContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderText(b, el, style, c)
+		renderText(b, d, el, style, c)
 	case "image":
 		var c model.ImageContent
 		_ = json.Unmarshal(el.Content, &c)
@@ -113,11 +113,11 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 	case "url":
 		var c model.URLContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderURL(b, el, style, c)
+		renderURL(b, d, el, style, c)
 	case "terminal":
 		var c model.TerminalContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderTerminal(b, el, style, c)
+		renderTerminal(b, d, el, style, c)
 	case "mermaid":
 		var c model.MermaidContent
 		_ = json.Unmarshal(el.Content, &c)
@@ -134,6 +134,8 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.TableContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderTable(b, d, el, style, c)
+	case "chart":
+		renderChart(b, el, style)
 	default:
 		fmt.Fprintf(b, `<div class="el el-unknown" style="%s">[unknown:%s]</div>`,
 			style, html.EscapeString(el.Type))
@@ -260,11 +262,10 @@ func vJustify(align string) string {
 	}
 }
 
-func renderText(b *strings.Builder, el model.Element, style string, c model.TextContent) {
+func renderText(b *strings.Builder, d model.Deck, el model.Element, style string, c model.TextContent) {
 	inner := strings.Builder{}
-	if c.FontSize != "" {
-		fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(c.FontSize))
-	}
+	fs := model.ThemeFontSize(d, c.FontSize)
+	fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(fs))
 	if c.Color != "" {
 		fmt.Fprintf(&inner, "color:%s;", html.EscapeString(c.Color))
 	}
@@ -416,9 +417,12 @@ func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string
 
 	source := c.Source
 	if c.Dynamic && c.File != "" {
-		cleanPath := filepath.Clean(filepath.ToSlash(c.File))
-		fullPath := filepath.Join(d.Root, cleanPath)
-		content, err := os.ReadFile(fullPath)
+		// Dynamic file reads are confined to the deck's assets/ directory via
+		// os.Root: anything that walks out (..  /etc/passwd) or is a symlink
+		// pointing outside is rejected by the kernel, not by string checks.
+		// The deck.Root field is server-supplied (from the store), never user
+		// content, so it's safe to base the root open on it.
+		content, err := readDynamicAsset(d.Root, c.File)
 		if err == nil {
 			lines := strings.Split(string(content), "\n")
 			start := c.StartLine - 1
@@ -450,9 +454,8 @@ func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string
 		}
 	}
 
-	if c.FontSize != "" {
-		fmt.Fprintf(&preStyle, "font-size:%s;", html.EscapeString(c.FontSize))
-	}
+	codeFS := model.ThemeFontSize(d, c.FontSize)
+	fmt.Fprintf(&preStyle, "font-size:%s;", html.EscapeString(codeFS))
 	if c.FontFamily != "" {
 		fmt.Fprintf(&preStyle, "font-family:%s;", html.EscapeString(c.FontFamily))
 	}
@@ -510,9 +513,8 @@ func renderTable(b *strings.Builder, d model.Deck, el model.Element, style strin
 
 	var inner strings.Builder
 	inner.WriteString(`width:100%;height:100%;border-collapse:collapse;table-layout:fixed;`)
-	if c.FontSize != "" {
-		fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(c.FontSize))
-	}
+	tableFS := model.ThemeFontSize(d, c.FontSize)
+	fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(tableFS))
 	if c.FontFamily != "" {
 		fmt.Fprintf(&inner, "font-family:%s;", html.EscapeString(c.FontFamily))
 	}
@@ -701,6 +703,22 @@ func renderContainer(b *strings.Builder, d model.Deck, el model.Element, c model
 	b.WriteString(`</div>`)
 }
 
+// renderChart emits a placeholder div carrying the chart's content JSON in a
+// data attribute. ui/chart.js (loaded by editor / viewer / print) finds these
+// on load and replaces innerHTML with rendered SVG. The Go side never
+// produces SVG so there's only one chart implementation.
+func renderChart(b *strings.Builder, el model.Element, style string) {
+	raw := el.Content
+	if len(raw) == 0 {
+		raw = []byte(`{"type":"bar","series":[]}`)
+	}
+	fmt.Fprintf(b,
+		`<div class="el el-chart"%s data-chart="%s" style="%s">`+
+			`<div class="el-chart-render" style="width:100%%;height:100%%;display:block;overflow:hidden;pointer-events:none;"></div>`+
+			`</div>`,
+		animAttrs(el), html.EscapeString(string(raw)), style)
+}
+
 func renderEmbed(b *strings.Builder, el model.Element, style string, c model.EmbedContent) {
 	fmt.Fprintf(b, `<div class="el el-embed"%s style="%s"><iframe sandbox srcdoc="%s" style="width:100%%;height:100%%;border:0;"></iframe></div>`,
 		animAttrs(el), style, html.EscapeString(c.HTML))
@@ -745,11 +763,10 @@ func renderQRCode(b *strings.Builder, el model.Element, style string, c model.QR
 		style, html.EscapeString(bg))
 }
 
-func renderURL(b *strings.Builder, el model.Element, style string, c model.URLContent) {
+func renderURL(b *strings.Builder, d model.Deck, el model.Element, style string, c model.URLContent) {
 	inner := strings.Builder{}
-	if c.FontSize != "" {
-		fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(c.FontSize))
-	}
+	fs := model.ThemeFontSize(d, c.FontSize)
+	fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(fs))
 	if c.Color != "" {
 		fmt.Fprintf(&inner, "color:%s;", html.EscapeString(c.Color))
 	}
@@ -765,16 +782,16 @@ func renderURL(b *strings.Builder, el model.Element, style string, c model.URLCo
 	inner.WriteString("text-decoration:underline;")
 	fmt.Fprintf(b, `<div class="el el-url"%s style="%sjustify-content:%s;">`,
 		animAttrs(el), style, vJustify(el.Align.V))
-	fmt.Fprintf(b, `<a href="%s" target="_blank" class="el-text-inner" style="%s">%s</a>`,
+	fmt.Fprintf(b, `<a href="%s" target="_blank" rel="noopener noreferrer" class="el-text-inner" style="%s">%s</a>`,
 		html.EscapeString(c.URL), inner.String(), renderInlineMarkdown(c.Text))
 	b.WriteString(`</div>`)
 }
 
-func renderTerminal(b *strings.Builder, el model.Element, style string, c model.TerminalContent) {
+func renderTerminal(b *strings.Builder, d model.Deck, el model.Element, style string, c model.TerminalContent) {
 	bg := orDef(c.Background, "#1e1e1e")
 	color := orDef(c.Color, "#f0f0f0")
 	font := orDef(c.FontFamily, "ui-monospace, SFMono-Regular, Menlo, monospace")
-	fontSize := orDef(c.FontSize, "20px")
+	fontSize := orDef(c.FontSize, orDef(d.Theme.FontSize, model.DefaultThemeFontSize))
 	prompt := orDef(c.Prompt, "$ ")
 
 	autoAttr := ""
@@ -826,4 +843,20 @@ func orInt(n, def int) int {
 		return def
 	}
 	return n
+}
+
+// readDynamicAsset opens the deck's <deckRoot>/assets directory as an os.Root
+// and reads `file` from inside it. The kernel rejects "..", absolute paths,
+// and symlinks that point outside the root, so a slide author cannot smuggle
+// `/etc/passwd` or `../../secrets.json` into a dynamic code element.
+func readDynamicAsset(deckRoot, file string) ([]byte, error) {
+	if deckRoot == "" {
+		return nil, fmt.Errorf("deck root not set")
+	}
+	root, err := os.OpenRoot(filepath.Join(deckRoot, "assets"))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(filepath.ToSlash(file))
 }

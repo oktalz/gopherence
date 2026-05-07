@@ -53,6 +53,7 @@
           <button data-add="qrcode">QR Code</button>
           <button data-add="container">Container</button>
           <button data-add="table">Table</button>
+          <button data-add="chart">Chart</button>
         </div>
       </div>
       <div class="align-bar" id="align-bar">
@@ -173,8 +174,9 @@
 </div>
 
 <script src="/static/mermaid/mermaid.min.js"></script>
-<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'loose' });</script>
+<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
 <script src="/static/qrcode/qrcode.min.js"></script>
+<script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
 <script src="/static/editor.js"></script>
 </body>

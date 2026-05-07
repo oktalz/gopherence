@@ -115,7 +115,7 @@ func renderMarkdown(s string) string {
 			if m[3] == "x" || m[3] == "X" {
 				checked = ` checked="checked"`
 			}
-			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:none;\"><input type=\"checkbox\" disabled" + checked + "> " + renderInlineMarkdown(m[4]) + "</li>")
+			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:none;\"><input type=\"checkbox\" disabled" + checked + " style=\"width:1em; height:1em; vertical-align:-0.15em; margin-right:0.4em;\"> " + renderInlineMarkdown(m[4]) + "</li>")
 			continue
 		}
 
@@ -203,13 +203,15 @@ func renderInlineMarkdown(s string) string {
 	reImg := regexp.MustCompile(`!\[(.*?)\]\((.*?)\)`)
 	s = reImg.ReplaceAllString(s, `<img alt="$1" src="$2" />`)
 
-	// Links
+	// Links — rel="noopener noreferrer" denies the opened tab access to
+	// window.opener (tabnabbing / XSS pivot) and strips the Referer header
+	// so the destination can't see what deck linked it.
 	reLink := regexp.MustCompile(`\[(.*?)\]\((.*?)\)`)
-	s = reLink.ReplaceAllString(s, `<a href="$2" target="_blank">$1</a>`)
+	s = reLink.ReplaceAllString(s, `<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>`)
 
 	// Auto links
 	reAutoLink := regexp.MustCompile("&" + "lt;(https?://.*?)" + "&" + "gt;")
-	s = reAutoLink.ReplaceAllString(s, `<a href="$1" target="_blank">$1</a>`)
+	s = reAutoLink.ReplaceAllString(s, `<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>`)
 
 	// Bold and Italic
 	reBoldItalic1 := regexp.MustCompile(`\*\*\*(.*?)\*\*\*`)

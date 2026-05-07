@@ -18,6 +18,15 @@
     if (u) sessionStorage.setItem(USER_KEY, u);
   };
 
+  // The server issues a non-HttpOnly `slides_csrf` cookie alongside the
+  // bearer token; we echo it back in X-CSRF-Token on every state-changing
+  // request. Reading it from document.cookie is safe because SameSite=Strict
+  // prevents another origin from inducing the browser to send our cookies.
+  function getCsrf() {
+    const m = document.cookie.match(/(?:^|;\s*)slides_csrf=([^;]*)/);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
   // ---------- Modal ----------
   let modalEl = null;
   let modalResolve = null;
@@ -33,8 +42,8 @@
       <div class="auth-card" style="background:#1f1f1f;color:#eee;border:1px solid #333;
            border-radius:6px;padding:24px;min-width:360px;max-width:420px;
            box-shadow:0 8px 32px rgba(0,0,0,0.5);">
-        <h2 id="auth-title" style="margin:0 0 4px;font-size:18px;">Unlock</h2>
-        <p id="auth-sub" style="margin:0 0 16px;color:#aaa;font-size:13px;"></p>
+        <h2 style="margin:0 0 4px;font-size:18px;">Unlock</h2>
+        <p style="margin:0 0 16px;color:#aaa;font-size:13px;">This deck requires a passcode to edit, run terminals, or save files.</p>
         <label style="display:block;margin-bottom:8px;color:#aaa;font-size:12px;
                text-transform:uppercase;letter-spacing:0.5px;">Email</label>
         <input id="auth-user" type="email" autocomplete="email"
@@ -48,14 +57,6 @@
                style="width:100%;box-sizing:border-box;background:#111;color:#eee;
                       border:1px solid #444;border-radius:4px;padding:8px;
                       font:inherit;">
-        <div id="auth-pass2-row" style="display:none;margin-top:12px;">
-          <label style="display:block;margin-bottom:8px;color:#aaa;font-size:12px;
-                 text-transform:uppercase;letter-spacing:0.5px;">Confirm passcode</label>
-          <input id="auth-pass2" type="password" autocomplete="new-password"
-                 style="width:100%;box-sizing:border-box;background:#111;color:#eee;
-                        border:1px solid #444;border-radius:4px;padding:8px;
-                        font:inherit;">
-        </div>
         <div id="auth-err" style="margin-top:10px;color:#ff8080;font-size:13px;min-height:18px;"></div>
         <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px;">
           <button id="auth-cancel" type="button"
@@ -75,7 +76,7 @@
       if (modalResolve) { modalResolve(null); modalResolve = null; }
     };
     $('auth-ok').onclick = submitModal;
-    [$('auth-user'), $('auth-pass'), $('auth-pass2')].forEach(input => {
+    [$('auth-user'), $('auth-pass')].forEach(input => {
       input.addEventListener('keydown', e => {
         if (e.key === 'Enter') { e.preventDefault(); submitModal(); }
         if (e.key === 'Escape') {
@@ -96,15 +97,8 @@
   function showModal(state) {
     ensureModal();
     const $ = id => modalEl.querySelector('#' + id);
-    const setMode = state.set;
-    $('auth-title').textContent = setMode ? 'Set passcode' : 'Unlock';
-    $('auth-sub').textContent = setMode
-      ? 'No passcode is configured for this deck yet. Enter your email and a passcode now — your email is used for the avatar (Gravatar) and labelling collaborator presence.'
-      : 'This deck requires a passcode to edit, run terminals, or save files.';
-    $('auth-pass2-row').style.display = setMode ? 'block' : 'none';
     $('auth-user').value = state.username || sessionStorage.getItem(USER_KEY) || '';
     $('auth-pass').value = '';
-    $('auth-pass2').value = '';
     showError('');
     modalEl.style.display = 'flex';
     setTimeout(() => $('auth-user').focus(), 30);
@@ -118,61 +112,49 @@
     const $ = id => modalEl.querySelector('#' + id);
     const username = $('auth-user').value.trim().toLowerCase();
     const passcode = $('auth-pass').value;
-    const setMode = $('auth-pass2-row').style.display !== 'none';
     if (!username) { showError('Email is required.'); return; }
     if (!/^\S+@\S+\.\S+$/.test(username)) { showError('Please enter a valid email address.'); return; }
     if (!passcode)  { showError('Passcode is required.'); return; }
-    if (setMode) {
-      if (passcode.length < 4) { showError('Passcode must be at least 4 characters.'); return; }
-      if (passcode !== $('auth-pass2').value) { showError('Passcodes do not match.'); return; }
-      try {
-        const resp = await fetch('/api/passcode/set', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, passcode }),
-        });
-        if (!resp.ok) { showError(await resp.text() || 'Failed to set passcode.'); return; }
-        const j = await resp.json();
-        setToken(j.token, username);
-        hideModal();
-        if (modalResolve) { modalResolve(j.token); modalResolve = null; }
-      } catch (e) { showError('Network error: ' + e.message); }
-    } else {
-      try {
-        const resp = await fetch('/api/passcode/verify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, passcode }),
-        });
-        if (!resp.ok) { showError(await resp.text() || 'Incorrect passcode.'); return; }
-        const j = await resp.json();
-        setToken(j.token, username);
-        hideModal();
-        if (modalResolve) { modalResolve(j.token); modalResolve = null; }
-      } catch (e) { showError('Network error: ' + e.message); }
-    }
+    try {
+      const resp = await fetch('/api/passcode/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, passcode }),
+      });
+      if (!resp.ok) { showError(await resp.text() || 'Incorrect passcode.'); return; }
+      const j = await resp.json();
+      setToken(j.token, username);
+      hideModal();
+      if (modalResolve) { modalResolve(j.token); modalResolve = null; }
+    } catch (e) { showError('Network error: ' + e.message); }
   }
 
   // Returns a promise that resolves with the token (or null if cancelled, or
   // 'no-admin' when the server is running with auth disabled).
   async function ensureToken() {
     if (getToken()) return getToken();
-    const status = await fetch('/api/passcode/status').then(r => r.json()).catch(() => ({ set: false }));
+    const status = await fetch('/api/passcode/status').then(r => r.json()).catch(() => ({}));
     if (status.noAdmin) return 'no-admin';
     return new Promise(resolve => {
       modalResolve = resolve;
-      showModal({ set: !status.set, username: status.username });
+      showModal({ username: status.username });
     });
   }
 
-  // authedFetch: like fetch, but injects the bearer token and re-prompts on
-  // 401 (then retries once). The wrapped call returns the second response.
-  // When the server runs with --no-admin we skip the bearer header entirely.
+  // authedFetch: like fetch, but injects the bearer token, attaches the CSRF
+  // double-submit header on mutating methods, and re-prompts on 401 (then
+  // retries once). The wrapped call returns the second response. When the
+  // server runs with --no-admin we skip the bearer header entirely.
   async function authedFetch(input, init = {}) {
     const doFetch = async () => {
       const t = getToken();
       const headers = new Headers(init.headers || {});
       if (t && t !== 'no-admin') headers.set('Authorization', 'Bearer ' + t);
+      const method = (init.method || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+        const csrf = getCsrf();
+        if (csrf) headers.set('X-CSRF-Token', csrf);
+      }
       return fetch(input, { ...init, headers });
     };
     let resp = await doFetch();
@@ -187,6 +169,7 @@
 
   global.SlidesAuth = {
     getToken,
+    getCsrf,
     ensureToken,
     authedFetch,
     showModal,

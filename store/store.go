@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,7 +48,7 @@ var (
 // is missing or unparseable. Used by If-Match checks where we only need the
 // version, not the whole slide. Caller must hold the per-id lock.
 func (s *Store) readSlideVersion(id string) int64 {
-	b, err := os.ReadFile(s.slidePath(id))
+	b, err := s.slidesRoot.ReadFile(id + ".json")
 	if err != nil {
 		return 0
 	}
@@ -79,18 +80,54 @@ func (s *Store) readDeckVersion() int64 {
 type Store struct {
 	root string
 
+	// assetsRoot confines all asset-directory operations (read, write, list,
+	// rename, delete, upload, terminal-shell working dir) to <root>/assets.
+	// Any user-controlled path that ends up at a Root method is rejected by
+	// the kernel if it escapes via "..", absolute path, or symlink — so the
+	// "is the deck the only filesystem the server can touch?" guarantee is
+	// enforced at the OS layer rather than by string checks. See
+	// https://go.dev/blog/osroot.
+	assetsRoot *os.Root
+
+	// slidesRoot does the same for <root>/slides — slide JSON read/write/
+	// delete go through this root, so even if validID() ever regressed and
+	// let a "../" through, the kernel would still refuse to escape the
+	// slides directory.
+	slidesRoot *os.Root
+
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+
+	// globalMu serializes structural operations (RewriteAssetRefs,
+	// RescaleCanvas) against every other writer. Single-entity writers
+	// (WriteSlide / WriteDeck / Merge* / DeleteSlide / WritePasscode)
+	// take RLock so they can still run in parallel with each other; the
+	// per-id locks above continue to protect any one entity from itself.
+	// Structural ops take Lock — exclusive — so they get an atomic view
+	// of the slide set with no other writer interleaving partial state.
+	// Readers are unsynchronized; atomic file writes give them either-or
+	// semantics.
+	globalMu sync.RWMutex
 }
 
 func Open(root string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Join(root, slidesDir), deckDPerm); err != nil {
+	slidesAbs := filepath.Join(root, slidesDir)
+	if err := os.MkdirAll(slidesAbs, deckDPerm); err != nil {
 		return nil, fmt.Errorf("mkdir slides: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(root, assetsDir), deckDPerm); err != nil {
+	slidesRoot, err := os.OpenRoot(slidesAbs)
+	if err != nil {
+		return nil, fmt.Errorf("open slides root: %w", err)
+	}
+	assetsAbs := filepath.Join(root, assetsDir)
+	if err := os.MkdirAll(assetsAbs, deckDPerm); err != nil {
 		return nil, fmt.Errorf("mkdir assets: %w", err)
 	}
-	s := &Store{root: root, locks: map[string]*sync.Mutex{}}
+	assetsRoot, err := os.OpenRoot(assetsAbs)
+	if err != nil {
+		return nil, fmt.Errorf("open assets root: %w", err)
+	}
+	s := &Store{root: root, assetsRoot: assetsRoot, slidesRoot: slidesRoot, locks: map[string]*sync.Mutex{}}
 	if _, err := os.Stat(filepath.Join(root, deckFile)); errors.Is(err, os.ErrNotExist) {
 		if _, err := s.WriteDeck(model.Deck{
 			Title:  filepath.Base(root),
@@ -216,6 +253,12 @@ func (s *Store) ensureGitignore(pattern string) error {
 
 func (s *Store) AssetsDir() string { return filepath.Join(s.root, assetsDir) }
 
+// AssetsRoot returns the os.Root confined to <deck>/assets. All handlers that
+// touch user-supplied filenames inside the assets tree (upload, rename,
+// delete, list, serve, terminal cwd) should go through this root so the
+// kernel enforces the boundary instead of string-prefix checks.
+func (s *Store) AssetsRoot() *os.Root { return s.assetsRoot }
+
 func (s *Store) lockFor(key string) *sync.Mutex {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -247,6 +290,8 @@ func (s *Store) ReadDeck() (model.Deck, error) {
 }
 
 func (s *Store) WriteDeck(d model.Deck) (model.Deck, error) {
+	s.globalMu.RLock()
+	defer s.globalMu.RUnlock()
 	m := s.lockFor("@deck")
 	m.Lock()
 	defer m.Unlock()
@@ -257,6 +302,8 @@ func (s *Store) WriteDeck(d model.Deck) (model.Deck, error) {
 // expected. Returns ErrVersionMismatch when stale. expected==0 means "no
 // version check" (legacy clients).
 func (s *Store) WriteDeckIfMatch(d model.Deck, expected int64) (model.Deck, error) {
+	s.globalMu.RLock()
+	defer s.globalMu.RUnlock()
 	m := s.lockFor("@deck")
 	m.Lock()
 	defer m.Unlock()
@@ -269,9 +316,14 @@ func (s *Store) WriteDeckIfMatch(d model.Deck, expected int64) (model.Deck, erro
 	return s.writeDeckLocked(d)
 }
 
-// writeDeckLocked is the inner write — caller must hold @deck lock. Bumps
-// Version monotonically (incoming Version is ignored; server is authoritative).
-// Returns the deck as written so callers can echo the new Version back.
+// writeDeckLocked is the inner write. Caller must already have exclusive
+// write access to the deck — either by holding the @deck per-id lock, or
+// by holding globalMu exclusively (used by bulk operations like
+// RescaleCanvas).
+//
+// Bumps Version monotonically (incoming Version is ignored; server is
+// authoritative). Returns the deck as written so callers can echo the new
+// Version back.
 func (s *Store) writeDeckLocked(d model.Deck) (model.Deck, error) {
 	if d.Canvas.Width == 0 || d.Canvas.Height == 0 {
 		d.Canvas = model.DefaultCanvas()
@@ -297,7 +349,7 @@ func (s *Store) ReadSlide(id string) (model.Slide, error) {
 	if !validID(id) {
 		return sl, fmt.Errorf("invalid id")
 	}
-	b, err := os.ReadFile(s.slidePath(id))
+	b, err := s.slidesRoot.ReadFile(id + ".json")
 	if errors.Is(err, os.ErrNotExist) {
 		return sl, ErrNotFound
 	}
@@ -320,6 +372,11 @@ func (s *Store) WriteSlide(sl model.Slide) (model.Slide, error) {
 	if err := model.ValidateNoNestedContainers(sl.Elements); err != nil {
 		return sl, fmt.Errorf("invalid slide: %w", err)
 	}
+	if err := model.ValidateCharts(sl.Elements); err != nil {
+		return sl, fmt.Errorf("invalid slide: %w", err)
+	}
+	s.globalMu.RLock()
+	defer s.globalMu.RUnlock()
 	m := s.lockFor(sl.ID)
 	m.Lock()
 	defer m.Unlock()
@@ -336,6 +393,11 @@ func (s *Store) WriteSlideIfMatch(sl model.Slide, expected int64) (model.Slide, 
 	if err := model.ValidateNoNestedContainers(sl.Elements); err != nil {
 		return sl, fmt.Errorf("invalid slide: %w", err)
 	}
+	if err := model.ValidateCharts(sl.Elements); err != nil {
+		return sl, fmt.Errorf("invalid slide: %w", err)
+	}
+	s.globalMu.RLock()
+	defer s.globalMu.RUnlock()
 	m := s.lockFor(sl.ID)
 	m.Lock()
 	defer m.Unlock()
@@ -348,7 +410,12 @@ func (s *Store) WriteSlideIfMatch(sl model.Slide, expected int64) (model.Slide, 
 	return s.writeSlideLocked(sl)
 }
 
-// writeSlideLocked is the inner write — caller must hold the per-id lock.
+// writeSlideLocked is the inner write. Caller must already have exclusive
+// write access to this slide — either by holding the per-id lock, or by
+// holding globalMu exclusively (which excludes every other writer at the
+// store level and is what bulk operations like RewriteAssetRefs and
+// RescaleCanvas rely on instead of taking N per-id locks).
+//
 // Bumps Version monotonically (incoming Version is ignored). Returns the slide
 // as written (with the new Version) so callers can echo it back to clients.
 func (s *Store) writeSlideLocked(sl model.Slide) (model.Slide, error) {
@@ -356,7 +423,7 @@ func (s *Store) writeSlideLocked(sl model.Slide) (model.Slide, error) {
 		sl.Elements = []model.Element{}
 	}
 	sl.Version = s.readSlideVersion(sl.ID) + 1
-	if err := writeJSONAtomic(s.slidePath(sl.ID), sl); err != nil {
+	if err := writeJSONAtomicInRoot(s.slidesRoot, sl.ID+".json", sl); err != nil {
 		return sl, err
 	}
 	if err := s.snapshotSlide(sl); err != nil {
@@ -471,10 +538,12 @@ func (s *Store) DeleteSlide(id string) error {
 	if !validID(id) {
 		return fmt.Errorf("invalid id")
 	}
+	s.globalMu.RLock()
+	defer s.globalMu.RUnlock()
 	m := s.lockFor(id)
 	m.Lock()
 	defer m.Unlock()
-	err := os.Remove(s.slidePath(id))
+	err := s.slidesRoot.Remove(id + ".json")
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrNotFound
 	}
@@ -486,23 +555,36 @@ func (s *Store) DeleteSlide(id string) error {
 // `assets/<old>` and `/assets/<old>` forms are matched. If newName is empty,
 // references are cleared instead of rewritten. Returns the number of slides
 // modified.
+//
+// Holds globalMu (exclusive) for the duration so no concurrent slide writer
+// can interleave: without this, a slide write that lands between our read
+// and our write inside the loop would be silently overwritten with the
+// stale version, and a slide created mid-scan would have its asset refs
+// missed entirely.
 func (s *Store) RewriteAssetRefs(oldName, newName string) (int, error) {
 	if oldName == "" || oldName == newName {
 		return 0, nil
 	}
+	s.globalMu.Lock()
+	defer s.globalMu.Unlock()
 	ids, err := s.ListSlideFiles()
 	if err != nil {
 		return 0, err
 	}
 	updated := 0
 	for _, id := range ids {
-		sl, err := s.ReadSlide(id)
+		// readSlideUnlocked / writeSlideLocked: per-id locks are not needed
+		// while globalMu is held exclusively — every other writer is blocked
+		// at globalMu.RLock(), so we already have exclusive access to this
+		// slide. Skipping the per-id lock keeps this loop simple and avoids
+		// taking N locks just to satisfy a contract that no one is racing.
+		sl, err := s.readSlideUnlocked(id)
 		if err != nil {
 			return updated, fmt.Errorf("read slide %s: %w", id, err)
 		}
 		changed := rewriteSlideAssetRefs(&sl, oldName, newName)
 		if changed {
-			if _, err := s.WriteSlide(sl); err != nil {
+			if _, err := s.writeSlideLocked(sl); err != nil {
 				return updated, fmt.Errorf("write slide %s: %w", id, err)
 			}
 			updated++
@@ -611,7 +693,12 @@ func matchesAssetPath(src, name string) bool {
 }
 
 func (s *Store) ListSlideFiles() ([]string, error) {
-	entries, err := os.ReadDir(filepath.Join(s.root, slidesDir))
+	dir, err := s.slidesRoot.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return nil, err
 	}
@@ -628,10 +715,6 @@ func (s *Store) ListSlideFiles() ([]string, error) {
 	}
 	sort.Strings(ids)
 	return ids, nil
-}
-
-func (s *Store) slidePath(id string) string {
-	return filepath.Join(s.root, slidesDir, id+".json")
 }
 
 func writeJSONAtomic(path string, v any) error {
@@ -658,6 +741,43 @@ func writeJSONAtomic(path string, v any) error {
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// writeJSONAtomicInRoot is writeJSONAtomic confined to an os.Root. The temp
+// file is created in the same root-relative directory as the destination so
+// the rename is on the same filesystem (atomic) and never crosses the root
+// boundary. name must be the root-relative target path.
+func writeJSONAtomicInRoot(root *os.Root, name string, v any) error {
+	dir := filepath.Dir(name)
+	if dir == "" {
+		dir = "."
+	}
+	// os.Root has no CreateTemp; pick a unique temp name we control.
+	var rb [8]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		return err
+	}
+	tmpName := filepath.Join(dir, fmt.Sprintf(".tmp-%x", rb))
+	tmp, err := root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, deckPerm)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(tmp)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		tmp.Close()
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = root.Remove(tmpName)
+		return err
+	}
+	if err := root.Rename(tmpName, name); err != nil {
+		_ = root.Remove(tmpName)
 		return err
 	}
 	return nil

@@ -111,8 +111,7 @@ func (d *deps) presenceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		SlideID   string   `json:"slideId"`
 		Selection []string `json:"selection"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
 	if req.SessionID == "" {
@@ -144,8 +143,7 @@ func (d *deps) presenceLeave(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SessionID string `json:"sessionId"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
+	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
 	if req.SessionID == "" {
