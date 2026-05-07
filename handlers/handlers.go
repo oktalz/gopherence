@@ -97,6 +97,14 @@ type deps struct {
 
 	// Per-IP rate limiter for POST /api/passcode/verify. In-memory only.
 	verifyRL *rateLimiter
+
+	// pageGateOK tracks the set of valid `slides_page_ok` cookie values.
+	// See pageGate / issuePageGate. In-memory only — a server restart wipes
+	// every "page-load" credential, which is fine: the user re-logs in and
+	// gets a fresh one. The set, not a session map, because the cookie is
+	// only "this browser knows the passcode", not a session identifier.
+	pageGateMu sync.RWMutex
+	pageGateOK map[string]struct{}
 }
 
 type authToken struct {
@@ -204,6 +212,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		slideSubs:      map[chan SlideEvent]struct{}{},
 		deckSubs:       map[chan DeckEvent]struct{}{},
 		verifyRL:       newRateLimiter(),
+		pageGateOK:     map[string]struct{}{},
 	}
 	d.initPresence()
 
@@ -216,7 +225,13 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /view", d.serveViewer)
 	mux.HandleFunc("GET /print", d.servePrint)
 	mux.HandleFunc("GET /login", d.serveLogin)
-	mux.HandleFunc("GET /editor", d.auth(d.serveEditor))
+	// /editor is gated via a "page-load" cookie (slides_page_ok) issued by
+	// /api/passcode/verify. The cookie is intentionally not used as a session
+	// — sessions for API calls live in sessionStorage so each tab is
+	// independent — it's only "this browser has knownthe passcode at some
+	// point recently". An attacker who steals the cookie can load the static
+	// HTML shell (which contains no deck data) but can't make any API call.
+	mux.HandleFunc("GET /editor", d.pageGate(d.serveEditor))
 
 	mux.HandleFunc("GET /assets/", d.serveAsset)
 	mux.HandleFunc("GET /static/", ui.ServeStatic)
@@ -314,20 +329,12 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 			h.ServeHTTP(w, r)
 			return
 		}
-		token := ""
-		hdr := r.Header.Get("Authorization")
-		const pfx = "Bearer "
-		if strings.HasPrefix(hdr, pfx) {
-			token = strings.TrimPrefix(hdr, pfx)
-		} else if c, err := r.Cookie("slides_token"); err == nil {
-			token = c.Value
-		}
-
+		// Bearer-header only. We deliberately don't fall back to a cookie
+		// because cookies are origin-wide — a second tab logging in would
+		// clobber the first tab's session. sessionStorage on the client +
+		// Authorization header on the wire keeps each tab independent.
+		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if token == "" {
-			if r.URL.Path == "/editor" {
-				http.Redirect(w, r, "/login", http.StatusSeeOther)
-				return
-			}
 			http.Error(w, "missing or invalid token", http.StatusUnauthorized)
 			return
 		}
@@ -335,7 +342,13 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 		d.authMu.RLock()
 		entry, ok := d.tokens[token]
 		d.authMu.RUnlock()
-		if !ok || time.Now().After(entry.expires) {
+		// A session is also "stale" if it predates CSRF wiring (entry.csrf
+		// empty). Forcing it through the same expired-token path means the
+		// browser drops it, the user re-logs in, and the new session has a
+		// CSRF token attached. Otherwise the user would be stuck with 403
+		// on every mutating request until they manually cleared cookies.
+		stale := !ok || time.Now().After(entry.expires) || entry.csrf == ""
+		if stale {
 			if ok {
 				d.authMu.Lock()
 				delete(d.tokens, token)
@@ -352,15 +365,102 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 		// read APIs) are exempt — they have no side effects. The token is
 		// bound 1:1 to the bearer session, so leaking the cookie alone is not
 		// enough to forge requests from another origin.
+		//
+		// On mismatch we evict the session and return 401, not 403. Reasoning:
+		// if a request reaches us with a valid bearer but a wrong/missing
+		// CSRF token, the most common cause is that the client and server
+		// got out of sync — e.g. the user logged in twice (or in another
+		// tab) so the cookie now points to a newer session than the bearer
+		// in sessionStorage. 403 leaves the client wedged because authedFetch
+		// only retries on 401. 401 + eviction triggers the re-auth modal,
+		// the user logs in fresh, both sides become consistent, and they
+		// keep working. A real cross-origin CSRF attacker can't satisfy
+		// re-auth either, so this is no weaker than rejecting outright.
 		if csrfRequiredFor(r.Method) {
 			supplied := r.Header.Get("X-CSRF-Token")
+			cookieCSRF := ""
+			if c, err := r.Cookie("slides_csrf"); err == nil {
+				cookieCSRF = c.Value
+			}
 			if supplied == "" || supplied != entry.csrf {
-				http.Error(w, "missing or invalid CSRF token", http.StatusForbidden)
+				log.Printf("auth: CSRF reject method=%s path=%s bearer_prefix=%q have_header=%v header_prefix=%q cookie_prefix=%q expected_prefix=%q — evicting session, returning 401",
+					r.Method, r.URL.Path, csrfPrefix(token), supplied != "", csrfPrefix(supplied), csrfPrefix(cookieCSRF), csrfPrefix(entry.csrf))
+				d.authMu.Lock()
+				delete(d.tokens, token)
+				d.authMu.Unlock()
+				http.Error(w, "csrf token mismatch — please sign in again", http.StatusUnauthorized)
 				return
 			}
 		}
 		h.ServeHTTP(w, r)
 	}
+}
+
+// csrfPrefix returns the first 8 chars of a CSRF token for logging — enough
+// to disambiguate "different value" vs "same value" mismatches without
+// printing the full secret.
+func csrfPrefix(s string) string {
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
+}
+
+// pageGate is a lightweight wrapper for HTML page handlers (e.g. /editor).
+// It checks for a `slides_page_ok` cookie and redirects to /login if absent.
+// The cookie is set by /api/passcode/verify and /api/passcode/set; it is
+// intentionally NOT a session identifier — API auth uses sessionStorage +
+// the Authorization header, so each browser tab carries its own session
+// without cookies clobbering across tabs. The page-gate cookie just says
+// "this browser has authenticated against this deck recently" and is enough
+// to gate access to the static HTML shell.
+//
+// --no-admin disables the gate, matching the API auth middleware.
+func (d *deps) pageGate(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if d.noAdmin {
+			h.ServeHTTP(w, r)
+			return
+		}
+		c, err := r.Cookie(pageGateCookie)
+		if err != nil || c.Value == "" {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		d.pageGateMu.RLock()
+		_, ok := d.pageGateOK[c.Value]
+		d.pageGateMu.RUnlock()
+		if !ok {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}
+}
+
+// pageGateCookie is the cookie name used by pageGate above. Constant so
+// the issuance and the check stay in sync.
+const pageGateCookie = "slides_page_ok"
+
+// issuePageGate generates a fresh page-gate marker, records it in the
+// in-memory set, and writes it to the response as an HttpOnly cookie. The
+// caller (passcodeSet / passcodeVerify) invokes this on every successful
+// login so a returning user gets a refreshed cookie.
+func (d *deps) issuePageGate(w http.ResponseWriter) {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	val := hex.EncodeToString(b[:])
+	d.pageGateMu.Lock()
+	d.pageGateOK[val] = struct{}{}
+	d.pageGateMu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name:     pageGateCookie,
+		Value:    val,
+		Path:     "/",
+		Expires:  time.Now().Add(30 * 24 * time.Hour),
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
 }
 
 // csrfRequiredFor reports whether a request method needs the X-CSRF-Token
@@ -449,22 +549,25 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("auth: passcode accepted for user=%q (stored=%q)", username, p.Username)
 	tok, csrf := d.issueToken(username)
+	// Page-gate cookie so the browser can later load /editor without an API
+	// call. NOT a session — sessions live in sessionStorage on the client and
+	// in d.tokens here, keyed by the bearer above. The cookie just proves
+	// "this browser knows the passcode".
+	d.issuePageGate(w)
+	// Evict any leftover legacy cookies (slides_token / slides_csrf) from
+	// older versions where the session itself was stored in cookies.
 	setAuthCookies(w, tok, csrf)
 	writeJSON(w, map[string]string{"token": tok, "csrf": csrf, "username": username})
 }
 
 // tokenFromRequest extracts the bearer token from either the Authorization
-// header, the slides_token cookie, or a `token` query parameter (the last is
-// for WebSocket handshakes — browsers can't set custom headers on `new
-// WebSocket(url)`, so a query-string fallback is the standard workaround).
+// header or a `token` query parameter. The query-param fallback exists for
+// EventSource and WebSocket handshakes — browsers don't let you set custom
+// headers on those — so SSE clients append `?token=…` from sessionStorage.
+// No cookie fallback: cookies are origin-wide and would clobber across tabs.
 func tokenFromRequest(r *http.Request) string {
-	hdr := r.Header.Get("Authorization")
-	const pfx = "Bearer "
-	if strings.HasPrefix(hdr, pfx) {
-		return strings.TrimPrefix(hdr, pfx)
-	}
-	if c, err := r.Cookie("slides_token"); err == nil {
-		return c.Value
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		return tok
 	}
 	return r.URL.Query().Get("token")
 }
@@ -526,29 +629,23 @@ func (d *deps) issueToken(username string) (token, csrf string) {
 	return token, csrf
 }
 
-// setAuthCookies writes the session cookie pair: HttpOnly+SameSite=Strict for
-// the bearer token and a JS-readable companion `slides_csrf` whose value the
-// client must echo in X-CSRF-Token on every state-changing request. Strict
-// keeps both cookies off cross-origin top-level navigations, which closes the
-// remaining browser-driven CSRF window for the terminal endpoint.
-func setAuthCookies(w http.ResponseWriter, token, csrf string) {
-	expires := time.Now().Add(12 * time.Hour)
-	http.SetCookie(w, &http.Cookie{
-		Name:     "slides_token",
-		Value:    token,
-		Path:     "/",
-		Expires:  expires,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
-	http.SetCookie(w, &http.Cookie{
-		Name:     "slides_csrf",
-		Value:    csrf,
-		Path:     "/",
-		Expires:  expires,
-		HttpOnly: false, // JS must read this to put it in the X-CSRF-Token header
-		SameSite: http.SameSiteStrictMode,
-	})
+// setAuthCookies used to write a `slides_token` + `slides_csrf` cookie pair,
+// but cookies are origin-wide which broke the "presenter has editor + viewer
+// open in separate tabs" workflow: each tab needs its own session, but a
+// second login in any tab would clobber the cookies the first tab depends on.
+// Auth is now sessionStorage-only (per-tab), so this is a no-op kept solely
+// to evict any leftover cookies a returning user might still have from a
+// prior session.
+func setAuthCookies(w http.ResponseWriter, _, _ string) {
+	for _, name := range []string{"slides_token", "slides_csrf"} {
+		http.SetCookie(w, &http.Cookie{
+			Name:    name,
+			Value:   "",
+			Path:    "/",
+			Expires: time.Unix(0, 0),
+			MaxAge:  -1,
+		})
+	}
 }
 
 func (d *deps) serveLogin(w http.ResponseWriter, _ *http.Request) {

@@ -18,6 +18,27 @@ func Slide(d model.Deck, sl model.Slide) string {
 	return slideHTML(d, sl, false)
 }
 
+// assetURL turns the on-disk asset path stored on an element (e.g.
+// `code/main.go`, `pics/logo.png`) into the URL the browser uses to
+// fetch it (`/assets/code/main.go`).
+//
+// External URLs (`http://`, `https://`, `data:`) and absolute-path URLs
+// (already starting with `/`) are returned unchanged so authors retain
+// the escape hatch when they need it.
+func assetURL(p string) string {
+	if p == "" {
+		return ""
+	}
+	switch {
+	case strings.HasPrefix(p, "http://"),
+		strings.HasPrefix(p, "https://"),
+		strings.HasPrefix(p, "data:"),
+		strings.HasPrefix(p, "/"):
+		return p
+	}
+	return "/assets/" + p
+}
+
 // SlideForPrint renders the slide with all property-delta actions
 // pre-applied, so each element appears at its post-animation end state.
 // Animation data attributes are omitted because nothing should animate
@@ -64,7 +85,7 @@ func slideBackground(d model.Deck, sl model.Slide) string {
 	}
 	if image != "" {
 		fmt.Fprintf(&s, "background-image:url('%s');background-size:cover;background-position:center;",
-			html.EscapeString(image))
+			html.EscapeString(assetURL(image)))
 	}
 	if d.Theme.FontFamily != "" {
 		fmt.Fprintf(&s, "font-family:%s;", html.EscapeString(d.Theme.FontFamily))
@@ -296,7 +317,7 @@ func renderImage(b *strings.Builder, el model.Element, style string, c model.Ima
 		fit = "contain"
 	}
 	fmt.Fprintf(b, `<div class="el el-image"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
-		animAttrs(el), style, html.EscapeString(c.Src), html.EscapeString(fit))
+		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), html.EscapeString(fit))
 }
 
 // renderGIF renders the same <img> tag as renderImage but tagged with the
@@ -308,7 +329,7 @@ func renderGIF(b *strings.Builder, el model.Element, style string, c model.GIFCo
 		fit = "contain"
 	}
 	fmt.Fprintf(b, `<div class="el el-gif"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
-		animAttrs(el), style, html.EscapeString(c.Src), html.EscapeString(fit))
+		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), html.EscapeString(fit))
 }
 
 func renderVideo(b *strings.Builder, el model.Element, style string, c model.VideoContent) {
@@ -334,10 +355,10 @@ func renderVideo(b *strings.Builder, el model.Element, style string, c model.Vid
 		attrs.WriteString(" playsinline")
 	}
 	if c.Poster != "" {
-		fmt.Fprintf(&attrs, ` poster="%s"`, html.EscapeString(c.Poster))
+		fmt.Fprintf(&attrs, ` poster="%s"`, html.EscapeString(assetURL(c.Poster)))
 	}
 	fmt.Fprintf(b, `<div class="el el-video"%s style="%s"><video src="%s"%s style="width:100%%;height:100%%;object-fit:%s;display:block;background:#000"></video></div>`,
-		animAttrs(el), style, html.EscapeString(c.Src), attrs.String(), html.EscapeString(fit))
+		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), attrs.String(), html.EscapeString(fit))
 }
 
 func renderAudio(b *strings.Builder, el model.Element, style string, c model.AudioContent) {
@@ -358,7 +379,7 @@ func renderAudio(b *strings.Builder, el model.Element, style string, c model.Aud
 		attrs.WriteString(" muted")
 	}
 	fmt.Fprintf(b, `<div class="el el-audio"%s style="%s"><audio src="%s"%s style="width:100%%;height:100%%;display:block"></audio></div>`,
-		animAttrs(el), style, html.EscapeString(c.Src), attrs.String())
+		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), attrs.String())
 }
 
 // shapePolygons maps a shape name to a viewBox="0 0 100 100" polygon points string.
@@ -686,7 +707,7 @@ func renderContainer(b *strings.Builder, d model.Deck, el model.Element, c model
 		}
 		if c.Background.Image != "" {
 			fmt.Fprintf(&s, "background-image:url('%s');background-size:cover;background-position:center;",
-				html.EscapeString(c.Background.Image))
+				html.EscapeString(assetURL(c.Background.Image)))
 		}
 	}
 	if css := sanitizeCustomCSS(el.CustomCSS); css != "" {
@@ -849,14 +870,23 @@ func orInt(n, def int) int {
 // and reads `file` from inside it. The kernel rejects "..", absolute paths,
 // and symlinks that point outside the root, so a slide author cannot smuggle
 // `/etc/passwd` or `../../secrets.json` into a dynamic code element.
+//
+// `file` is a bare assets-relative path (e.g. `code/main.go`) — the same
+// shape stored in slide JSON. No tolerance for an `assets/` prefix; the
+// editor strips it on input and the renderer never emits it.
 func readDynamicAsset(deckRoot, file string) ([]byte, error) {
 	if deckRoot == "" {
 		return nil, fmt.Errorf("deck root not set")
+	}
+	rel := filepath.ToSlash(filepath.Clean(file))
+	if rel == "" || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
+		return nil, fmt.Errorf("invalid path")
 	}
 	root, err := os.OpenRoot(filepath.Join(deckRoot, "assets"))
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	return root.ReadFile(filepath.ToSlash(file))
+	return root.ReadFile(rel)
 }

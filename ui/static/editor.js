@@ -384,6 +384,35 @@ function applyHistorySnapshot(snap) {
 
 const $ = id => document.getElementById(id);
 
+// ---------- Asset path helpers ----------
+//
+// Slide JSON stores asset paths in their bare assets-relative form:
+//   `pics/logo.png`, `code/main.go`.
+// The renderer prepends `/assets/` when it emits HTML, and `/api/file`
+// strips a leading `assets/` if present. So the canonical on-disk shape
+// is bare. These helpers normalize what the picker / upload / inspector
+// hands us before we store it on an element.
+//
+// External references (`http://`, `https://`, `data:`) and absolute
+// paths starting with `/` are passed through unchanged — authors keep
+// the escape hatch when they want to point at a CDN or root-served URL.
+function stripAssetPrefix(p) {
+  if (!p) return '';
+  if (/^(https?:|data:)/i.test(p)) return p;
+  if (p.startsWith('/') && !p.startsWith('/assets/')) return p;
+  return p.replace(/^\/?assets\//, '').replace(/^\//, '');
+}
+
+// assetDisplayURL maps a stored path back to the URL the browser uses to
+// fetch the asset for the editor canvas preview. Mirrors what the
+// server renderer does at HTML emit time.
+function assetDisplayURL(p) {
+  if (!p) return '';
+  if (/^(https?:|data:)/i.test(p)) return p;
+  if (p.startsWith('/')) return p;
+  return '/assets/' + p;
+}
+
 // ---------- API ----------
 
 async function uploadFile(file, targetPath = '') {
@@ -1163,7 +1192,7 @@ async function boot() {
         transform: { scale: { x: 1, y: 1 }, rotate: 0, skew: { x: 0, y: 0 } },
         align: { h: 'center', v: 'middle' },
         z: maxZ + 1,
-        content: { src: '/' + path, fit: 'contain' },
+        content: { src: stripAssetPrefix(path), fit: 'contain' },
       });
     }
     commitDirty();
@@ -1331,7 +1360,7 @@ function renderCanvas(skipFit) {
   const sl = state.currentSlide;
   scaler.style.background = sl.background?.color || '#ffffff';
   if (sl.background?.image) {
-    scaler.style.backgroundImage = `url('${sl.background.image}')`;
+    scaler.style.backgroundImage = `url('${assetDisplayURL(sl.background.image)}')`;
     scaler.style.backgroundSize = 'cover';
     scaler.style.backgroundPosition = 'center';
   } else {
@@ -1470,7 +1499,7 @@ function fillContainer(node, el) {
   if (c.background) {
     if (c.background.color) node.style.backgroundColor = c.background.color;
     if (c.background.image) {
-      node.style.backgroundImage = `url('${c.background.image}')`;
+      node.style.backgroundImage = `url('${assetDisplayURL(c.background.image)}')`;
       node.style.backgroundSize = 'cover';
       node.style.backgroundPosition = 'center';
     }
@@ -1869,7 +1898,7 @@ function fillText(node, el) {
 function fillImage(node, el) {
   const c = el.content || {};
   const img = document.createElement('img');
-  img.src = c.src || '';
+  img.src = assetDisplayURL(c.src);
   img.style.width = '100%';
   img.style.height = '100%';
   img.style.objectFit = c.fit || 'contain';
@@ -1885,7 +1914,7 @@ function fillGIF(node, el) { fillImage(node, el); }
 function fillVideo(node, el) {
   const c = el.content || {};
   const v = document.createElement('video');
-  v.src = c.src || '';
+  v.src = assetDisplayURL(c.src);
   v.style.width = '100%';
   v.style.height = '100%';
   v.style.objectFit = c.fit || 'contain';
@@ -1895,7 +1924,7 @@ function fillVideo(node, el) {
   // first frame using preload="metadata" so the element isn't a black box.
   v.preload = 'metadata';
   v.muted = true;
-  if (c.poster) v.poster = c.poster;
+  if (c.poster) v.poster = assetDisplayURL(c.poster);
   // No native controls in editor; pointer events off so the canvas drag still works.
   v.style.pointerEvents = 'none';
   node.appendChild(v);
@@ -1904,7 +1933,7 @@ function fillVideo(node, el) {
 function fillAudio(node, el) {
   const c = el.content || {};
   const a = document.createElement('audio');
-  a.src = c.src || '';
+  a.src = assetDisplayURL(c.src);
   // Always show controls in the editor so the element is visible and selectable.
   a.controls = true;
   a.style.width = '100%';
@@ -2669,14 +2698,18 @@ function applyToBlock(out, to) {
   }
   if (to.transform) {
     out.transform = out.transform || { scale: { x: 1, y: 1 }, rotate: 0, skew: { x: 0, y: 0 } };
+    // Zero on Scale/Skew is treated as "inherit" — same convention as
+    // model.applyTo on the server and applyTo in viewer.html. See the
+    // ActionTransform doc comment for why pre-fix decks have explicit
+    // {x:0,y:0} baked into rotate-only actions.
     if (to.transform.scale) {
-      if (typeof to.transform.scale.x === 'number') out.transform.scale.x = to.transform.scale.x;
-      if (typeof to.transform.scale.y === 'number') out.transform.scale.y = to.transform.scale.y;
+      if (typeof to.transform.scale.x === 'number' && to.transform.scale.x !== 0) out.transform.scale.x = to.transform.scale.x;
+      if (typeof to.transform.scale.y === 'number' && to.transform.scale.y !== 0) out.transform.scale.y = to.transform.scale.y;
     }
     if (typeof to.transform.rotate === 'number') out.transform.rotate = to.transform.rotate;
     if (to.transform.skew) {
-      if (typeof to.transform.skew.x === 'number') out.transform.skew.x = to.transform.skew.x;
-      if (typeof to.transform.skew.y === 'number') out.transform.skew.y = to.transform.skew.y;
+      if (typeof to.transform.skew.x === 'number' && to.transform.skew.x !== 0) out.transform.skew.x = to.transform.skew.x;
+      if (typeof to.transform.skew.y === 'number' && to.transform.skew.y !== 0) out.transform.skew.y = to.transform.skew.y;
     }
   }
   if (typeof to.opacity === 'number') out.opacity = to.opacity;
@@ -3928,15 +3961,15 @@ function wireSlideInspector(sl) {
   });
   $('i-bgimg').oninput = () => {
     sl.background = sl.background || {};
-    sl.background.image = $('i-bgimg').value;
+    sl.background.image = stripAssetPrefix($('i-bgimg').value);
     markDirty(); renderCanvas();
   };
   $('i-bg-browse').onclick = async () => {
     const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
     if (picked) {
       sl.background = sl.background || {};
-      sl.background.image = picked;
-      $('i-bgimg').value = picked;
+      sl.background.image = stripAssetPrefix(picked);
+      $('i-bgimg').value = sl.background.image;
       commitDirty(); renderCanvas();
     }
   };
@@ -4224,13 +4257,25 @@ function actionRowHTML(el, a, i) {
           <div><label>H</label><input type="number" data-act-sh value="${a.to?.size?.h ?? visibleSize(el).h}"></div>
         </div>`;
       break;
-    case 'rotate':
+    case 'rotate': {
+      const dir = a.direction || 'shortest';
       body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Rotate (°)</label>
-          <input type="number" data-act-rot value="${a.to?.transform?.rotate ?? (el.transform?.rotate || 0)}">
-        </div></div>`;
+        <div class="grid-2" style="margin-top:4px">
+          <div>
+            <label>Rotate (°)</label>
+            <input type="number" data-act-rot value="${a.to?.transform?.rotate ?? (el.transform?.rotate || 0)}">
+          </div>
+          <div>
+            <label>Direction</label>
+            <select data-act-rot-dir>
+              <option value="shortest" ${dir === 'shortest' ? 'selected' : ''}>Shortest</option>
+              <option value="cw"       ${dir === 'cw'       ? 'selected' : ''}>Clockwise</option>
+              <option value="ccw"      ${dir === 'ccw'      ? 'selected' : ''}>Counter-clockwise</option>
+            </select>
+          </div>
+        </div>`;
       break;
+    }
     case 'opacity': {
       const opVal = a.to?.opacity ?? 1;
       body = `
@@ -4279,6 +4324,16 @@ function actionRowHTML(el, a, i) {
       <div class="grid-2" style="margin-top:4px">
         <div><label>Duration (ms)</label><input type="number" min="0" step="50" data-act-dur value="${dur}"></div>
         <div><label>Delay (ms)</label><input type="number" min="0" step="50" data-act-delay value="${delay}"></div>
+      </div>
+      <div style="margin-top:4px">
+        <label>Easing</label>
+        <select data-act-ease>
+          <option value="ease"        ${(a.easing || 'ease') === 'ease'        ? 'selected' : ''}>ease</option>
+          <option value="linear"      ${a.easing === 'linear'      ? 'selected' : ''}>linear</option>
+          <option value="ease-in"     ${a.easing === 'ease-in'     ? 'selected' : ''}>ease-in</option>
+          <option value="ease-out"    ${a.easing === 'ease-out'    ? 'selected' : ''}>ease-out</option>
+          <option value="ease-in-out" ${a.easing === 'ease-in-out' ? 'selected' : ''}>ease-in-out</option>
+        </select>
       </div>
       ${body}
     </div>`;
@@ -5089,13 +5144,14 @@ function wireInitInspector(el) {
   };
 }
 
-// Convert an existing action to a new type. Preserves trigger/duration
-// but resets the type-specific fields.
+// Convert an existing action to a new type. Preserves trigger/duration/
+// delay/easing but resets the type-specific fields.
 function convertActionType(a, typeKey, el) {
   const fresh = defaultActionFor(el, typeKey);
   fresh.trigger  = a.trigger || 'click';
   fresh.duration = a.duration || 500;
-  if (a.delay) fresh.delay = a.delay;
+  if (a.delay)  fresh.delay  = a.delay;
+  if (a.easing) fresh.easing = a.easing;
   return fresh;
 }
 
@@ -5150,6 +5206,14 @@ function wireAnimationInspector(el) {
       if (v) acts[i].delay = v; else delete acts[i].delay;
       markDirty();
     };
+    const easeSel = get('[data-act-ease]');
+    if (easeSel) easeSel.onchange = () => {
+      const acts = ensureActionsArray(el);
+      // Drop the field when the value is the default so JSON stays terse.
+      if (easeSel.value && easeSel.value !== 'ease') acts[i].easing = easeSel.value;
+      else delete acts[i].easing;
+      markDirty();
+    };
 
     // Type-specific.
     const dirSel = get('[data-act-dir]');
@@ -5196,6 +5260,15 @@ function wireAnimationInspector(el) {
       acts[i].to.transform.rotate = parseInt(rot.value, 10) || 0;
       markDirty();
     };
+    const rotDir = get('[data-act-rot-dir]');
+    if (rotDir) rotDir.onchange = () => {
+      const acts = ensureActionsArray(el);
+      const v = rotDir.value;
+      // Drop the field for the default so JSON stays terse.
+      if (v && v !== 'shortest') acts[i].direction = v;
+      else delete acts[i].direction;
+      markDirty();
+    };
     const op = get('[data-act-op]');
     if (op) op.oninput = () => {
       const acts = ensureActionsArray(el);
@@ -5240,17 +5313,21 @@ function wireAnimationInspector(el) {
   }
 }
 
-// Replay the element's full action sequence on the editor canvas. Each
-// action plays sequentially regardless of trigger (auto/click/after-prev
-// are all treated as auto for preview). At the end, the canvas is
-// re-rendered to restore the base state.
+// Replay the element's full action sequence on the editor canvas.
+// Trigger semantics are honored:
+//   - 'after-previous' awaits the prior action.
+//   - 'with-previous'  starts in parallel with the prior action.
+//   - 'auto' / 'click' both start a new sequential block.
+// At the end, the canvas is re-rendered to restore the base state.
 async function previewElementAnimation(el) {
   const actions = readActions(el);
   if (!actions.length) return;
   const node = document.querySelector(`#canvas-scaler .el[data-id="${CSS.escape(el.id)}"]`);
   if (!node) return;
 
-  // Snapshot the base inline-style so we can restore at the end.
+  // Single shared `cur` state so a with-previous sibling started in the
+  // same tick reads the just-projected post-state of the prior action,
+  // not the stale pre-state. Same trick playSlideSequence uses.
   const baseProps = {
     left: node.style.left, top: node.style.top,
     width: node.style.width, height: node.style.height,
@@ -5259,41 +5336,87 @@ async function previewElementAnimation(el) {
     color: node.style.color || '',
     background: node.style.background || '',
   };
-  let cur = { ...baseProps };
+  const ref = { cur: { ...baseProps } };
 
-  for (const a of actions) {
+  async function playOne(a) {
     if (a.to) {
-      const next = applyToPreview(cur, a.to);
-      const diff = diffPropsPreview(cur, next);
-      if (diff) {
-        const dur = a.duration ?? 500;
-        if (dur === 0) {
-          if (a.delay) await new Promise(r => setTimeout(r, a.delay));
-          Object.assign(node.style, next);
-        } else {
-          const anim = node.animate(diff, {
-            duration: dur,
-            delay:    a.delay    || 0,
-            easing:   a.easing   || 'ease',
-            fill: 'forwards',
-          });
-          await new Promise(r => { anim.onfinish = r; setTimeout(r, dur + (a.delay || 0) + 100); });
-          try { anim.cancel(); } catch {}
-          // Commit toward next so the following action animates from here.
-          Object.assign(node.style, next);
-        }
+      const next = applyToPreview(ref.cur, a.to, a);
+      const diff = diffPropsPreview(ref.cur, next);
+      // Project synchronously so a with-previous sibling reads the
+      // post-state when it computes its own from/to.
+      ref.cur = next;
+      if (!diff) return;
+      const [from, to, changed] = diff;
+      const dur = a.duration ?? 500;
+      if (dur === 0) {
+        if (a.delay) await new Promise(r => setTimeout(r, a.delay));
+        commitChanged(node, next, changed);
+        return;
       }
-      cur = next;
+      const anim = node.animate([from, to], {
+        duration: dur,
+        delay:    a.delay    || 0,
+        easing:   a.easing   || 'ease',
+        fill: 'forwards',
+      });
+      await new Promise(r => { anim.onfinish = r; setTimeout(r, dur + (a.delay || 0) + 100); });
+      try { anim.cancel(); } catch {}
+      commitChanged(node, next, changed);
     } else if (a.type) {
       playCannedPreview(node, a);
       await new Promise(r => setTimeout(r, (a.duration ?? 500) + (a.delay || 0) + 50));
     }
   }
+
+  // Walk the timeline: each 'auto' or 'click' starts a new block. The
+  // followers ('after-previous' / 'with-previous') extend that block.
+  // Within a block, with-previous runs in parallel; after-previous
+  // awaits the running parallel set before kicking off serially.
+  let i = 0;
+  while (i < actions.length) {
+    const head = actions[i];
+    if (head.trigger === 'after-previous' || head.trigger === 'with-previous') {
+      // Defensive: shouldn't happen if action 0 is auto/click; just skip.
+      i++;
+      continue;
+    }
+    let parallel = [playOne(head)];
+    let j = i + 1;
+    while (j < actions.length && (actions[j].trigger === 'after-previous' || actions[j].trigger === 'with-previous')) {
+      if (actions[j].trigger === 'with-previous') {
+        parallel.push(playOne(actions[j]));
+      } else {
+        await Promise.all(parallel);
+        parallel = [playOne(actions[j])];
+      }
+      j++;
+    }
+    await Promise.all(parallel);
+    i = j;
+  }
   // Restore base state and re-render so the canvas matches the saved data.
   setTimeout(() => renderCanvas(), 250);
 }
 
-function applyToPreview(prev, to) {
+// Parse "rotate(<n>deg) scale(<n>,<n>) skew(<n>deg,<n>deg)" into its
+// component values so partial action updates can preserve the unmentioned
+// axes (e.g. a rotate-only action keeps the existing scale).
+function parseTransformPreview(s) {
+  const out = { rotate: 0, sx: 1, sy: 1, skx: 0, sky: 0 };
+  if (!s) return out;
+  const r = s.match(/rotate\(([-\d.]+)deg\)/);
+  if (r) out.rotate = parseFloat(r[1]);
+  const sc = s.match(/scale\(([-\d.]+)\s*,\s*([-\d.]+)\)/);
+  if (sc) { out.sx = parseFloat(sc[1]); out.sy = parseFloat(sc[2]); }
+  const sk = s.match(/skew\(([-\d.]+)deg\s*,\s*([-\d.]+)deg\)/);
+  if (sk) { out.skx = parseFloat(sk[1]); out.sky = parseFloat(sk[2]); }
+  return out;
+}
+
+// applyToPreview computes the post-action style state. When an `action`
+// is passed (with a Direction set), rotate targets are unwrapped so the
+// CSS animation goes cw / ccw / shortest as authored.
+function applyToPreview(prev, to, action) {
   const next = { ...prev };
   if (to.position) {
     if (typeof to.position.x === 'number') next.left = to.position.x + 'px';
@@ -5304,13 +5427,35 @@ function applyToPreview(prev, to) {
     if (typeof to.size.h === 'number') next.height = to.size.h + 'px';
   }
   if (to.transform) {
+    const cur = parseTransformPreview(prev.transform);
     const t = to.transform;
-    const sx = t.scale && typeof t.scale.x === 'number' ? t.scale.x : 1;
-    const sy = t.scale && typeof t.scale.y === 'number' ? t.scale.y : 1;
-    const rot = typeof t.rotate === 'number' ? t.rotate : 0;
-    const skx = t.skew && typeof t.skew.x === 'number' ? t.skew.x : 0;
-    const sky = t.skew && typeof t.skew.y === 'number' ? t.skew.y : 0;
-    next.transform = `rotate(${rot}deg) scale(${sx},${sy}) skew(${skx}deg,${sky}deg)`;
+    if (typeof t.rotate === 'number') cur.rotate = t.rotate;
+    // Treat zero scale/skew components as "inherit" (see the same
+    // comment in viewer.html applyTo for the round-trip rationale).
+    if (t.scale) {
+      if (typeof t.scale.x === 'number' && t.scale.x !== 0) cur.sx = t.scale.x;
+      if (typeof t.scale.y === 'number' && t.scale.y !== 0) cur.sy = t.scale.y;
+    }
+    if (t.skew) {
+      if (typeof t.skew.x === 'number' && t.skew.x !== 0) cur.skx = t.skew.x;
+      if (typeof t.skew.y === 'number' && t.skew.y !== 0) cur.sky = t.skew.y;
+    }
+    // Direction-aware rotate: when the action carries a `direction`
+    // (cw / ccw / shortest) and a numeric rotate target, rewrite the
+    // unwrapped end angle so CSS interpolation goes the chosen way.
+    // Same logic as adjustRotateForDirection in viewer.html.
+    if (typeof t.rotate === 'number' && action) {
+      const r0 = parseTransformPreview(prev.transform).rotate;
+      const cwDelta = ((cur.rotate - r0) % 360 + 360) % 360;
+      const ccwDelta = cwDelta === 0 ? 0 : cwDelta - 360;
+      const dir = action.direction || 'shortest';
+      let delta;
+      if (dir === 'cw')      delta = cwDelta === 0 ? 360 : cwDelta;
+      else if (dir === 'ccw') delta = cwDelta === 0 ? -360 : ccwDelta;
+      else                    delta = (cwDelta <= 180) ? cwDelta : ccwDelta;
+      cur.rotate = r0 + delta;
+    }
+    next.transform = `rotate(${cur.rotate}deg) scale(${cur.sx},${cur.sy}) skew(${cur.skx}deg,${cur.sky}deg)`;
   }
   if (typeof to.opacity === 'number') next.opacity = String(to.opacity);
   if (to.color)      next.color = to.color;
@@ -5321,10 +5466,20 @@ function applyToPreview(prev, to) {
 function diffPropsPreview(from, to) {
   const keys = ['left', 'top', 'width', 'height', 'transform', 'opacity', 'color', 'background'];
   const f = {}, t = {};
+  const changed = [];
   for (const k of keys) {
-    if (from[k] !== to[k]) { f[k] = from[k]; t[k] = to[k]; }
+    if (from[k] !== to[k]) { f[k] = from[k]; t[k] = to[k]; changed.push(k); }
   }
-  return Object.keys(f).length ? [f, t] : null;
+  return changed.length ? [f, t, changed] : null;
+}
+
+// Commit the keys WAAPI animated to inline style. Avoids Object.assign of
+// the full target — a parallel with-previous animation may be writing
+// other properties on the same node.
+function commitChanged(node, next, changed) {
+  for (const k of changed) {
+    if (next[k] !== undefined) node.style[k] = next[k];
+  }
 }
 
 function playCannedPreview(node, a) {
@@ -5332,6 +5487,7 @@ function playCannedPreview(node, a) {
   const direction = a.direction || 'left';
   node.style.setProperty('--anim-dur',   (a.duration ?? 500) + 'ms');
   node.style.setProperty('--anim-delay', (a.delay    || 0)   + 'ms');
+  node.style.setProperty('--anim-ease',  a.easing || 'ease');
   if (a.loop) node.style.setProperty('--anim-iter', 'infinite');
   else        node.style.removeProperty('--anim-iter');
   if (type === 'fly-in') {
@@ -5412,15 +5568,20 @@ async function playSlideSequence() {
       return;
     }
     if (action.to) {
-      const next = applyToPreview(st.cur, action.to);
+      const next = applyToPreview(st.cur, action.to, action);
       const diff = diffPropsPreview(st.cur, next);
+      // Project the post-state SYNCHRONOUSLY so a with-previous sibling
+      // started in the same tick computes its own `from` against this
+      // action's `to` rather than the pre-action state.
+      st.cur = next;
       if (diff) {
+        const [from, to, changed] = diff;
         const dur = action.duration ?? 500;
         if (dur === 0) {
           if (action.delay) await new Promise(r => setTimeout(r, action.delay));
-          Object.assign(st.node.style, next);
+          commitChanged(st.node, next, changed);
         } else {
-          const anim = st.node.animate(diff, {
+          const anim = st.node.animate([from, to], {
             duration: dur,
             delay:    action.delay    || 0,
             easing:   action.easing   || 'ease',
@@ -5431,10 +5592,9 @@ async function playSlideSequence() {
             setTimeout(r, dur + (action.delay || 0) + 100);
           });
           try { anim.cancel(); } catch {}
-          Object.assign(st.node.style, next);
+          commitChanged(st.node, next, changed);
         }
       }
-      st.cur = next;
     } else {
       st.node.style.visibility = '';
       playCannedPreview(st.node, action);
@@ -5630,12 +5790,12 @@ function wireElementInspector(el) {
       break;
     case 'image':
     case 'gif':
-      $('c-src').oninput = () => { el.content.src = $('c-src').value; markDirty(); renderCanvas(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
       $('c-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
         if (picked) {
-          el.content.src = picked;
-          $('c-src').value = picked;
+          el.content.src = stripAssetPrefix(picked);
+          $('c-src').value = el.content.src;
           commitDirty(); renderCanvas();
         }
       };
@@ -5644,7 +5804,7 @@ function wireElementInspector(el) {
         if (!f) return;
         const path = await uploadFile(f);
         if (path) {
-          el.content.src = '/' + path;
+          el.content.src = stripAssetPrefix(path);
           $('c-src').value = el.content.src;
           commitDirty(); renderCanvas();
         }
@@ -5653,13 +5813,13 @@ function wireElementInspector(el) {
       $('c-fit-cover').onclick = () => { el.content.fit = 'cover'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'video':
-      $('c-src').oninput = () => { el.content.src = $('c-src').value; markDirty(); renderCanvas(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
       $('c-browse').onclick = async () => {
         // Asset picker has no 'video' filter; show all so the user can pick.
         const picked = await openAssetPicker({ mode: 'pick' });
         if (picked) {
-          el.content.src = picked;
-          $('c-src').value = picked;
+          el.content.src = stripAssetPrefix(picked);
+          $('c-src').value = el.content.src;
           commitDirty(); renderCanvas();
         }
       };
@@ -5668,17 +5828,17 @@ function wireElementInspector(el) {
         if (!f) return;
         const path = await uploadFile(f);
         if (path) {
-          el.content.src = '/' + path;
+          el.content.src = stripAssetPrefix(path);
           $('c-src').value = el.content.src;
           commitDirty(); renderCanvas();
         }
       };
-      $('c-poster').oninput = () => { el.content.poster = $('c-poster').value; markDirty(); renderCanvas(); };
+      $('c-poster').oninput = () => { el.content.poster = stripAssetPrefix($('c-poster').value); markDirty(); renderCanvas(); };
       $('c-poster-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
         if (picked) {
-          el.content.poster = picked;
-          $('c-poster').value = picked;
+          el.content.poster = stripAssetPrefix(picked);
+          $('c-poster').value = el.content.poster;
           commitDirty(); renderCanvas();
         }
       };
@@ -5690,12 +5850,12 @@ function wireElementInspector(el) {
       $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
       break;
     case 'audio':
-      $('c-src').oninput = () => { el.content.src = $('c-src').value; markDirty(); renderCanvas(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
       $('c-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick' });
         if (picked) {
-          el.content.src = picked;
-          $('c-src').value = picked;
+          el.content.src = stripAssetPrefix(picked);
+          $('c-src').value = el.content.src;
           commitDirty(); renderCanvas();
         }
       };
@@ -5704,7 +5864,7 @@ function wireElementInspector(el) {
         if (!f) return;
         const path = await uploadFile(f);
         if (path) {
-          el.content.src = '/' + path;
+          el.content.src = stripAssetPrefix(path);
           $('c-src').value = el.content.src;
           commitDirty(); renderCanvas();
         }
@@ -5739,7 +5899,7 @@ function wireElementInspector(el) {
       $('c-file-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick' });
         if (picked) {
-          el.content.file = picked.replace(/^\//, ''); // Remove leading slash if any
+          el.content.file = stripAssetPrefix(picked);
           $('c-file').value = el.content.file;
           commitDirty(); renderCanvas();
         }
@@ -6206,7 +6366,7 @@ function wireElementInspector(el) {
       if ($('c-bg-img')) {
         $('c-bg-img').oninput = () => {
           el.content.background = el.content.background || {};
-          el.content.background.image = $('c-bg-img').value;
+          el.content.background.image = stripAssetPrefix($('c-bg-img').value);
           if (!el.content.background.image && !el.content.background.color) delete el.content.background;
           markDirty(); renderCanvas();
         };
@@ -6216,8 +6376,8 @@ function wireElementInspector(el) {
           const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
           if (picked) {
             el.content.background = el.content.background || {};
-            el.content.background.image = picked;
-            $('c-bg-img').value = picked;
+            el.content.background.image = stripAssetPrefix(picked);
+            $('c-bg-img').value = el.content.background.image;
             commitDirty(); renderCanvas();
           }
         };
@@ -6764,10 +6924,11 @@ async function onPaste(e) {
       pushHistory();
       const path = await uploadFile(file);
       if (!path) return;
+      const bare = stripAssetPrefix(path);
       // Try to use the image's natural size, capped by canvas.
       let w = 800, h = 600;
       try {
-        const dims = await imageDimensions('/' + path);
+        const dims = await imageDimensions(assetDisplayURL(bare));
         if (dims) {
           const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
           const maxW = cw * 0.8, maxH = ch * 0.8;
@@ -6786,7 +6947,7 @@ async function onPaste(e) {
         transform: { scale: { x: 1, y: 1 }, rotate: 0, skew: { x: 0, y: 0 } },
         align: { h: 'center', v: 'middle' },
         z: maxZ + 1,
-        content: { src: '/' + path, fit: 'contain' },
+        content: { src: bare, fit: 'contain' },
       };
       state.currentSlide.elements.push(newEl);
       selectOnly(newEl.id);

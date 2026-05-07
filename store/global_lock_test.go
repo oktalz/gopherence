@@ -48,7 +48,7 @@ func TestRewriteAssetRefs_FullScan(t *testing.T) {
 			Elements: []model.Element{{
 				ID:      "img",
 				Type:    "image",
-				Content: json.RawMessage(`{"src":"assets/a.png","fit":"contain"}`),
+				Content: json.RawMessage(`{"src":"a.png","fit":"contain"}`),
 			}},
 		})
 		if err != nil {
@@ -162,7 +162,7 @@ func TestStructuralOpsExcludeEachOther(t *testing.T) {
 				Type:     "image",
 				Position: model.Position{X: 1, Y: 1},
 				Size:     model.Size{W: 1, H: 1},
-				Content:  json.RawMessage(`{"src":"assets/x.png","fit":"contain"}`),
+				Content:  json.RawMessage(`{"src":"x.png","fit":"contain"}`),
 			}},
 		})
 		if err != nil {
@@ -237,7 +237,7 @@ func TestStructuralOpBlocksSlideWriters(t *testing.T) {
 		ids[i] = fmt.Sprintf("01HBLK%020d", i)
 		_, err := st.WriteSlide(model.Slide{
 			ID:       ids[i],
-			Elements: []model.Element{{ID: "img", Type: "image", Content: json.RawMessage(`{"src":"assets/a.png"}`)}},
+			Elements: []model.Element{{ID: "img", Type: "image", Content: json.RawMessage(`{"src":"a.png"}`)}},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -266,7 +266,7 @@ func TestStructuralOpBlocksSlideWriters(t *testing.T) {
 			ID: newID,
 			Elements: []model.Element{{
 				ID: "img", Type: "image",
-				Content: json.RawMessage(`{"src":"assets/c.png"}`),
+				Content: json.RawMessage(`{"src":"c.png"}`),
 			}},
 		})
 		if err != nil {

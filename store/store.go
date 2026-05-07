@@ -667,29 +667,20 @@ func rewriteSlideAssetRefs(sl *model.Slide, oldName, newName string) bool {
 	return changed
 }
 
-// swapAssetPath replaces the asset filename in `src` if it matches the
-// `assets/<oldName>` or `/assets/<oldName>` form. If newName is empty the
+// swapAssetPath replaces `src` with `newName` if it equals `oldName`.
+// `src` is a bare assets-relative path (e.g. `pics/logo.png`) — the
+// canonical shape since the editor strips the `assets/` prefix on input
+// and the renderer prepends `/assets/` on emit. If newName is empty the
 // reference is cleared (replaced with "").
 func swapAssetPath(src, oldName, newName string) (string, bool) {
-	if src == "" {
+	if src == "" || src != oldName {
 		return src, false
 	}
-	for _, prefix := range []string{"/assets/", "assets/"} {
-		if src == prefix+oldName {
-			if newName == "" {
-				return "", true
-			}
-			return prefix + newName, true
-		}
-	}
-	return src, false
+	return newName, true
 }
 
 func matchesAssetPath(src, name string) bool {
-	if src == "" || name == "" {
-		return false
-	}
-	return src == "assets/"+name || src == "/assets/"+name
+	return src != "" && name != "" && src == name
 }
 
 func (s *Store) ListSlideFiles() ([]string, error) {

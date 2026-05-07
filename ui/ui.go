@@ -27,5 +27,14 @@ func ServeStatic(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// Disable heuristic caching for embedded UI assets. Without this, browsers
+	// happily hold onto auth.js / editor.js for hours, so a security-relevant
+	// JS change (the CSRF header path is the canonical example) silently
+	// fails on existing tabs even after the operator restarts the server.
+	// "no-cache" still lets the browser cache the bytes — it just forces a
+	// validating request on every load, and our embedded FS doesn't return
+	// 304s, so each load gets the current bytes. That's the right tradeoff
+	// for embedded assets that change with the binary.
+	w.Header().Set("Cache-Control", "no-cache")
 	http.StripPrefix("/static/", http.FileServer(http.FS(sub))).ServeHTTP(w, r)
 }

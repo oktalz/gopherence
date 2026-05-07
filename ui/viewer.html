@@ -102,9 +102,14 @@ let transitioning = false;
 let stepQueue = [];
 let stepIndex = 0;
 
-function applyDeckTitle() {
-  const t = (deck && deck.title || '').trim();
-  document.title = t || 'slides';
+// Compose the tab title. The slide title wins when present; otherwise
+// fall back to the deck title; otherwise the static "slides". Called on
+// initial load, after every navigation, and after deck refreshes.
+function applyTabTitle(slideTitle) {
+  const sl = (slideTitle || '').trim();
+  if (sl) { document.title = sl; return; }
+  const d = (deck && deck.title || '').trim();
+  document.title = d || 'slides';
 }
 
 if (notesMode) {
@@ -176,7 +181,9 @@ async function loadDeck() {
   }
   deck = await fetch('/api/deck').then(r => r.json());
   slideIDs = await fetchVisibleSlideIDs(deck);
-  applyDeckTitle();
+  // Show the deck title up front; showCurrent() will refine it to the
+  // slide title once the first slide loads.
+  applyTabTitle();
 
   const themeLink = document.getElementById('prism-theme-link');
   if (themeLink) {
@@ -368,7 +375,10 @@ async function refreshDeckFromRemote() {
     const fresh = await fetch('/api/deck').then(r => r.json());
     deck = fresh;
     slideIDs = await fetchVisibleSlideIDs(deck);
-    applyDeckTitle();
+    // Re-render of the current slide below will overwrite the title with
+    // the slide's, so this just ensures the tab name updates immediately
+    // on a deck rename even if the current slide has no title of its own.
+    applyTabTitle();
     if (slideIDs.length === 0) {
       empty.style.display = 'flex';
       counter.textContent = '0 / 0';
@@ -803,20 +813,78 @@ function parseActions(node) {
   try { return JSON.parse(raw); } catch { return []; }
 }
 
+// Parse a transform string like "rotate(0deg) scale(1,1) skew(0deg,0deg)"
+// — exactly the shape the Go renderer emits — into a structured form so
+// partial action updates (e.g. a rotate-only `to.transform`) can inherit
+// the unmentioned components instead of resetting them to defaults.
+//
+// Without this, an element that had `scale(1.5,1.5)` from the inspector
+// would snap back to `scale(1,1)` the moment any rotate action ran,
+// because the action JSON only carries `{rotate: N}`.
+function parseTransform(s) {
+  const out = { rotate: 0, sx: 1, sy: 1, skx: 0, sky: 0 };
+  if (!s) return out;
+  const r = s.match(/rotate\(([-\d.]+)deg\)/);
+  if (r) out.rotate = parseFloat(r[1]);
+  const sc = s.match(/scale\(([-\d.]+)\s*,\s*([-\d.]+)\)/);
+  if (sc) { out.sx = parseFloat(sc[1]); out.sy = parseFloat(sc[2]); }
+  const sk = s.match(/skew\(([-\d.]+)deg\s*,\s*([-\d.]+)deg\)/);
+  if (sk) { out.skx = parseFloat(sk[1]); out.sky = parseFloat(sk[2]); }
+  return out;
+}
+
+function transformToString(t) {
+  return `rotate(${t.rotate}deg) scale(${t.sx},${t.sy}) skew(${t.skx}deg,${t.sky}deg)`;
+}
+
+// Rewrite toProps.transform.rotate to an unwrapped angle so a CSS rotate
+// interpolation goes the direction the author asked for.
+//
+// CSS animates rotate() linearly between the literal angle values (it
+// does NOT take the modular shortest path), so we can choose direction
+// by adjusting the destination angle's unwrapped value:
+//   - "cw":       end at r0 + (cwDelta in [0,360]); 0 means no rotation
+//                 needed, but with cw selected we promote to a full 360°.
+//   - "ccw":      end at r0 + (ccwDelta in [-360,0]); same full-revolution
+//                 promotion when start == end.
+//   - "shortest": pick whichever of cw/ccw has the smaller |delta|.
+//   - "" or no rotate target: leave toProps untouched.
+//
+// Mutates toProps in place.
+function adjustRotateForDirection(fromProps, toProps, action) {
+  if (!action || !action.to || !action.to.transform) return;
+  if (typeof action.to.transform.rotate !== 'number') return;
+  const r0 = fromProps.transform.rotate;
+  const r1 = toProps.transform.rotate;
+  // Signed CW delta normalized to [0, 360).
+  const cwDelta = ((r1 - r0) % 360 + 360) % 360;
+  // CCW delta in (-360, 0].
+  const ccwDelta = cwDelta === 0 ? 0 : cwDelta - 360;
+  const dir = action.direction || 'shortest';
+  let delta;
+  if (dir === 'cw') {
+    delta = cwDelta === 0 ? 360 : cwDelta;
+  } else if (dir === 'ccw') {
+    delta = cwDelta === 0 ? -360 : ccwDelta;
+  } else {
+    // shortest
+    delta = (cwDelta <= 180) ? cwDelta : ccwDelta;
+  }
+  toProps.transform.rotate = r0 + delta;
+}
+
 // The element's "base" property state — what the renderer painted into
 // its inline style, before any action runs. Read once when the element
-// joins the runtime; never recomputed.
+// joins the runtime; never recomputed. Transform is kept structured so
+// applyTo can do a per-component merge.
 function readBaseProps(node) {
   const cs = node.style;
-  // The renderer writes the transform as one inline string; we keep it
-  // verbatim because composing the substring is brittle and WAAPI just
-  // overwrites the whole property anyway.
   return {
     left:      cs.left,
     top:       cs.top,
     width:     cs.width,
     height:    cs.height,
-    transform: cs.transform,
+    transform: parseTransform(cs.transform),
     opacity:   cs.opacity || '1',
     color:     cs.color   || '',
     background: cs.background || cs.backgroundColor || '',
@@ -826,7 +894,7 @@ function readBaseProps(node) {
 // Compute the inline-style object for state after applying action.to
 // to a previous-state object. Fields not in action.to are inherited.
 function applyTo(prev, to) {
-  const next = { ...prev };
+  const next = { ...prev, transform: { ...prev.transform } };
   if (!to) return next;
   if (to.position) {
     if (typeof to.position.x === 'number') next.left = to.position.x + 'px';
@@ -838,12 +906,27 @@ function applyTo(prev, to) {
   }
   if (to.transform) {
     const t = to.transform;
-    const sx = t.scale && typeof t.scale.x === 'number' ? t.scale.x : 1;
-    const sy = t.scale && typeof t.scale.y === 'number' ? t.scale.y : 1;
-    const rot = typeof t.rotate === 'number' ? t.rotate : 0;
-    const skx = t.skew && typeof t.skew.x === 'number' ? t.skew.x : 0;
-    const sky = t.skew && typeof t.skew.y === 'number' ? t.skew.y : 0;
-    next.transform = `rotate(${rot}deg) scale(${sx},${sy}) skew(${skx}deg,${sky}deg)`;
+    if (typeof t.rotate === 'number') next.transform.rotate = t.rotate;
+    // Treat zero on Scale or Skew as "inherit" rather than "set to 0":
+    //   1. The Go-side ActionTransform now uses pointer fields, so new
+    //      saves omit nil components entirely — fresh actions arrive
+    //      with `t.scale === undefined` for rotate-only, and the
+    //      block below is skipped cleanly.
+    //   2. Decks saved before that fix have explicit `{x:0,y:0}`
+    //      baked into rotate-only actions because the old shared
+    //      Transform type round-tripped zero values. Without this
+    //      guard, those actions would animate the element to
+    //      invisibility. We can't tell "author meant 0" from "JSON
+    //      round-trip injected 0" so we treat 0 as inherit, matching
+    //      Go's applyTo convention for legacy data.
+    if (t.scale) {
+      if (typeof t.scale.x === 'number' && t.scale.x !== 0) next.transform.sx = t.scale.x;
+      if (typeof t.scale.y === 'number' && t.scale.y !== 0) next.transform.sy = t.scale.y;
+    }
+    if (t.skew) {
+      if (typeof t.skew.x === 'number' && t.skew.x !== 0) next.transform.skx = t.skew.x;
+      if (typeof t.skew.y === 'number' && t.skew.y !== 0) next.transform.sky = t.skew.y;
+    }
   }
   if (typeof to.opacity === 'number') next.opacity = String(to.opacity);
   if (to.color)      next.color = to.color;
@@ -851,30 +934,47 @@ function applyTo(prev, to) {
   return next;
 }
 
-// Write a state object into the element's inline style.
-function writeProps(node, props) {
-  if (props.left !== undefined)       node.style.left = props.left;
-  if (props.top !== undefined)        node.style.top  = props.top;
-  if (props.width !== undefined)      node.style.width  = props.width;
-  if (props.height !== undefined)     node.style.height = props.height;
-  if (props.transform !== undefined)  node.style.transform = props.transform;
-  if (props.opacity !== undefined)    node.style.opacity = props.opacity;
-  if (props.color !== undefined && props.color !== '')           node.style.color = props.color;
-  if (props.background !== undefined && props.background !== '') node.style.background = props.background;
+// Write a state object into the element's inline style. Optional `keys`
+// limits which properties are written (used after WAAPI animations so we
+// only commit what the animation actually touched — avoids clobbering a
+// concurrent with-previous animation on the same element).
+function writeProps(node, props, keys) {
+  const want = keys ? new Set(keys) : null;
+  const set = k => !want || want.has(k);
+  if (set('left')   && props.left   !== undefined) node.style.left   = props.left;
+  if (set('top')    && props.top    !== undefined) node.style.top    = props.top;
+  if (set('width')  && props.width  !== undefined) node.style.width  = props.width;
+  if (set('height') && props.height !== undefined) node.style.height = props.height;
+  if (set('transform') && props.transform !== undefined) {
+    node.style.transform = transformToString(props.transform);
+  }
+  if (set('opacity') && props.opacity !== undefined) node.style.opacity = props.opacity;
+  if (set('color') && props.color !== undefined && props.color !== '') node.style.color = props.color;
+  if (set('background') && props.background !== undefined && props.background !== '') node.style.background = props.background;
 }
 
 // Pick the property names that differ between two state objects — those
-// are what WAAPI should interpolate.
+// are what WAAPI should interpolate. Returns [from, to, keys] where keys
+// is the list of property names that differ; from/to are keyframe objects
+// containing only those keys, with transform serialized to its string
+// form for WAAPI consumption.
 function diffProps(from, to) {
   const keys = ['left', 'top', 'width', 'height', 'transform', 'opacity', 'color', 'background'];
   const f = {}, t = {};
+  const changed = [];
   for (const k of keys) {
-    if (from[k] !== to[k]) {
-      f[k] = from[k];
-      t[k] = to[k];
+    let a = from[k], b = to[k];
+    if (k === 'transform') {
+      a = transformToString(a || { rotate: 0, sx: 1, sy: 1, skx: 0, sky: 0 });
+      b = transformToString(b || { rotate: 0, sx: 1, sy: 1, skx: 0, sky: 0 });
+    }
+    if (a !== b) {
+      f[k] = a;
+      t[k] = b;
+      changed.push(k);
     }
   }
-  return Object.keys(f).length ? [f, t] : null;
+  return changed.length ? [f, t, changed] : null;
 }
 
 // Apply CSS animation vars + class for a canned-type action. Returns a
@@ -884,10 +984,12 @@ function playCanned(node, action) {
   const durMs     = action.duration ?? 500;
   const dur       = durMs + 'ms';
   const delay     = (action.delay    || 0)   + 'ms';
+  const ease      = action.easing    || 'ease';
   const direction = action.direction || 'left';
   node.style.visibility = '';
   node.style.setProperty('--anim-dur',   dur);
   node.style.setProperty('--anim-delay', delay);
+  node.style.setProperty('--anim-ease',  ease);
   if (action.loop) node.style.setProperty('--anim-iter', 'infinite');
   else             node.style.removeProperty('--anim-iter');
   if (type === 'fly-in') {
@@ -925,9 +1027,11 @@ function playCanned(node, action) {
 function playPropertyDelta(node, fromProps, toProps, action) {
   const diff = diffProps(fromProps, toProps);
   if (!diff) {
-    writeProps(node, toProps);
+    // Nothing changed for this action. Don't touch the node — a parallel
+    // (with-previous) animation may be writing the same properties.
     return Promise.resolve();
   }
+  const [from, to, changedKeys] = diff;
   const dur   = action.duration ?? 500;
   const delay = action.delay    || 0;
   const ease  = action.easing   || 'ease';
@@ -936,20 +1040,24 @@ function playPropertyDelta(node, fromProps, toProps, action) {
   // Skip WAAPI entirely so we don't depend on its zero-duration semantics.
   if (dur === 0) {
     if (delay > 0) {
-      return new Promise(resolve => setTimeout(() => { writeProps(node, toProps); resolve(); }, delay));
+      return new Promise(resolve => setTimeout(() => { writeProps(node, toProps, changedKeys); resolve(); }, delay));
     }
-    writeProps(node, toProps);
+    writeProps(node, toProps, changedKeys);
     return Promise.resolve();
   }
   // WAAPI animates the visual state; commit the final values to the inline
-  // style on finish so they persist after the animation.
+  // style on finish so they persist after the animation. We commit ONLY the
+  // keys this action actually changed — committing the full toProps would
+  // clobber properties a concurrent with-previous animation is responsible
+  // for (e.g. a move + with-previous rotate would otherwise have move's
+  // onfinish snap transform back to its pre-rotate value).
   return new Promise(resolve => {
-    const anim = node.animate(diff, { duration: dur, delay, easing: ease, fill: 'forwards' });
+    const anim = node.animate([from, to], { duration: dur, delay, easing: ease, fill: 'forwards' });
     let done = false;
     const finish = () => {
       if (done) return;
       done = true;
-      writeProps(node, toProps);
+      writeProps(node, toProps, changedKeys);
       try { anim.cancel(); } catch {}
       resolve();
     };
@@ -973,6 +1081,7 @@ function playAction(node, elID, action, opts = {}) {
   }
   if (action.to) {
     const toProps = applyTo(fromProps, action.to);
+    adjustRotateForDirection(fromProps, toProps, action);
     // Project the post-state synchronously so a with-previous sibling
     // started in the same tick computes its own `from` against this
     // action's `to`, not the now-stale pre-state. Without this, the
@@ -1133,6 +1242,7 @@ function applyStepsInstant(targetStep) {
       if (action.to) {
         const st = elState.get(item.elID);
         const toProps = applyTo(st.props, action.to);
+        adjustRotateForDirection(st.props, toProps, action);
         writeProps(node, toProps);
         st.actionIdx = item.actionIdx + 1;
         st.props = toProps;
@@ -1157,6 +1267,10 @@ async function showCurrent(opts = {}) {
     fetch('/api/slide?id=' + encodeURIComponent(id)).then(r => r.json()),
     fetch('/api/slide/render?id=' + encodeURIComponent(id) + '&live=1').then(r => r.text()),
   ]);
+
+  // Tab title follows the slide: prefer the slide's own title, fall back
+  // to the deck's, then to "slides".
+  applyTabTitle(slideData && slideData.title);
 
   // Determine transition parameters. Slide-level wins; otherwise fall back
   // to the deck-wide default. A slide explicitly set to "none" disables

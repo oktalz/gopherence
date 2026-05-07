@@ -101,10 +101,12 @@
       });
       if (resp.ok) {
         const j = await resp.json();
-        // The server sets the http-only cookie, but we also save the token
-        // to sessionStorage so authedFetch continues to work as expected.
+        // Both the bearer and the CSRF token live in sessionStorage so each
+        // tab carries its own session — no cross-tab clobbering between an
+        // editor and a viewer (or two editors on different devices).
         sessionStorage.setItem('slides:authToken', j.token);
-        sessionStorage.setItem('slides:authUser', j.username);
+        sessionStorage.setItem('slides:authCsrf',  j.csrf);
+        sessionStorage.setItem('slides:authUser',  j.username);
         location.href = '/editor';
       } else {
         $('err').textContent = await resp.text() || 'Unauthorized';

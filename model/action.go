@@ -30,9 +30,16 @@ type Action struct {
 	Easing   string `json:"easing,omitempty"`   // CSS easing; default "ease"
 
 	// (a) Canned entrance/exit. Mutually exclusive with To.
-	Type      string `json:"type,omitempty"`      // fade-in | fly-in | zoom-in | wipe | spin | fade-out | zoom-out
-	Direction string `json:"direction,omitempty"` // for fly-in, wipe
-	Loop      bool   `json:"loop,omitempty"`      // for spin
+	Type string `json:"type,omitempty"` // fade-in | fly-in | zoom-in | wipe | spin | fade-out | zoom-out
+	// Direction is overloaded:
+	//   - For canned fly-in / wipe: "left" | "right" | "up" | "down".
+	//   - For a rotate property-delta action (To.Transform.Rotate set):
+	//     "" or "shortest" (default — browser picks shortest path),
+	//     "cw" (clockwise), "ccw" (counter-clockwise). When the start and
+	//     target angles are equal and the direction is cw/ccw, the runtime
+	//     inserts a full revolution so the element actually spins.
+	Direction string `json:"direction,omitempty"`
+	Loop      bool   `json:"loop,omitempty"` // for spin
 
 	// (b) Property delta. Animate to these absolute values. Fields left nil
 	// or empty are not animated and keep their post-previous-action value.
@@ -40,12 +47,35 @@ type Action struct {
 }
 
 type ActionTo struct {
-	Position   *Position  `json:"position,omitempty"`
-	Size       *Size      `json:"size,omitempty"`
-	Transform  *Transform `json:"transform,omitempty"`
-	Opacity    *float64   `json:"opacity,omitempty"`
-	Color      string     `json:"color,omitempty"`      // text/url color
-	Background string     `json:"background,omitempty"` // shape fill / code+terminal bg
+	Position   *Position        `json:"position,omitempty"`
+	Size       *Size            `json:"size,omitempty"`
+	Transform  *ActionTransform `json:"transform,omitempty"`
+	Opacity    *float64         `json:"opacity,omitempty"`
+	Color      string           `json:"color,omitempty"`      // text/url color
+	Background string           `json:"background,omitempty"` // shape fill / code+terminal bg
+}
+
+// ActionTransform is the partial-transform spec used inside ActionTo.
+//
+// Each component is a pointer so JSON round-trips preserve "missing"
+// vs. "explicitly set to zero". Sharing model.Transform here used to
+// silently bake zero-valued Scale/Skew/Rotate into saved actions: the
+// editor authored a rotate-only action {transform:{rotate:35}}, the
+// server unmarshalled it into a Transform with Scale={0,0} (zero
+// values), then re-marshalled and wrote the explicit zeros back to
+// disk. On replay, the runtime then animated scale to (0,0), making
+// the element disappear.
+//
+// With pointer fields, an action that only sets rotate marshals to
+// `{"rotate":35}` and unmarshals back the same way; Scale/Skew remain
+// nil and the runtime correctly inherits them from the element's
+// current state. To express "rotate to exactly 0" or "scale to
+// exactly 0,0" (the rare degenerate cases), set the pointer to a
+// non-nil zero value.
+type ActionTransform struct {
+	Scale  *Scale `json:"scale,omitempty"`
+	Rotate *int   `json:"rotate,omitempty"`
+	Skew   *Skew  `json:"skew,omitempty"`
 }
 
 // NormalizeActions returns the actions to play for an element, synthesizing
@@ -74,6 +104,11 @@ func NormalizeActions(el Element) []Action {
 // transform, opacity update the element's base fields; color and background
 // flow into the element's Content payload (key depends on the element type).
 // Used by ApplyInits and CollapseActionsForPrint.
+//
+// Transform merges per-axis: a `to.Transform` carrying only `Rotate`
+// preserves the element's existing Scale and Skew rather than resetting
+// them to defaults. Without that, an action authored as "rotate 30°"
+// silently wipes any non-unity scale set on the element via the inspector.
 func applyTo(out *Element, to ActionTo) {
 	if to.Position != nil {
 		out.Position = *to.Position
@@ -82,7 +117,24 @@ func applyTo(out *Element, to ActionTo) {
 		out.Size = *to.Size
 	}
 	if to.Transform != nil {
-		out.Transform = *to.Transform
+		// Per-axis merge so a "rotate-only" action carries only the
+		// rotate component into the element's transform — Scale and
+		// Skew stay at whatever the element already had.
+		//
+		// Each component of ActionTransform is a pointer so missing-vs-
+		// explicitly-zero is preserved across the JSON round-trip; a
+		// nil pointer here means "inherit", a non-nil pointer means
+		// "set to this value (even if zero)".
+		t := to.Transform
+		if t.Rotate != nil {
+			out.Transform.Rotate = *t.Rotate
+		}
+		if t.Scale != nil {
+			out.Transform.Scale = *t.Scale
+		}
+		if t.Skew != nil {
+			out.Transform.Skew = *t.Skew
+		}
 	}
 	if to.Opacity != nil {
 		v := *to.Opacity

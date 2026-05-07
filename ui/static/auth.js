@@ -10,22 +10,28 @@
 
 (function (global) {
   const TOKEN_KEY = 'slides:authToken';
+  const CSRF_KEY  = 'slides:authCsrf';
   const USER_KEY  = 'slides:authUser';
 
+  // sessionStorage is per-tab. That's the whole point of storing both the
+  // bearer and the CSRF token there: a presenter can have an editor tab and
+  // a viewer tab open against the same deck without one tab's login
+  // clobbering the other's session. Cookies (origin-wide) would defeat this.
+  //
+  // Security model: the bearer is in sessionStorage, attached as
+  // `Authorization: Bearer …`; the CSRF token is also in sessionStorage,
+  // attached as `X-CSRF-Token` on mutating requests. The server pairs them
+  // 1:1 — a request must present both, both keyed to the same session.
+  // sessionStorage is same-origin and per-tab, so a cross-origin attacker
+  // can't read or write either one (XSS in our own page would read both —
+  // CSP keeps that surface tight).
   const getToken = () => sessionStorage.getItem(TOKEN_KEY) || '';
-  const setToken = (t, u) => {
-    if (t) sessionStorage.setItem(TOKEN_KEY, t); else sessionStorage.removeItem(TOKEN_KEY);
-    if (u) sessionStorage.setItem(USER_KEY, u);
+  const getCsrf  = () => sessionStorage.getItem(CSRF_KEY)  || '';
+  const setToken = (t, csrf, u) => {
+    if (t)    sessionStorage.setItem(TOKEN_KEY, t);    else sessionStorage.removeItem(TOKEN_KEY);
+    if (csrf) sessionStorage.setItem(CSRF_KEY, csrf);  else sessionStorage.removeItem(CSRF_KEY);
+    if (u)    sessionStorage.setItem(USER_KEY, u);
   };
-
-  // The server issues a non-HttpOnly `slides_csrf` cookie alongside the
-  // bearer token; we echo it back in X-CSRF-Token on every state-changing
-  // request. Reading it from document.cookie is safe because SameSite=Strict
-  // prevents another origin from inducing the browser to send our cookies.
-  function getCsrf() {
-    const m = document.cookie.match(/(?:^|;\s*)slides_csrf=([^;]*)/);
-    return m ? decodeURIComponent(m[1]) : '';
-  }
 
   // ---------- Modal ----------
   let modalEl = null;
@@ -123,7 +129,7 @@
       });
       if (!resp.ok) { showError(await resp.text() || 'Incorrect passcode.'); return; }
       const j = await resp.json();
-      setToken(j.token, username);
+      setToken(j.token, j.csrf, username);
       hideModal();
       if (modalResolve) { modalResolve(j.token); modalResolve = null; }
     } catch (e) { showError('Network error: ' + e.message); }
@@ -146,22 +152,28 @@
   // retries once). The wrapped call returns the second response. When the
   // server runs with --no-admin we skip the bearer header entirely.
   async function authedFetch(input, init = {}) {
+    const method = (init.method || 'GET').toUpperCase();
+    const mutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
     const doFetch = async () => {
       const t = getToken();
       const headers = new Headers(init.headers || {});
       if (t && t !== 'no-admin') headers.set('Authorization', 'Bearer ' + t);
-      const method = (init.method || 'GET').toUpperCase();
-      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      if (mutating) {
         const csrf = getCsrf();
         if (csrf) headers.set('X-CSRF-Token', csrf);
       }
-      return fetch(input, { ...init, headers });
+      // credentials: 'omit' — we never want cookies on these requests.
+      // Auth is sessionStorage-only, so cookies sneaking in could only cause
+      // confusion (e.g. a leftover cookie from a different session causing
+      // the server to look up the wrong bearer).
+      return fetch(input, { ...init, headers, credentials: 'omit' });
     };
     let resp = await doFetch();
     if (resp.status !== 401) return resp;
     if (getToken() === 'no-admin') return resp; // shouldn't happen, but don't loop
-    // Prompt + retry once.
-    setToken('', '');
+    // 401 means the server evicted our session (or we never had one). Drop
+    // local state, prompt, and retry once.
+    setToken('', '', '');
     const tok = await ensureToken();
     if (!tok) return resp; // user cancelled — return the original 401
     return doFetch();
