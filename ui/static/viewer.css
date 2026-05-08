@@ -26,8 +26,17 @@ html, body {
 
 .slide-canvas {
   position: relative;
+  /* Form a stacking context so elements with negative z-index paint above the
+   * canvas background (set inline by the renderer) rather than escaping
+   * behind it. */
+  isolation: isolate;
   overflow: hidden;
-  background: #fff;
+  /* Transparent so the stage's #111 shows through where the slide doesn't
+   * paint. A solid #fff here would leak as a bright sliver on slides whose
+   * elements don't fully cover the canvas (e.g. header bands sized to
+   * 1914 instead of 1920). The renderer sets an explicit background
+   * (theme/slide background color/image) inline when the deck wants white. */
+  background: transparent;
   width: 100%;
   height: 100%;
 }

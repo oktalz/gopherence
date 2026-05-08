@@ -51,7 +51,9 @@
     display: block;
   }
 
-  .slide-canvas { position: relative; }
+  /* isolation: isolate forms a stacking context so negative-z elements paint
+   * above the slide background rather than escaping behind it. */
+  .slide-canvas { position: relative; isolation: isolate; }
 
   .toolbar {
     position: fixed;

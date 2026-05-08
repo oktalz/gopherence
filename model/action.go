@@ -2,35 +2,43 @@ package model
 
 import "encoding/json"
 
-// Action is one step in an element's animation timeline. An action either
-// plays a canned entrance/exit (Type set, To nil) or animates element
-// properties to absolute target values (To set, Type empty).
+// SlideAction is one step in a slide's animation timeline. Each entry targets
+// exactly one element on the slide via Target (which holds the element's ID).
 //
-// Multiple actions on the same element fire in declaration order. The
-// trigger of each action determines when it starts:
+// The trigger of each action determines when it starts:
 //
-//   - "auto":           on slide load (chained with the previous auto action).
+//   - "init":           applied instantly to the target's base state before
+//                       the playable timeline runs. Never enters the click-step
+//                       queue. To must be set; canned-type entries are ignored.
+//   - "auto":           on slide load (chained with the previous auto action
+//                       on the same target).
 //   - "click":          on the next presenter advance (adds to the step queue).
-//   - "after-previous": immediately after the previous action on this element
+//   - "after-previous": immediately after the previous action on this target
 //                       finishes; lets a single click run a cluster of actions.
 //   - "with-previous":  starts at the same time as the previous action on this
-//                       element (runs in parallel with it).
+//                       target (runs in parallel with it).
 //
 // The element's existing Position/Size/Transform/Opacity fields are the
-// *base* state at slide start. Each action transitions from the
-// post-previous-action state to its To values; values not set in To are
-// inherited from the post-previous-action state.
-type Action struct {
-	Trigger  string `json:"trigger"` // auto | click | after-previous
+// *base* state at slide start. Init actions are applied first, then the
+// timeline transitions from the post-previous-action state to each action's
+// To values; values not set in To are inherited from the post-previous-action
+// state.
+type SlideAction struct {
+	// Target is the ID of the element this action affects. Required for
+	// element-targeted actions. Empty string is reserved for slide-level
+	// effects (background, etc.) and currently has no behavior.
+	Target string `json:"target"`
+
+	Trigger string `json:"trigger"` // init | auto | click | after-previous | with-previous
+
 	// Duration is in ms. Stored without omitempty so an explicit 0 (snap to
-	// the target instantly — useful for setting an initial state before
-	// later actions move the element) round-trips through JSON.
+	// the target instantly) round-trips through JSON.
 	Duration int    `json:"duration"`
-	Delay    int    `json:"delay,omitempty"`    // ms before this action starts
-	Easing   string `json:"easing,omitempty"`   // CSS easing; default "ease"
+	Delay    int    `json:"delay,omitempty"`  // ms before this action starts
+	Easing   string `json:"easing,omitempty"` // CSS easing; default "ease"
 
 	// (a) Canned entrance/exit. Mutually exclusive with To.
-	Type string `json:"type,omitempty"` // fade-in | fly-in | zoom-in | wipe | spin | fade-out | zoom-out
+	Type string `json:"type,omitempty"` // fade-in | fly-in | zoom-in | wipe | spin | fade-out | zoom-out | wait
 	// Direction is overloaded:
 	//   - For canned fly-in / wipe: "left" | "right" | "up" | "down".
 	//   - For a rotate property-delta action (To.Transform.Rotate set):
@@ -59,7 +67,7 @@ type ActionTo struct {
 //
 // Each component is a pointer so JSON round-trips preserve "missing"
 // vs. "explicitly set to zero". Sharing model.Transform here used to
-// silently bake zero-valued Scale/Skew/Rotate into saved actions: the
+// silently bake zero-valued Scale/Skew/Rotate into saved actions: an
 // editor authored a rotate-only action {transform:{rotate:35}}, the
 // server unmarshalled it into a Transform with Scale={0,0} (zero
 // values), then re-marshalled and wrote the explicit zeros back to
@@ -69,46 +77,20 @@ type ActionTo struct {
 // With pointer fields, an action that only sets rotate marshals to
 // `{"rotate":35}` and unmarshals back the same way; Scale/Skew remain
 // nil and the runtime correctly inherits them from the element's
-// current state. To express "rotate to exactly 0" or "scale to
-// exactly 0,0" (the rare degenerate cases), set the pointer to a
-// non-nil zero value.
+// current state.
 type ActionTransform struct {
 	Scale  *Scale `json:"scale,omitempty"`
 	Rotate *int   `json:"rotate,omitempty"`
 	Skew   *Skew  `json:"skew,omitempty"`
 }
 
-// NormalizeActions returns the actions to play for an element, synthesizing
-// a single-element list from the legacy Animation field when the modern
-// Actions slice is empty. The returned slice is never written back to disk —
-// it's an in-memory view used by the renderer and runtime.
-func NormalizeActions(el Element) []Action {
-	if len(el.Actions) > 0 {
-		return el.Actions
-	}
-	if el.Animation == nil {
-		return nil
-	}
-	a := el.Animation
-	return []Action{{
-		Trigger:   a.Trigger,
-		Type:      a.Type,
-		Duration:  a.Duration,
-		Delay:     a.Delay,
-		Direction: a.Direction,
-		Loop:      a.Loop,
-	}}
-}
-
 // applyTo writes the fields of `to` onto `out` in place: position, size,
 // transform, opacity update the element's base fields; color and background
 // flow into the element's Content payload (key depends on the element type).
-// Used by ApplyInits and CollapseActionsForPrint.
 //
 // Transform merges per-axis: a `to.Transform` carrying only `Rotate`
 // preserves the element's existing Scale and Skew rather than resetting
-// them to defaults. Without that, an action authored as "rotate 30°"
-// silently wipes any non-unity scale set on the element via the inspector.
+// them to defaults.
 func applyTo(out *Element, to ActionTo) {
 	if to.Position != nil {
 		out.Position = *to.Position
@@ -117,14 +99,6 @@ func applyTo(out *Element, to ActionTo) {
 		out.Size = *to.Size
 	}
 	if to.Transform != nil {
-		// Per-axis merge so a "rotate-only" action carries only the
-		// rotate component into the element's transform — Scale and
-		// Skew stay at whatever the element already had.
-		//
-		// Each component of ActionTransform is a pointer so missing-vs-
-		// explicitly-zero is preserved across the JSON round-trip; a
-		// nil pointer here means "inherit", a non-nil pointer means
-		// "set to this value (even if zero)".
 		t := to.Transform
 		if t.Rotate != nil {
 			out.Transform.Rotate = *t.Rotate
@@ -169,76 +143,114 @@ func cloneMutable(el Element) Element {
 	return out
 }
 
-// ApplyInits returns a copy of el with each entry of el.InitActions merged
-// into the element's base state (position, size, transform, opacity, and
-// content color/background). Init actions are logically part of the
-// element's starting state — they're separated only so authors can edit
-// them without polluting the regular action timeline. The returned element
-// has no InitActions slice; it's safe to feed into the renderer or into
-// CollapseActionsForPrint without re-applying them.
-func ApplyInits(el Element) Element {
-	if len(el.InitActions) == 0 {
-		return el
+// ApplySlideInits returns a copy of sl with every "init"-trigger action in
+// sl.Actions folded into the matching element's base state. Init actions
+// must carry a To payload; canned-type init entries are ignored. The
+// returned slide's Actions slice has init entries removed.
+//
+// Use this in the editor preview / viewer warm-up paths so elements appear
+// at their post-init resting state without going through the runtime.
+func ApplySlideInits(sl Slide) Slide {
+	if len(sl.Actions) == 0 {
+		return sl
 	}
-	out := cloneMutable(el)
-	for _, to := range el.InitActions {
-		applyTo(&out, to)
+	hasInit := false
+	for _, a := range sl.Actions {
+		if a.Trigger == "init" {
+			hasInit = true
+			break
+		}
 	}
-	out.InitActions = nil
+	if !hasInit {
+		return sl
+	}
+
+	byID := make(map[string]int, len(sl.Elements))
+	for i, el := range sl.Elements {
+		byID[el.ID] = i
+	}
+
+	out := sl
+	out.Elements = make([]Element, len(sl.Elements))
+	for i, el := range sl.Elements {
+		out.Elements[i] = cloneMutable(el)
+	}
+
+	rest := make([]SlideAction, 0, len(sl.Actions))
+	for _, a := range sl.Actions {
+		if a.Trigger != "init" {
+			rest = append(rest, a)
+			continue
+		}
+		if a.To == nil {
+			continue
+		}
+		idx, ok := byID[a.Target]
+		if !ok {
+			continue
+		}
+		applyTo(&out.Elements[idx], *a.To)
+	}
+	out.Actions = rest
 	return out
 }
 
-// CollapseActionsForPrint returns a copy of el with all property-delta
-// actions applied in declaration order, so the result represents the
-// element's final post-animation state. Canned entrances (fade-in, zoom-in,
-// fly-in, wipe) collapse to "fully visible" — opacity 1 with no offset.
-// `spin` is ignored (it's a continuous loop without a meaningful end state).
+// CollapseSlideForPrint returns a copy of sl with every action in sl.Actions
+// applied in declaration order, so each element appears at its post-animation
+// final state. Init actions are applied first, then the playable timeline.
+// Canned entrances (fade-in, zoom-in, fly-in, wipe) collapse to "fully
+// visible" — opacity 1 with no offset. fade-out / zoom-out collapse to
+// opacity 0. spin and wait have no meaningful end state and are ignored.
 //
-// InitActions are applied first (they are part of the element's base
-// state), then the regular Actions list is walked.
-//
-// Color and Background `to` values are written back into the element's
+// Color and Background `to` values are written back into the target's
 // Content payload (text/url Color; shape Fill; code/terminal Background).
-// Returned element is safe to mutate; original is untouched.
-func CollapseActionsForPrint(el Element) Element {
-	actions := NormalizeActions(el)
-	hasInits := len(el.InitActions) > 0
-	if len(actions) == 0 && !hasInits {
-		return el
+// The returned slide has no Actions; it's safe to feed straight to the
+// renderer's print path.
+func CollapseSlideForPrint(sl Slide) Slide {
+	if len(sl.Actions) == 0 {
+		return sl
 	}
 
-	out := cloneMutable(el)
-	for _, to := range el.InitActions {
-		applyTo(&out, to)
+	byID := make(map[string]int, len(sl.Elements))
+	for i, el := range sl.Elements {
+		byID[el.ID] = i
 	}
-	out.InitActions = nil
-	out.Actions = nil
-	out.Animation = nil
 
-	for _, a := range actions {
-		if a.To != nil {
-			applyTo(&out, *a.To)
+	out := sl
+	out.Elements = make([]Element, len(sl.Elements))
+	for i, el := range sl.Elements {
+		out.Elements[i] = cloneMutable(el)
+	}
+
+	for _, a := range sl.Actions {
+		idx, ok := byID[a.Target]
+		if !ok {
 			continue
 		}
-		// Canned entrance: ensure the element ends up fully visible with no
-		// animation offset. fade-out / zoom-out collapse to opacity 0 since
-		// print suppresses animations and the post-state is invisible.
-		// (No-op for `spin`, which has no meaningful end state.)
+		el := &out.Elements[idx]
+
+		if a.To != nil {
+			applyTo(el, *a.To)
+			continue
+		}
+		// Canned: end state is "fully visible" for entrances, "invisible" for
+		// fade-out. spin/wait have no end state; skip.
 		switch a.Type {
 		case "fade-in", "fly-in", "zoom-in", "wipe":
 			one := 1.0
-			out.Opacity = &one
+			el.Opacity = &one
 		case "fade-out":
 			zero := 0.0
-			out.Opacity = &zero
+			el.Opacity = &zero
 		}
 	}
+	out.Actions = nil
 	return out
 }
 
 // setContentString rewrites a single top-level string field on the JSON
 // Content payload. Returns the original payload unchanged on parse error
-// so a malformed element doesn't blow up print rendering.
+// so a malformed element doesn't blow up rendering.
 func setContentString(raw []byte, key, value string) []byte {
 	if len(raw) == 0 {
 		return raw

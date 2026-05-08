@@ -1,14 +1,25 @@
-// Element-action playback runtime.
+// Slide-action playback runtime.
 //
 // A "runtime" instance is bound to one scaler/canvas element and owns the
-// per-element state for that scope. The viewer creates a runtime against the
-// active stage scaler and plays forward animations; the presenter creates a
-// runtime against its preview scaler and only ever calls applyStepsInstant
-// to mirror the audience's resting state.
+// per-target state for the slide currently rendered into it. The viewer
+// creates a runtime against the active stage scaler and plays forward
+// animations; the presenter creates a runtime against its preview scaler
+// and only ever calls applyStepsInstant to mirror the audience's resting
+// state.
 //
-// This module was extracted from viewer.html to share the state-folding
-// logic between the two windows. The viewer was the original author of every
-// function here — when you change behaviour, change it here, never copy.
+// On-DOM contract: the slide's <div class="slide-canvas"> carries
+// `data-slide-actions` — a JSON array of slide actions. Each action is
+//   { target, trigger, duration, delay?, easing?, type?, direction?, loop?, to? }
+// where `target` is the ID of the element on the slide. The runtime resolves
+// targets via [data-el-id="..."] inside the scaler.
+//
+// "init" trigger entries are NOT in this stream: the Go renderer collapses
+// them into the elements' base state before emitting HTML, so the runtime
+// only ever sees auto / click / after-previous / with-previous entries.
+//
+// after-previous / with-previous look back to the immediately preceding
+// action in slide.Actions order — NOT to the previous action for the same
+// target. This is the slide-level semantics.
 //
 // Exported as Slides.actions.create(scalerEl) -> Runtime.
 
@@ -44,12 +55,6 @@
     else if (dir === 'ccw')  delta = cwDelta === 0 ? -360 : ccwDelta;
     else                     delta = (cwDelta <= 180) ? cwDelta : ccwDelta;
     toProps.transform.rotate = r0 + delta;
-  }
-
-  function parseActions(node) {
-    const raw = node.dataset.actions;
-    if (!raw) return [];
-    try { return JSON.parse(raw); } catch { return []; }
   }
 
   function readBaseProps(node) {
@@ -128,54 +133,94 @@
   // ── Runtime ──────────────────────────────────────────────────────────────
 
   function createRuntime(scaler) {
-    const elActions = new Map(); // elID -> Action[]
-    const elState   = new Map(); // elID -> { actionIdx, props }
-    const stepQueue = [];        // cluster[] in click-step order
+    // actions: full slide.Actions list (init entries already collapsed by the
+    //   Go renderer, so we never see Trigger="init" here).
+    // tgtState: targetID -> { props } — current animated props per target. Used
+    //   so an action's "from" is the post-previous-action state for that
+    //   target, not the DOM's current style (which may have been written by an
+    //   earlier same-cluster action that hasn't finished yet).
+    let actions = [];
+    const tgtState = new Map();
+    const stepQueue = [];        // cluster[] in click-step order; cluster = { actionIdx }[]
     const state = { stepIndex: 0 };
 
-    function find(elID) {
-      return scaler.querySelector(`[data-el-id="${CSS.escape(elID)}"]`);
+    function find(targetID) {
+      if (!targetID) return null;
+      return scaler.querySelector(`[data-el-id="${CSS.escape(targetID)}"]`);
+    }
+
+    // The data-slide-actions blob lives on the .slide-canvas. The scaler may
+    // either be that canvas itself or its parent (the viewer wraps it). Look
+    // on the scaler first, then fall back to a descendant search.
+    function readSlideActions() {
+      let raw = scaler.dataset && scaler.dataset.slideActions;
+      if (!raw) {
+        const canvas = scaler.querySelector('[data-slide-actions]');
+        if (canvas) raw = canvas.dataset.slideActions;
+      }
+      if (!raw) return [];
+      try { return JSON.parse(raw); } catch { return []; }
+    }
+
+    // Seed tgtState from the DOM for every target referenced by any action.
+    // Hide elements that have a click-triggered canned entrance as their
+    // first action (the legacy "appear on first click" behaviour, now
+    // expressed at slide level: a target whose first non-init action in
+    // declaration order is a click-canned entry).
+    function seedTargets() {
+      tgtState.clear();
+      // Track the first action index per target so we can decide whether to
+      // hide the element on initial paint.
+      const firstActionByTarget = new Map();
+      for (let i = 0; i < actions.length; i++) {
+        const a = actions[i];
+        if (!a || !a.target) continue;
+        if (!firstActionByTarget.has(a.target)) firstActionByTarget.set(a.target, i);
+        if (!tgtState.has(a.target)) {
+          const node = find(a.target);
+          if (node) tgtState.set(a.target, { props: readBaseProps(node) });
+        }
+      }
+      for (const [target, idx] of firstActionByTarget) {
+        const a = actions[idx];
+        const node = find(target);
+        if (!node) continue;
+        if (a.trigger === 'click' && !a.to) {
+          node.style.visibility = 'hidden';
+        }
+      }
     }
 
     function build() {
-      elActions.clear();
-      elState.clear();
+      actions = readSlideActions();
       stepQueue.length = 0;
       state.stepIndex = 0;
+      seedTargets();
 
-      const nodes = scaler.querySelectorAll('[data-actions]');
-      nodes.forEach(node => {
-        const id = node.dataset.elId;
-        if (!id) return;
-        const actions = parseActions(node);
-        if (!actions.length) return;
-        elActions.set(id, actions);
-        elState.set(id, { actionIdx: 0, props: readBaseProps(node) });
-        const first = actions[0];
-        if (first.trigger === 'click' && !first.to) {
-          node.style.visibility = 'hidden';
-        }
-      });
-
-      nodes.forEach(node => {
-        const id = node.dataset.elId;
-        const actions = elActions.get(id) || [];
-        let i = 0;
-        while (i < actions.length) {
-          if (actions[i].trigger === 'click') {
-            const cluster = [{ elID: id, actionIdx: i }];
-            let j = i + 1;
-            while (j < actions.length && (actions[j].trigger === 'after-previous' || actions[j].trigger === 'with-previous')) {
-              cluster.push({ elID: id, actionIdx: j });
+      // Cluster the click triggers. A click cluster starts at every action
+      // with trigger=="click"; subsequent actions with after-previous /
+      // with-previous join it (slide-order, not per-target).
+      let i = 0;
+      while (i < actions.length) {
+        const a = actions[i];
+        if (a && a.trigger === 'click') {
+          const cluster = [{ actionIdx: i }];
+          let j = i + 1;
+          while (j < actions.length) {
+            const aj = actions[j];
+            if (aj && (aj.trigger === 'after-previous' || aj.trigger === 'with-previous')) {
+              cluster.push({ actionIdx: j });
               j++;
+            } else {
+              break;
             }
-            stepQueue.push(cluster);
-            i = j;
-          } else {
-            i++;
           }
+          stepQueue.push(cluster);
+          i = j;
+        } else {
+          i++;
         }
-      });
+      }
     }
 
     function playCanned(node, action) {
@@ -250,114 +295,132 @@
       });
     }
 
-    function playAction(node, elID, action, opts = {}) {
-      const st = elState.get(elID) || { actionIdx: 0, props: readBaseProps(node) };
-      const fromProps = st.props;
+    function playAction(action, opts = {}) {
+      // wait: timeline pause that doesn't touch any element. Honour delay+dur.
       if (action.type === 'wait') {
-        st.actionIdx++;
-        elState.set(elID, st);
         if (opts.instant) return Promise.resolve();
         const ms = (action.duration || 0) + (action.delay || 0);
         return new Promise(resolve => setTimeout(resolve, ms));
       }
+      const node = find(action.target);
+      if (!node) return Promise.resolve();
+      const st = tgtState.get(action.target) || { props: readBaseProps(node) };
+      tgtState.set(action.target, st);
+      const fromProps = st.props;
+
       if (action.to) {
         const toProps = applyTo(fromProps, action.to);
         adjustRotateForDirection(fromProps, toProps, action);
-        st.actionIdx++;
         st.props = toProps;
-        elState.set(elID, st);
-        const p = opts.instant
-          ? Promise.resolve().then(() => writeProps(node, toProps))
-          : playPropertyDelta(node, fromProps, toProps, action);
-        return p;
+        if (opts.instant) {
+          writeProps(node, toProps);
+          return Promise.resolve();
+        }
+        return playPropertyDelta(node, fromProps, toProps, action);
       }
+
       if (opts.instant) {
         node.style.visibility = '';
-        st.actionIdx++;
-        elState.set(elID, st);
         return Promise.resolve();
       }
-      return playCanned(node, action).then(() => {
-        st.actionIdx++;
-        elState.set(elID, st);
-      });
+      return playCanned(node, action);
     }
 
     async function playCluster(cluster, opts = {}) {
+      // Within a cluster: with-previous siblings run in parallel with the
+      // immediately preceding cluster member; after-previous runs once the
+      // current parallel batch completes.
       let parallel = [];
       for (const item of cluster) {
-        const node = find(item.elID);
-        if (!node) continue;
-        const actions = elActions.get(item.elID) || [];
-        const action = actions[item.actionIdx];
-        if (!action) continue;
-        if (action.trigger === 'with-previous' && parallel.length) {
-          parallel.push(playAction(node, item.elID, action, opts));
+        const a = actions[item.actionIdx];
+        if (!a) continue;
+        if (a.trigger === 'with-previous' && parallel.length) {
+          parallel.push(playAction(a, opts));
         } else {
           if (parallel.length) await Promise.all(parallel);
-          parallel = [playAction(node, item.elID, action, opts)];
+          parallel = [playAction(a, opts)];
         }
       }
       if (parallel.length) await Promise.all(parallel);
     }
 
     function playAutoActions() {
-      for (const [elID, actions] of elActions) {
-        const node = find(elID);
-        if (!node) continue;
-        const autoChain = [];
-        let i = 0;
-        while (i < actions.length) {
-          if (actions[i].trigger === 'auto') {
-            autoChain.push({ elID, actionIdx: i });
-            let j = i + 1;
-            while (j < actions.length && (actions[j].trigger === 'after-previous' || actions[j].trigger === 'with-previous')) {
-              autoChain.push({ elID, actionIdx: j });
+      // Build auto chains in slide-order: each auto trigger seeds a chain;
+      // subsequent after-previous/with-previous join it. Multiple auto chains
+      // play in parallel (this matches today's element-keyed behavior, which
+      // started one chain per element simultaneously).
+      const chains = [];
+      let i = 0;
+      while (i < actions.length) {
+        const a = actions[i];
+        if (a && a.trigger === 'auto') {
+          const chain = [{ actionIdx: i }];
+          let j = i + 1;
+          while (j < actions.length) {
+            const aj = actions[j];
+            if (aj && (aj.trigger === 'after-previous' || aj.trigger === 'with-previous')) {
+              chain.push({ actionIdx: j });
               j++;
+            } else {
+              break;
             }
-            i = j;
-          } else {
-            i++;
           }
+          chains.push(chain);
+          i = j;
+        } else {
+          i++;
         }
-        if (autoChain.length) playCluster(autoChain);
       }
+      for (const chain of chains) playCluster(chain);
     }
 
+    // Reset every target known to us back to its DOM-base state, then replay
+    // up to (but not including) targetStep clusters instantly. Used when the
+    // viewer rewinds, or the presenter mirrors the audience to a specific
+    // step without animation.
     function applyStepsInstant(targetStep) {
       const limit = targetStep === 'all' ? stepQueue.length : targetStep;
-      for (const [elID] of elActions) {
-        const node = find(elID);
+
+      // Reset DOM to the base state for every target we know about.
+      for (const target of tgtState.keys()) {
+        const node = find(target);
         if (!node) continue;
         node.classList.remove(...[...node.classList].filter(c => c.startsWith('anim-')));
-        const baseProps = (elState.get(elID) || {}).props;
-        if (baseProps) writeProps(node, baseProps);
-        elState.set(elID, { actionIdx: 0, props: baseProps });
-        const acts = elActions.get(elID) || [];
-        if (acts[0] && acts[0].trigger === 'click' && !acts[0].to) {
-          node.style.visibility = 'hidden';
-        } else {
-          node.style.visibility = '';
-        }
       }
-      for (let i = 0; i < limit && i < stepQueue.length; i++) {
-        const cluster = stepQueue[i];
+
+      // Re-seed: this resets tgtState back to the DOM base + reapplies the
+      // initial-hide rule for click-canned-entrance targets.
+      seedTargets();
+
+      // Walk from start up to limit and apply each step's actions instantly.
+      for (let s = 0; s < limit && s < stepQueue.length; s++) {
+        const cluster = stepQueue[s];
         for (const item of cluster) {
-          const node = find(item.elID);
+          const a = actions[item.actionIdx];
+          if (!a) continue;
+          // wait has no visible effect when applied instantly — the timeline
+          // catches up regardless.
+          if (a.type === 'wait') continue;
+          const node = find(a.target);
           if (!node) continue;
-          const action = (elActions.get(item.elID) || [])[item.actionIdx];
-          if (!action) continue;
-          if (action.to) {
-            const st = elState.get(item.elID);
-            const toProps = applyTo(st.props, action.to);
-            adjustRotateForDirection(st.props, toProps, action);
+          const st = tgtState.get(a.target) || { props: readBaseProps(node) };
+          tgtState.set(a.target, st);
+          if (a.to) {
+            const toProps = applyTo(st.props, a.to);
+            adjustRotateForDirection(st.props, toProps, a);
             writeProps(node, toProps);
-            st.actionIdx = item.actionIdx + 1;
             st.props = toProps;
           } else {
-            node.style.visibility = '';
-            const st = elState.get(item.elID);
-            st.actionIdx = item.actionIdx + 1;
+            // Canned entrance/exit — collapse to "shown" / "hidden" final state.
+            switch (a.type) {
+              case 'fade-out':
+              case 'zoom-out':
+                node.style.visibility = '';
+                node.style.opacity = '0';
+                break;
+              default:
+                node.style.visibility = '';
+            }
           }
         }
       }
@@ -372,7 +435,6 @@
       get stepCount() { return stepQueue.length; },
       get stepIndex() { return state.stepIndex; },
       set stepIndex(v) { state.stepIndex = v; },
-      // For viewer's existing call sites that increment then play.
       stepCluster(idx) { return stepQueue[idx]; },
     };
   }

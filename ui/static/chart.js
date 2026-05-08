@@ -86,18 +86,25 @@
       host.style.whiteSpace = 'pre-wrap';
       return;
     }
-    // Pick the box size in this priority:
-    //  1. inline style="width:..px; height:..px;" — set by the Go renderer
-    //     and present even when the node is display:none (e.g. the viewer's
-    //     inactive scaler before transition).
-    //  2. offsetWidth/Height — pre-scale layout size in the editor.
-    //  3. getBoundingClientRect — last resort.
-    //  4. 600x400 fallback so the chart still renders something.
+    // Pick the box size in this priority. We want the *content-box* size
+    // (inner area, padding excluded) since the SVG fills the .el-chart-render
+    // host which is width/height:100% inside the padded, border-box parent.
+    //  1. inline style="width:..px; height:..px;" minus inline padding —
+    //     set by the Go renderer and present even when the node is
+    //     display:none (e.g. the viewer's inactive scaler before transition).
+    //  2. host.clientWidth/Height — content area when laid out.
+    //  3. node.clientWidth/Height — same, from the outer node.
+    //  4. getBoundingClientRect — last resort.
+    //  5. 600x400 fallback so the chart still renders something.
     const sw = pxFromStyle(node.style.width);
     const sh = pxFromStyle(node.style.height);
-    const rect = (sw && sh) ? null : node.getBoundingClientRect();
-    const w = sw || node.offsetWidth || (rect && rect.width) || 600;
-    const h = sh || node.offsetHeight || (rect && rect.height) || 400;
+    const padX = pxFromStyle(node.style.paddingLeft) + pxFromStyle(node.style.paddingRight);
+    const padY = pxFromStyle(node.style.paddingTop) + pxFromStyle(node.style.paddingBottom);
+    const innerSW = sw ? Math.max(0, sw - padX) : 0;
+    const innerSH = sh ? Math.max(0, sh - padY) : 0;
+    const rect = (innerSW && innerSH) ? null : node.getBoundingClientRect();
+    const w = innerSW || host.clientWidth || node.clientWidth || (rect && rect.width) || 600;
+    const h = innerSH || host.clientHeight || node.clientHeight || (rect && rect.height) || 400;
     host.innerHTML = renderChart(content, w, h, theme);
   }
 

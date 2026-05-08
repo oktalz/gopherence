@@ -16,6 +16,7 @@
 <script src="/static/auth.js"></script>
 <script src="/static/shared-sse.js"></script>
 <script src="/static/action-runtime.js"></script>
+<script src="/static/keybindings.js"></script>
 <style>
   .slide-num {
     position: fixed;
@@ -62,6 +63,92 @@
     display: none;
   }
   body.is-blank .blank-overlay { display: block; }
+
+  /* Slide-picker menu: a fullscreen thumbnail grid bound to the "menu"
+     keybinding. While open, next/prev move the selection inside the grid
+     and run opens the highlighted slide. */
+  .menu-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.85);
+    z-index: 300;
+    overflow: auto;
+    padding: 32px;
+    box-sizing: border-box;
+  }
+  .menu-overlay[hidden] { display: none; }
+  .menu-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 16px;
+    max-width: 1600px;
+    margin: 0 auto;
+  }
+  .menu-thumb {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    background: #222;
+    border: 2px solid #333;
+    border-radius: 4px;
+    overflow: hidden;
+    cursor: pointer;
+    /* The thumb itself is a fixed 1920x1080 inner canvas scaled to fit;
+       the outer box reserves the slot in the grid. */
+  }
+  .menu-thumb.menu-active {
+    border-color: #4aa3ff;
+    box-shadow: 0 0 0 3px rgba(74, 163, 255, 0.35);
+  }
+  .menu-thumb-inner {
+    /* Scaled and positioned by JS — we place the rendered slide HTML at
+       1920x1080 inside this and let CSS transform fit it. */
+    position: absolute;
+    top: 0; left: 0;
+    transform-origin: top left;
+    pointer-events: none;
+  }
+  .menu-thumb-num {
+    position: absolute;
+    bottom: 4px;
+    right: 6px;
+    color: rgba(255,255,255,0.8);
+    background: rgba(0,0,0,0.5);
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    pointer-events: none;
+  }
+  .menu-thumb-title {
+    position: absolute;
+    top: 4px;
+    left: 6px;
+    right: 32px;
+    color: rgba(255,255,255,0.85);
+    background: rgba(0,0,0,0.5);
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+  }
+  .menu-hint {
+    position: fixed;
+    bottom: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: rgba(255,255,255,0.7);
+    font-size: 12px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: rgba(0,0,0,0.5);
+    padding: 6px 12px;
+    border-radius: 4px;
+    user-select: none;
+    pointer-events: none;
+  }
 </style>
 </head>
 <body>
@@ -84,6 +171,14 @@
 </div>
 <div id="empty" class="empty" style="display: none;">No slides yet — POST /api/slide to create one.</div>
 <div class="blank-overlay" id="blank-overlay"></div>
+
+<!-- Slide-picker menu. Hidden by default; toggled by the "menu" keybinding.
+     Body filled by openMenu() — a thumbnail grid using server-rendered
+     slide HTML (same /api/slide/render endpoint the viewer already uses). -->
+<div id="menu-overlay" class="menu-overlay" hidden>
+  <div class="menu-grid" id="menu-grid"></div>
+  <div class="menu-hint" id="menu-hint"></div>
+</div>
 
 <script>
 const scalerA = document.getElementById('scaler-a');
@@ -1023,13 +1118,218 @@ function isEditableTarget(el) {
   return false;
 }
 
+// runActiveMedia — fire all "runnable" things on the current slide:
+//   • every <button>▶ Run</button> wired by wireTerminals(), in DOM order
+//     (which is the element-creation order the renderer emits).
+//   • every <audio> and <video>: call .play(). Browsers may reject without
+//     a prior user gesture; the keypress itself is one, so this is fine.
+function runActiveMedia() {
+  const root = activeScaler;
+  if (!root) return;
+  // Terminals: each has a sibling Run button injected by wireTerminals().
+  // The button lives in box.parentElement, so we walk box→parent→<button>.
+  // We iterate .el-terminal-box in DOM order.
+  root.querySelectorAll('.el-terminal-box').forEach(box => {
+    const parent = box.parentElement || box;
+    const btn = parent.querySelector('button');
+    if (btn && btn.textContent && btn.textContent.indexOf('Run') >= 0) {
+      btn.click();
+    }
+  });
+  // Media: just play. Reset to the start so re-pressing the run key
+  // re-plays from the beginning (matches the terminal's "re-run" behavior).
+  root.querySelectorAll('audio, video').forEach(m => {
+    try { m.currentTime = 0; } catch {}
+    const p = m.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  });
+}
+
+// ─── Slide-picker menu ───────────────────────────────────────────────────
+//
+// Bound to the "menu" keybinding (default `m`). While open:
+//   • next/prev keys move the highlight inside the grid (wraps around).
+//   • run key (or Enter) opens the highlighted slide.
+//   • menu key again, or Escape, closes without changing slide.
+// Thumbnails reuse /api/slide/render so they always look exactly like the
+// real slide, scaled down via CSS transform inside the .menu-thumb-inner.
+
+const menuOverlay = document.getElementById('menu-overlay');
+const menuGrid    = document.getElementById('menu-grid');
+const menuHint    = document.getElementById('menu-hint');
+let menuOpen = false;
+let menuSel = 0;          // index into slideIDs of currently-highlighted slide
+let menuFitTimer = null;  // resize debounce
+
+function menuIsOpen() { return menuOpen; }
+
+async function openMenu() {
+  if (menuOpen || slideIDs.length === 0) return;
+  menuOpen = true;
+  menuOverlay.hidden = false;
+  // Default highlight = whichever slide is currently active.
+  menuSel = clamp(cur, 0, slideIDs.length - 1);
+  // Build summary lookup so we can show titles in each tile.
+  let titlesByID = {};
+  try {
+    const list = await fetch('/api/slides').then(r => r.json());
+    for (const s of list) if (s && s.id) titlesByID[s.id] = s.title || '';
+  } catch {}
+  await buildMenuGrid(titlesByID);
+  applyMenuFit();
+  highlightMenu();
+  updateMenuHint();
+}
+
+function closeMenu() {
+  if (!menuOpen) return;
+  menuOpen = false;
+  menuOverlay.hidden = true;
+  menuGrid.innerHTML = '';
+}
+
+function moveMenuSel(delta) {
+  if (!menuOpen || slideIDs.length === 0) return;
+  const n = slideIDs.length;
+  menuSel = ((menuSel + delta) % n + n) % n;
+  highlightMenu();
+}
+
+function commitMenu() {
+  if (!menuOpen) return;
+  const target = clamp(menuSel, 0, slideIDs.length - 1);
+  closeMenu();
+  if (target !== cur) {
+    cur = target;
+    showCurrent();
+  }
+}
+
+async function buildMenuGrid(titlesByID) {
+  // Fetch every visible slide's rendered HTML in parallel. For decks with
+  // many slides this is the bulk of the cost; the server already caches
+  // renders by slide-id+mtime so it's cheap on repeat opens.
+  const cw = (deck && deck.canvas && deck.canvas.width)  || 1920;
+  const ch = (deck && deck.canvas && deck.canvas.height) || 1080;
+  const htmls = await Promise.all(slideIDs.map(id =>
+    fetch('/api/slide/render?id=' + encodeURIComponent(id))
+      .then(r => r.text())
+      .catch(() => '')
+  ));
+  const frag = document.createDocumentFragment();
+  slideIDs.forEach((id, i) => {
+    const tile = document.createElement('div');
+    tile.className = 'menu-thumb';
+    tile.dataset.idx = String(i);
+    tile.style.setProperty('--cw', cw + 'px');
+    tile.style.setProperty('--ch', ch + 'px');
+
+    const inner = document.createElement('div');
+    inner.className = 'menu-thumb-inner';
+    inner.style.width  = cw + 'px';
+    inner.style.height = ch + 'px';
+    inner.innerHTML = htmls[i] || '';
+
+    tile.appendChild(inner);
+
+    const numEl = document.createElement('div');
+    numEl.className = 'menu-thumb-num';
+    numEl.textContent = (i + 1) + ' / ' + slideIDs.length;
+    tile.appendChild(numEl);
+
+    const title = titlesByID[id] || '';
+    if (title) {
+      const tEl = document.createElement('div');
+      tEl.className = 'menu-thumb-title';
+      tEl.textContent = title;
+      tile.appendChild(tEl);
+    }
+
+    tile.addEventListener('click', () => {
+      menuSel = i;
+      commitMenu();
+    });
+    tile.addEventListener('mouseenter', () => {
+      menuSel = i;
+      highlightMenu();
+    });
+    frag.appendChild(tile);
+  });
+  menuGrid.innerHTML = '';
+  menuGrid.appendChild(frag);
+}
+
+// applyMenuFit scales each .menu-thumb-inner so the FHD canvas content fits
+// inside the tile box. Called on open and on viewport resize.
+function applyMenuFit() {
+  const cw = (deck && deck.canvas && deck.canvas.width)  || 1920;
+  const ch = (deck && deck.canvas && deck.canvas.height) || 1080;
+  menuGrid.querySelectorAll('.menu-thumb').forEach(tile => {
+    const inner = tile.querySelector('.menu-thumb-inner');
+    if (!inner) return;
+    const r = tile.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) return;
+    const s = Math.min(r.width / cw, r.height / ch);
+    inner.style.transform = 'scale(' + s + ')';
+  });
+}
+
+function highlightMenu() {
+  const tiles = menuGrid.querySelectorAll('.menu-thumb');
+  tiles.forEach((t, i) => t.classList.toggle('menu-active', i === menuSel));
+  const active = tiles[menuSel];
+  if (active) active.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+function updateMenuHint() {
+  const b = window.SlidesKeybindings ? SlidesKeybindings.load() : null;
+  const fmt = arr => (arr || []).map(SlidesKeybindings.displayName).join(' / ') || '—';
+  if (!b) { menuHint.textContent = 'Move: ←/→  ·  Open: Enter  ·  Close: Esc'; return; }
+  menuHint.textContent =
+    'Move: ' + fmt(b.prev) + ' / ' + fmt(b.next) +
+    '  ·  Open: ' + fmt(b.run) + ' or Enter' +
+    '  ·  Close: ' + fmt(b.menu) + ' or Esc';
+}
+
+window.addEventListener('resize', () => {
+  if (!menuOpen) return;
+  if (menuFitTimer) clearTimeout(menuFitTimer);
+  menuFitTimer = setTimeout(applyMenuFit, 100);
+});
+
 window.addEventListener('keydown', e => {
   if (isEditableTarget(e.target)) return;
-  if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') go(1);
-  else if (e.key === 'ArrowLeft' || e.key === 'PageUp') go(-1);
-  else if (e.key === 'Home') { cur = 0; showCurrent(); }
-  else if (e.key === 'End') { cur = slideIDs.length - 1; showCurrent(); }
-  else if (e.key === 'p' || e.key === 'P') openPresenter();
+  // Reserve a few keys outside the binding system (Home/End jump to
+  // first/last; P opens presenter). Everything else routes through
+  // SlidesKeybindings.match so users can rebind next/prev/run/menu.
+  if (e.key === 'Home') {
+    if (menuOpen) { menuSel = 0; highlightMenu(); }
+    else { cur = 0; showCurrent(); }
+    return;
+  }
+  if (e.key === 'End') {
+    if (menuOpen) { menuSel = slideIDs.length - 1; highlightMenu(); }
+    else { cur = slideIDs.length - 1; showCurrent(); }
+    return;
+  }
+  if (e.key === 'Escape' && menuOpen) { e.preventDefault(); closeMenu(); return; }
+  if (e.key === 'Enter' && menuOpen)  { e.preventDefault(); commitMenu(); return; }
+  if ((e.key === 'p' || e.key === 'P') && !menuOpen) { openPresenter(); return; }
+  const action = window.SlidesKeybindings && SlidesKeybindings.match(e);
+  if (!action) return;
+  if (menuOpen) {
+    e.preventDefault();
+    if (action === 'next') moveMenuSel(1);
+    else if (action === 'prev') moveMenuSel(-1);
+    else if (action === 'run') commitMenu();
+    else if (action === 'menu') closeMenu();
+    return;
+  }
+  e.preventDefault();
+  if (action === 'next') go(1);
+  else if (action === 'prev') go(-1);
+  else if (action === 'run') runActiveMedia();
+  else if (action === 'menu') openMenu();
 });
 
 function openPresenter() {

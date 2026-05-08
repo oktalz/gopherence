@@ -290,6 +290,9 @@ html, body {
   width: 100%;
   aspect-ratio: 16 / 9;
   position: relative;
+  /* See .canvas-scaler — same reason: ensure negative-z elements stay above
+   * the slide background in thumbnails. */
+  isolation: isolate;
   overflow: hidden;
 }
 
@@ -352,6 +355,11 @@ html, body {
 
 .canvas-scaler {
   position: relative;
+  /* Form a stacking context so elements with negative z-index paint above the
+   * scaler's own background instead of escaping behind it (where they'd be
+   * hidden by the white/gradient bg). Without this, position:relative + no
+   * z-index does not establish a stacking context. */
+  isolation: isolate;
   transform-origin: top left;
   background: #fff;
   color: #111;
@@ -555,6 +563,25 @@ html, body {
   gap: 6px;
 }
 
+/* Cross layout for the 4-side Padding inputs:
+ *      [   Top   ]
+ *  [Left][   ][Right]
+ *      [ Bottom  ]
+ * — visually maps each input to the side of the box it controls. */
+.inspector .pad-cross {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 6px;
+  align-items: end;
+}
+.inspector .pad-cross .pad-top    { grid-column: 2; }
+.inspector .pad-cross .pad-left   { grid-column: 1; grid-row: 2; }
+.inspector .pad-cross .pad-mid    { grid-column: 2; grid-row: 2; }
+.inspector .pad-cross .pad-right  { grid-column: 3; grid-row: 2; }
+.inspector .pad-cross .pad-bottom { grid-column: 2; grid-row: 3; }
+.inspector .pad-cross label { text-align: center; }
+.inspector .pad-cross input { text-align: center; }
+
 .inspector .grid-3 {
   display: grid;
   grid-template-columns: 1fr 1fr 1fr;
@@ -598,6 +625,20 @@ html, body {
   text-transform: uppercase;
   color: var(--fg-muted);
   letter-spacing: 0.5px;
+}
+
+/* ID badge shown next to inspector type headers (Slide / Text element / Cell).
+ * Defeats the parent h3's uppercase + letter-spacing so case-sensitive IDs
+ * (ULIDs, "el-1") read correctly, and uses a monospace font for clarity. */
+.inspector h3 .hdr-id {
+  font-size: 10px;
+  font-weight: normal;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--fg-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  user-select: text;
+  margin-left: 6px;
 }
 
 .inspector .row {
@@ -868,4 +909,202 @@ html, body {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   text-shadow: none;
   line-height: 1.35;
+}
+
+/* ── Floating actions panel ─────────────────────────────────────────────── */
+
+.actions-panel {
+  position: fixed;
+  /* Defaults — overwritten by JS from saved coords on first render. */
+  top: 80px;
+  right: 16px;
+  width: 380px;
+  height: 480px;
+  min-width: 280px;
+  min-height: 200px;
+  background: var(--bg-panel);
+  color: var(--fg);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  z-index: 9000;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.actions-panel[hidden] { display: none; }
+
+.actions-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg-button);
+  border-bottom: 1px solid var(--border-strong);
+  cursor: move;
+  user-select: none;
+  flex: 0 0 auto;
+}
+.actions-panel-title {
+  font-weight: 700;
+  font-size: 13px;
+}
+.actions-panel-count {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.actions-panel-close {
+  background: transparent;
+  color: var(--fg);
+  border: 0;
+  font-size: 18px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.actions-panel-close:hover { background: var(--bg-button-hover); }
+
+.actions-panel-body {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+/* Reuse the inspector's row / grid layouts so the action editor inside
+ * the floating panel looks identical to its old in-inspector home. */
+.actions-panel-body .row { display: flex; gap: 6px; margin-top: 6px; }
+.actions-panel-body label {
+  display: block;
+  font-size: 11px;
+  color: var(--fg-muted);
+  margin-bottom: 2px;
+}
+.actions-panel-body input,
+.actions-panel-body select,
+.actions-panel-body textarea {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg-button);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 12px;
+}
+.actions-panel-body button {
+  background: var(--bg-button);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 4px 8px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+.actions-panel-body button:hover { background: var(--bg-button-hover); }
+.actions-panel-body .grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.actions-panel-body .empty-msg {
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-style: italic;
+}
+
+.actions-panel-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  /* Diagonal hatch so the corner reads as a resize affordance. */
+  background:
+    linear-gradient(135deg, transparent 0 6px, var(--fg-muted) 6px 7px, transparent 7px 9px,
+                                  var(--fg-muted) 9px 10px, transparent 10px 100%);
+}
+
+/* ── Keybindings panel body ─────────────────────────────────────────────── */
+
+#keybindings-panel-body .kb-intro {
+  font-size: 11px;
+  color: var(--fg-muted);
+  margin-bottom: 10px;
+  line-height: 1.4;
+}
+#keybindings-panel-body .kb-row {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  background: var(--bg-button);
+}
+#keybindings-panel-body .kb-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#keybindings-panel-body .kb-row-title {
+  font-weight: 600;
+  font-size: 12px;
+}
+#keybindings-panel-body .kb-row-hint {
+  font-size: 11px;
+  color: var(--fg-muted);
+  margin: 4px 0 6px;
+  line-height: 1.4;
+}
+#keybindings-panel-body .kb-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+#keybindings-panel-body .kb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  padding: 2px 4px 2px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+#keybindings-panel-body .kb-chip-x {
+  background: transparent;
+  border: 0;
+  color: var(--fg-muted);
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 14px;
+  line-height: 1;
+}
+#keybindings-panel-body .kb-chip-x:hover { color: var(--fg); }
+#keybindings-panel-body .kb-add {
+  font-size: 11px;
+  padding: 2px 6px;
+}
+#keybindings-panel-body .kb-capturing {
+  display: inline-block;
+  padding: 2px 8px;
+  background: var(--bg-panel);
+  border: 1px dashed var(--fg-muted);
+  border-radius: 3px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  font-style: italic;
+}
+#keybindings-panel-body .kb-footer {
+  margin-top: 12px;
+  display: flex;
+  justify-content: flex-end;
+}
+#keybindings-panel-body #kb-reset {
+  font-size: 11px;
+  padding: 4px 8px;
 }

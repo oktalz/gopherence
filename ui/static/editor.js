@@ -30,6 +30,12 @@ const state = {
   // and dragged individually), this points at it. Mirrors activeContainerID
   // but for table cells; mutually exclusive with it.
   activeContainerCell: null, // { tableID, row, col }
+  // Floating actions panel: when true, only one row of slide.actions is
+  // shown expanded at a time (the rest collapse to a one-line summary).
+  // Defaults to true (lots of actions read better one-at-a-time); persisted
+  // alongside panel geometry under slides.actionsPanel.
+  actionsFocusOne: true,
+  actionsFocusIdx: 0,
 };
 
 // ---------- Font-size helpers ----------
@@ -1322,6 +1328,11 @@ function wireRailDrag(el) {
 // ---------- Slide selection / canvas ----------
 
 async function selectSlide(id) {
+  // Abort any preview running on the outgoing slide before we touch the
+  // canvas, otherwise its in-flight WAAPI animations / setTimeouts would
+  // write into elements that are about to be replaced (or worse, into
+  // same-ID elements on the new slide).
+  await awaitPreviewStopped();
   state.currentID = id;
   state.currentSlide = await api.slide(id);
   state.currentSlideVersion = state.currentSlide.version || 0;
@@ -1330,6 +1341,9 @@ async function selectSlide(id) {
   renderRail();
   renderCanvas();
   renderInspector();
+  // The actions panel can stay open across slide changes; refresh it
+  // explicitly since renderInspector may not always take the slide branch.
+  renderActionsPanel();
   markPresenceDirty();
 }
 
@@ -1361,12 +1375,16 @@ function renderCanvas(skipFit) {
   } else {
     scaler.style.backgroundImage = '';
   }
+  const deckCSS = sanitizeCustomCSS(state.deck.theme?.customCSS || '');
+  const slideCSS = sanitizeCustomCSS(sl.customCSS || '');
+  if (deckCSS) scaler.style.cssText += deckCSS;
+  if (slideCSS) scaler.style.cssText += slideCSS;
 
   // sort by z so handles end up on top of all content
   const els = [...sl.elements].sort((a, b) => (a.z || 0) - (b.z || 0));
   scaler.innerHTML = '';
   for (const el of els) {
-    const view = state.showEndState ? collapseElementToEndState(el) : applyInitsJS(el);
+    const view = state.showEndState ? collapseElementEndState(sl, el) : applyInitsToElementView(sl, el);
     scaler.appendChild(buildElementNode(view));
   }
   if (state.selectedElID && !state.showEndState) {
@@ -1405,39 +1423,39 @@ function renderCanvas(skipFit) {
     return;
   }
   let step = 0;
-  for (const el of sl.elements) {
-    const actions = readActions(el);
-    let subStep = 0;
-    for (let i = 0; i < actions.length; i++) {
-      const a = actions[i];
-      let label = '';
-      if (a.trigger === 'click') {
-        step++;
-        subStep = 0;
-        label = String(step);
-      } else if ((a.trigger === 'after-previous' || a.trigger === 'with-previous') && step > 0) {
-        subStep++;
-        label = step + '.' + subStep;
-      } else {
-        continue;
-      }
-      const badge = document.createElement('div');
-      badge.className = 'step-badge';
-      badge.textContent = label;
-      // Stack multi-action badges with a small horizontal offset. Pin to the
-      // element's visible (init-aware) position so the badge follows the box.
-      const xOff = subStep * 28;
-      const bp = visiblePos(el);
-      badge.style.cssText =
-        `position:absolute;left:${bp.x + xOff}px;top:${bp.y}px;` +
-        `transform:translate(-50%,-50%);min-width:28px;height:28px;` +
-        `padding:0 6px;display:flex;align-items:center;justify-content:center;` +
-        `background:${a.trigger === 'click' ? '#ff8c00' : '#ffb060'};color:#fff;` +
-        `font-weight:700;font-size:13px;` +
-        `border:2px solid #fff;border-radius:14px;z-index:9000;` +
-        `pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,0.4);`;
-      scaler.appendChild(badge);
+  let subStep = 0;
+  const slideActions = Array.isArray(sl.actions) ? sl.actions : [];
+  const elByID = new Map(sl.elements.map(e => [e.id, e]));
+  for (let i = 0; i < slideActions.length; i++) {
+    const a = slideActions[i];
+    if (a.trigger === 'init') continue;
+    let label = '';
+    if (a.trigger === 'click') {
+      step++;
+      subStep = 0;
+      label = String(step);
+    } else if ((a.trigger === 'after-previous' || a.trigger === 'with-previous') && step > 0) {
+      subStep++;
+      label = step + '.' + subStep;
+    } else {
+      continue;
     }
+    const targetEl = elByID.get(a.target);
+    if (!targetEl) continue;
+    const badge = document.createElement('div');
+    badge.className = 'step-badge';
+    badge.textContent = label;
+    const xOff = subStep * 28;
+    const bp = visiblePos(targetEl);
+    badge.style.cssText =
+      `position:absolute;left:${bp.x + xOff}px;top:${bp.y}px;` +
+      `transform:translate(-50%,-50%);min-width:28px;height:28px;` +
+      `padding:0 6px;display:flex;align-items:center;justify-content:center;` +
+      `background:${a.trigger === 'click' ? '#ff8c00' : '#ffb060'};color:#fff;` +
+      `font-weight:700;font-size:13px;` +
+      `border:2px solid #fff;border-radius:14px;z-index:9000;` +
+      `pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,0.4);`;
+    scaler.appendChild(badge);
   }
   // re-attach the guide layer (cleared by innerHTML reset above)
   const guides = document.createElement('div');
@@ -1512,9 +1530,10 @@ function fillContainer(node, el) {
   else node.style.borderRadius = '';
   const children = Array.isArray(c.children) ? c.children : [];
   const sorted = [...children].sort((a, b) => (a.z || 0) - (b.z || 0));
+  const sl = state.currentSlide;
   for (const child of sorted) {
     if (child.type === 'container') continue; // defensive: no nesting
-    const view = state.showEndState ? collapseElementToEndState(child) : applyInitsJS(child);
+    const view = state.showEndState ? collapseElementEndState(sl, child) : applyInitsToElementView(sl, child);
     node.appendChild(buildElementNode(view));
   }
 }
@@ -1605,9 +1624,10 @@ function fillTable(node, el) {
         inner.style.overflow = (cell.clipOverflow === false) ? 'visible' : 'hidden';
         const children = Array.isArray(cell.elements) ? cell.elements : [];
         const sorted = [...children].sort((a, b) => (a.z || 0) - (b.z || 0));
+        const sl = state.currentSlide;
         for (const child of sorted) {
           if (child.type === 'container' || child.type === 'table') continue;
-          const view = state.showEndState ? collapseElementToEndState(child) : applyInitsJS(child);
+          const view = state.showEndState ? collapseElementEndState(sl, child) : applyInitsToElementView(sl, child);
           inner.appendChild(buildElementNode(view));
         }
         td.appendChild(inner);
@@ -1861,6 +1881,16 @@ function applyElementStyle(node, el) {
     case 'bottom': s.justifyContent = 'flex-end'; break;
     default:       s.justifyContent = 'flex-start';
   }
+  // Mirror render.go elementStyle: padding before customCSS so customCSS still
+  // wins per-property. box-sizing:border-box (set on .el via inline style on
+  // the renderer / on the node here implicitly via flex parent) keeps the box
+  // size constant.
+  const p = el.padding;
+  if (p && ((p.top|0) || (p.right|0) || (p.bottom|0) || (p.left|0))) {
+    s.padding = `${p.top|0}px ${p.right|0}px ${p.bottom|0}px ${p.left|0}px`;
+  } else {
+    s.padding = '';
+  }
   if (el.customCSS) {
     let css = el.customCSS.trim();
     if (css && !css.endsWith(';')) css += ';';
@@ -1900,6 +1930,12 @@ function fillImage(node, el) {
   img.style.display = 'block';
   img.style.pointerEvents = 'none';
   node.appendChild(img);
+  // Shape clipping: ellipse → border-radius:50% on the wrapper. Only apply
+  // when CustomCSS hasn't already set a border-radius (mirrors the renderer's
+  // "shape prefix before customCSS" precedence so customCSS still wins).
+  if (c.shape === 'ellipse' && !node.style.borderRadius) {
+    node.style.borderRadius = '50%';
+  }
 }
 
 // fillGIF is the same DOM as fillImage; the type just lives separately so
@@ -1927,6 +1963,27 @@ function fillVideo(node, el) {
 
 function fillAudio(node, el) {
   const c = el.content || {};
+  if (c.hidden) {
+    // Author marked this audio as hidden in the viewer (it's driven by actions).
+    // Render a placeholder badge in the editor so it stays visible & selectable.
+    const badge = document.createElement('div');
+    badge.style.width = '100%';
+    badge.style.height = '100%';
+    badge.style.display = 'flex';
+    badge.style.alignItems = 'center';
+    badge.style.justifyContent = 'center';
+    badge.style.gap = '6px';
+    badge.style.fontFamily = 'system-ui, sans-serif';
+    badge.style.fontSize = '13px';
+    badge.style.color = '#666';
+    badge.style.background = 'repeating-linear-gradient(45deg, #f4f4f4, #f4f4f4 6px, #ececec 6px, #ececec 12px)';
+    badge.style.border = '1px dashed #bbb';
+    badge.style.boxSizing = 'border-box';
+    badge.style.pointerEvents = 'none';
+    badge.textContent = '🔈 hidden audio';
+    node.appendChild(badge);
+    return;
+  }
   const a = document.createElement('audio');
   a.src = assetDisplayURL(c.src);
   // Always show controls in the editor so the element is visible and selectable.
@@ -1997,7 +2054,34 @@ function fillShape(node, el) {
       shape.setAttribute('ry', String(c.radius));
     }
   }
-  shape.setAttribute('fill', c.fill || (c.shape === 'line' ? 'none' : '#cccccc'));
+  // Image fill via <pattern> — mirrors render.go shapeFillAttr. Lines have no
+  // fill area so the image is ignored there even if set.
+  let fillVal;
+  if (c.image && c.shape !== 'line') {
+    const patID = 'pat-' + (el.id || 'x');
+    const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+    const pat  = document.createElementNS('http://www.w3.org/2000/svg', 'pattern');
+    pat.setAttribute('id', patID);
+    pat.setAttribute('patternUnits', 'objectBoundingBox');
+    pat.setAttribute('patternContentUnits', 'objectBoundingBox');
+    pat.setAttribute('width', '1');
+    pat.setAttribute('height', '1');
+    const img = document.createElementNS('http://www.w3.org/2000/svg', 'image');
+    img.setAttributeNS('http://www.w3.org/1999/xlink', 'href', assetDisplayURL(c.image));
+    img.setAttribute('href', assetDisplayURL(c.image));
+    img.setAttribute('x', '0');
+    img.setAttribute('y', '0');
+    img.setAttribute('width', '1');
+    img.setAttribute('height', '1');
+    img.setAttribute('preserveAspectRatio', c.imageFit === 'contain' ? 'xMidYMid meet' : 'xMidYMid slice');
+    pat.appendChild(img);
+    defs.appendChild(pat);
+    svg.appendChild(defs);
+    fillVal = 'url(#' + patID + ')';
+  } else {
+    fillVal = c.fill || (c.shape === 'line' ? 'none' : '#cccccc');
+  }
+  shape.setAttribute('fill', fillVal);
   shape.setAttribute('stroke', c.stroke || (c.shape === 'line' ? '#000' : 'none'));
   shape.setAttribute('stroke-width', String(c.strokeWidth || (c.shape === 'line' ? 2 : 0)));
   svg.appendChild(shape);
@@ -2316,6 +2400,90 @@ function fillURL(node, el) {
 // Compute snap targets along each axis: canvas edges/center, and other elements'
 // edges/centers. Returns nearest snap (within SNAP_DIST) for x and y separately,
 // plus guide lines to draw.
+// snapResize snaps the *moving edges* of an unrotated resize to the same
+// targets snapPosition uses (canvas/container/peer edges and centers). Inputs
+// are the proposed local-frame bbox `{nx, ny, nw, nh}` and `dir` from the
+// handle (`l|r|t|b|tl|tr|bl|br`). Only the edges named in `dir` are eligible
+// for snapping — the opposite edge stays anchored. Returns adjusted size + a
+// `guides` array; if `lock` is true (aspect-ratio resize), no snap is applied,
+// since a 1px snap on one axis would shift the other and cancel itself out.
+//
+// Caller is expected to skip this helper when the element is rotated; the
+// math here assumes the dragged box is axis-aligned in canvas space.
+function snapResize(el, dir, nx, ny, nw, nh) {
+  const sl = state.currentSlide;
+  const owner = findElementAndOwner(el.id);
+  let xLines, yLines, peers;
+  if (owner && owner.container) {
+    const csz = visibleSize(owner.container);
+    xLines = [0, csz.w / 2, csz.w];
+    yLines = [0, csz.h / 2, csz.h];
+    peers = owner.owner;
+  } else if (owner && owner.cellRef) {
+    const rect = cellRectInCanvas(owner.cellRef.tableID, owner.cellRef.row, owner.cellRef.col);
+    const cw = rect ? rect.w : 0, ch = rect ? rect.h : 0;
+    xLines = [0, cw / 2, cw];
+    yLines = [0, ch / 2, ch];
+    peers = owner.owner;
+  } else {
+    const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
+    xLines = [0, cw / 2, cw];
+    yLines = [0, ch / 2, ch];
+    peers = sl.elements;
+  }
+  for (const o of peers) {
+    if (o.id === el.id) continue;
+    if (o.transform && (o.transform.rotate || 0) !== 0) continue;
+    const op = visiblePos(o), os = visibleSize(o);
+    xLines.push(op.x, op.x + os.w / 2, op.x + os.w);
+    yLines.push(op.y, op.y + os.h / 2, op.y + os.h);
+  }
+
+  const guides = [];
+  const parentOrigin = parentOriginInCanvas(owner);
+  const offX = parentOrigin.x, offY = parentOrigin.y;
+
+  // Snap whichever horizontal edge is moving. 'l' moves the left edge
+  // (changes nx and nw); 'r' moves the right edge (changes only nw).
+  if (dir.includes('l') || dir.includes('r')) {
+    const movingEdgeX = dir.includes('l') ? nx : nx + nw;
+    let bestLn = null, bestD = SNAP_DIST + 1;
+    for (const ln of xLines) {
+      const d = Math.abs(movingEdgeX - ln);
+      if (d < bestD) { bestD = d; bestLn = ln; }
+    }
+    if (bestLn !== null && bestD <= SNAP_DIST) {
+      const shift = bestLn - movingEdgeX;
+      if (dir.includes('l')) {
+        nx += shift;
+        nw -= shift;
+      } else {
+        nw += shift;
+      }
+      guides.push({ axis: 'x', at: bestLn + offX });
+    }
+  }
+  if (dir.includes('t') || dir.includes('b')) {
+    const movingEdgeY = dir.includes('t') ? ny : ny + nh;
+    let bestLn = null, bestD = SNAP_DIST + 1;
+    for (const ln of yLines) {
+      const d = Math.abs(movingEdgeY - ln);
+      if (d < bestD) { bestD = d; bestLn = ln; }
+    }
+    if (bestLn !== null && bestD <= SNAP_DIST) {
+      const shift = bestLn - movingEdgeY;
+      if (dir.includes('t')) {
+        ny += shift;
+        nh -= shift;
+      } else {
+        nh += shift;
+      }
+      guides.push({ axis: 'y', at: bestLn + offY });
+    }
+  }
+  return { x: nx, y: ny, w: Math.max(10, nw), h: Math.max(10, nh), guides };
+}
+
 function snapPosition(el, nx, ny) {
   const sl = state.currentSlide;
   const sz = visibleSize(el);
@@ -2424,57 +2592,54 @@ function drawGuides(guides) {
 
 // ---------- Selection / drag / resize / rotate ----------
 
-// Geometry accessors that follow init overrides. When an element has an
-// init action that sets position or size, the visible (rendered) geometry
-// comes from that init — drag/resize handles, snap targets, and ghost
-// previews must follow it so "what you see is what you edit."
+// Geometry accessors that follow init overrides. When a slide action with
+// trigger="init" sets position or size for this element, the visible
+// (rendered) geometry comes from that init — drag/resize handles, snap
+// targets, and ghost previews must follow it so "what you see is what you edit."
 //
-// Multiple inits with the same key: the *last* one wins (later inits
-// override earlier in render order), so we walk from the end.
+// Multiple init entries targeting the same element: the *last* one wins
+// (later inits override earlier in declaration order), so we walk from the end.
+function slideInitsForTarget(elID) {
+  const sl = state.currentSlide;
+  if (!sl || !Array.isArray(sl.actions)) return [];
+  return sl.actions.filter(a => a.trigger === 'init' && a.target === elID && a.to);
+}
 function visiblePos(el) {
-  const inits = el.initActions;
-  if (Array.isArray(inits)) {
-    for (let i = inits.length - 1; i >= 0; i--) {
-      if (inits[i].position) return inits[i].position;
-    }
+  const inits = slideInitsForTarget(el.id);
+  for (let i = inits.length - 1; i >= 0; i--) {
+    if (inits[i].to.position) return inits[i].to.position;
   }
   return el.position;
 }
 function visibleSize(el) {
-  const inits = el.initActions;
-  if (Array.isArray(inits)) {
-    for (let i = inits.length - 1; i >= 0; i--) {
-      if (inits[i].size) return inits[i].size;
-    }
+  const inits = slideInitsForTarget(el.id);
+  for (let i = inits.length - 1; i >= 0; i--) {
+    if (inits[i].to.size) return inits[i].to.size;
   }
   return el.size;
 }
-// Mutate the visible position. If an init sets position, write into that
-// init (so the rendered state moves with the user's drag); otherwise
-// fall back to the element's base.
+// Mutate the visible position. If an init action sets position for this
+// element, write into that init's `to.position` (so the rendered state
+// moves with the user's drag); otherwise fall back to the element's base.
 function writeVisiblePos(el, x, y) {
-  const inits = el.initActions;
-  if (Array.isArray(inits)) {
-    for (let i = inits.length - 1; i >= 0; i--) {
-      if (inits[i].position) {
-        inits[i].position.x = x;
-        inits[i].position.y = y;
-        return;
-      }
+  const inits = slideInitsForTarget(el.id);
+  for (let i = inits.length - 1; i >= 0; i--) {
+    if (inits[i].to.position) {
+      inits[i].to.position.x = x;
+      inits[i].to.position.y = y;
+      return;
     }
   }
   el.position.x = x;
   el.position.y = y;
 }
 function writeVisibleSize(el, w, h) {
-  const inits = el.initActions;
-  if (Array.isArray(inits)) {
-    for (let i = inits.length - 1; i >= 0; i--) {
-      if (inits[i].size) {
-        inits[i].size.w = w;
-        inits[i].size.h = h;
-        return;
-      }
+  const inits = slideInitsForTarget(el.id);
+  for (let i = inits.length - 1; i >= 0; i--) {
+    if (inits[i].to.size) {
+      inits[i].to.size.w = w;
+      inits[i].to.size.h = h;
+      return;
     }
   }
   el.size.w = w;
@@ -2530,8 +2695,8 @@ function buildHandles(el, offset) {
 // rotate handle updates action.to.transform.rotate.
 
 // Apply a single ActionTo block to `out` in place. Mirrors the field-by-field
-// logic of model.applyTo on the server side. Used by collapseElementToEndState
-// and applyInitsJS.
+// logic of model.applyTo on the server side. Used by collapseSlideToEndState
+// and applySlideInitsJS.
 function applyToBlock(out, to) {
   if (!to) return;
   if (to.position) {
@@ -2567,39 +2732,36 @@ function applyToBlock(out, to) {
   }
 }
 
-// Return a deep-clone of `el` with InitActions merged into the base state.
-// Mirrors model.ApplyInits on the server side. Used by the canvas renderer
-// so the editor draws elements with their init values in place.
-function applyInitsJS(el) {
-  if (!Array.isArray(el.initActions) || !el.initActions.length) return el;
-  const out = JSON.parse(JSON.stringify(el));
-  for (const to of el.initActions) applyToBlock(out, to);
-  out.initActions = undefined;
+// Return a single element's view with init-trigger slide actions applied to
+// its base state. Looks up sl.actions for entries with this element as
+// target and trigger=="init"; mirrors model.ApplySlideInits on the server.
+// Used by the canvas renderer (per-element call site) so elements draw at
+// their post-init resting state.
+function applyInitsToElementView(sl, el) {
+  if (!sl || !Array.isArray(sl.actions) || !sl.actions.length) return el;
+  let cloned = false;
+  let out = el;
+  for (const a of sl.actions) {
+    if (a.trigger !== 'init' || !a.to || a.target !== el.id) continue;
+    if (!cloned) { out = JSON.parse(JSON.stringify(el)); cloned = true; }
+    applyToBlock(out, a.to);
+  }
   return out;
 }
 
-// Return a deep-clone of `el` with all property-delta actions applied in
-// declaration order, so the result represents the post-animation state.
-// Mirrors model.CollapseActionsForPrint on the server side. Used by the
-// editor's "End state" toggle so authors can see where elements settle
-// after their action chain runs.
-function collapseElementToEndState(el) {
+// Return a single element's view with EVERY slide action that targets it
+// applied in declaration order, so the result represents the
+// post-animation state. Mirrors model.CollapseSlideForPrint per-element.
+// Used by the editor's "End state" toggle.
+function collapseElementEndState(sl, el) {
+  if (!sl || !Array.isArray(sl.actions) || !sl.actions.length) return el;
   const out = JSON.parse(JSON.stringify(el));
-  out.actions = undefined;
-  out.animation = undefined;
-  out.initActions = undefined;
-  // Inits are part of the base state; apply them before walking the actions.
-  if (Array.isArray(el.initActions)) {
-    for (const to of el.initActions) applyToBlock(out, to);
-  }
-  const actions = readActions(el);
-  for (const a of actions) {
+  for (const a of sl.actions) {
+    if (a.target !== el.id) continue;
     if (a.to) {
       applyToBlock(out, a.to);
       continue;
     }
-    // Canned entrance: end fully visible. fade-out ends invisible. spin
-    // has no meaningful end state.
     if (a.type === 'fade-in' || a.type === 'fly-in' || a.type === 'zoom-in' || a.type === 'wipe') {
       out.opacity = 1;
     } else if (a.type === 'fade-out') {
@@ -2610,13 +2772,10 @@ function collapseElementToEndState(el) {
 }
 
 function buildActionGhosts(el) {
-  const actions = readActions(el).filter(a => a.to);
-  if (!actions.length) return [];
-  // Walk all actions to compute the cumulative state at each step. Only
-  // emit ghosts for property-delta entries.
-  const allActions = readActions(el);
-  // Walk from the *visible* (post-init) state — that's the element's true
-  // base at slide load time, so ghost previews chain off of it.
+  const sl = state.currentSlide;
+  if (!sl || !Array.isArray(sl.actions)) return [];
+  // Only ghost actions that target THIS element. Walk in slide-action order
+  // so non-init entries chain off the post-init base.
   const bp = visiblePos(el), bs = visibleSize(el);
   let cur = {
     x: bp.x, y: bp.y,
@@ -2626,8 +2785,10 @@ function buildActionGhosts(el) {
   };
   const ghosts = [];
   let stepIdx = 0;
-  for (let i = 0; i < allActions.length; i++) {
-    const a = allActions[i];
+  for (let i = 0; i < sl.actions.length; i++) {
+    const a = sl.actions[i];
+    if (a.target !== el.id) continue;
+    if (a.trigger === 'init') continue; // already folded into visiblePos/visibleSize
     if (a.trigger === 'click') stepIdx++;
     if (!a.to) continue;
     const next = { ...cur };
@@ -2644,8 +2805,9 @@ function buildActionGhosts(el) {
     }
     if (typeof a.to.opacity === 'number') next.op = a.to.opacity;
 
+    // The ghost passes the slide-level action index (i) so drag/resize/rotate
+    // edits the right entry directly in sl.actions.
     ghosts.push(buildGhostNode(el, i, a, cur, next, stepIdx));
-    // Connector from previous to this ghost.
     ghosts.push(buildConnector(cur, next));
     cur = next;
   }
@@ -2735,10 +2897,9 @@ function startGhostDrag(ev, el, actionIdx, action) {
   ev.stopPropagation();
   pushHistory();
   const startX = ev.clientX, startY = ev.clientY;
-  // Read the current `to.position` (falling back to visible base) so the
-  // drag is relative.
-  const acts = ensureActionsArray(el);
-  const a = acts[actionIdx];
+  const sl = state.currentSlide;
+  const a = sl && sl.actions ? sl.actions[actionIdx] : null;
+  if (!a) return;
   a.to = a.to || {};
   if (!a.to.position) {
     const vp = visiblePos(el);
@@ -2769,8 +2930,9 @@ function startGhostResize(ev, el, actionIdx, action, corner) {
   ev.stopPropagation();
   pushHistory();
   const startX = ev.clientX, startY = ev.clientY;
-  const acts = ensureActionsArray(el);
-  const a = acts[actionIdx];
+  const sl = state.currentSlide;
+  const a = sl && sl.actions ? sl.actions[actionIdx] : null;
+  if (!a) return;
   a.to = a.to || {};
   // The ghost's current state at this action point. Fall back to the
   // visible (init-aware) base when the action doesn't override.
@@ -2811,8 +2973,9 @@ function startGhostRotate(ev, el, actionIdx, action) {
   ev.preventDefault();
   ev.stopPropagation();
   pushHistory();
-  const acts = ensureActionsArray(el);
-  const a = acts[actionIdx];
+  const sl = state.currentSlide;
+  const a = sl && sl.actions ? sl.actions[actionIdx] : null;
+  if (!a) return;
   a.to = a.to || {};
   a.to.transform = a.to.transform || {};
   // Rotate around the ghost's center.
@@ -3154,6 +3317,7 @@ function startDrag(ev, el) {
     }
     renderCanvas(true);
     drawGuides(guidesToDraw);
+    syncInspectorGeom(el);
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -3237,18 +3401,35 @@ function startResize(ev, el, dir) {
     }
 
     const world = toWorld(centerShiftLocalX, centerShiftLocalY, deg);
-    const ncx = ocx + world.x;
-    const ncy = ocy + world.y;
-    const finalW = Math.round(nw);
-    const finalH = Math.round(nh);
+    let ncx = ocx + world.x;
+    let ncy = ocy + world.y;
+    let finalW = Math.round(nw);
+    let finalH = Math.round(nh);
+    let guidesToDraw = [];
+    // Snap the moving edges to canvas/peer edges & centers, but only when the
+    // element is axis-aligned and we're not in an aspect-locked resize (where
+    // snapping one axis would desync the other). Alt holds the user out of
+    // snap, matching the move-drag convention.
+    if (deg === 0 && !lock && !e.altKey) {
+      const nx0 = Math.round(ncx - finalW / 2);
+      const ny0 = Math.round(ncy - finalH / 2);
+      const sn = snapResize(el, dir, nx0, ny0, finalW, finalH);
+      finalW = Math.round(sn.w);
+      finalH = Math.round(sn.h);
+      ncx = sn.x + finalW / 2;
+      ncy = sn.y + finalH / 2;
+      guidesToDraw = sn.guides;
+    }
     writeVisibleSize(el, finalW, finalH);
     writeVisiblePos(el, Math.round(ncx - finalW / 2), Math.round(ncy - finalH / 2));
     renderCanvas(true);
-    renderInspector();
+    drawGuides(guidesToDraw);
+    syncInspectorGeom(el);
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
+    drawGuides([]);
     commitDirty();
   }
   document.addEventListener('mousemove', move);
@@ -3389,7 +3570,7 @@ function cellInspectorHTML(tableEl, ec) {
   // container, child elements are kept when switching to markdown) — they
   // just stop being rendered until you switch back.
   const modeBlock = `
-    <h3>Cell <span class="muted" style="font-weight:normal">(row ${ec.row + 1}, col ${ec.col + 1})</span></h3>
+    <h3>Cell <span class="muted" style="font-weight:normal">(row ${ec.row + 1}, col ${ec.col + 1})</span> <span class="hdr-id" title="Table ID">${escHTML(tableEl.id || '')}</span></h3>
     <label>Mode</label>
     <div class="btn-group" id="cell-mode-grp">
       <button data-mode="markdown"  ${!isContainer ? 'class=active' : ''}>Markdown</button>
@@ -3656,6 +3837,10 @@ async function rescaleCanvasFromPicker(d) {
   fitCanvas();
   renderCanvas();
   renderInspector();
+  // Canvas size lives in the floating Deck panel; refresh it so the dropdown
+  // reflects the new size (and so any other deck-level fields the server
+  // touched come back current too).
+  renderDeckPanel();
   await refreshThumbs();
 }
 
@@ -3675,9 +3860,8 @@ function canvasSizeOptionsHTML(canvas) {
 }
 
 function slideInspectorHTML(sl) {
-  const d = state.deck;
   return `
-    <h3>Slide</h3>
+    <h3>Slide <span class="hdr-id" title="Slide ID">${escHTML(sl.id || '')}</span></h3>
     <div class="row"><div style="flex:1">
       <label>Title</label>
       <input type="text" id="i-title" value="${escAttr(sl.title || '')}">
@@ -3692,6 +3876,11 @@ function slideInspectorHTML(sl) {
         <input type="text" id="i-bgimg" value="${escAttr(sl.background?.image || '')}">
         <button id="i-bg-browse" type="button" title="Pick from assets/">Browse…</button>
       </div>
+    </div></div>
+    <div class="row"><div style="flex:1">
+      <label>Custom CSS (slide background)</label>
+      <textarea id="i-customcss" rows="3" placeholder="background-image: radial-gradient(circle at bottom center, #0c2244 20%, #000000 100%);">${escHTML(sl.customCSS || '')}</textarea>
+      <div class="empty-msg">Declarations only (no selectors). Applied to the slide canvas root, after Background color/image and after the deck Theme custom CSS — so this wins.</div>
     </div></div>
     <div class="row"><div style="flex:1">
       <label>Notes</label>
@@ -3727,7 +3916,16 @@ function slideInspectorHTML(sl) {
     <h3 style="margin-top:16px">Elements (${sl.elements.length})</h3>
     <div class="empty-msg">Click an element to edit it. Use + Element on the canvas toolbar to add.</div>
 
-    <h3 style="margin-top:16px">Deck</h3>
+    <div class="empty-msg" style="margin-top:14px">Deck-wide settings (author, theme, canvas, default transition) live in the floating <b>Deck</b> panel — open it from the canvas toolbar.</div>
+  `;
+}
+
+// Body of the floating Deck-settings panel. The author/theme/canvas/
+// transition controls used to live at the bottom of the slide inspector;
+// they're factored out so the panel can show them without needing a slide
+// to be selected.
+function deckSettingsHTML(d) {
+  return `
     <div class="row"><div style="flex:1">
       <label>Author</label>
       <input type="text" id="d-author" value="${escAttr(d.author || '')}">
@@ -3746,6 +3944,11 @@ function slideInspectorHTML(sl) {
         <input type="text" id="d-theme-fs" value="${escAttr(d.theme?.fontSize || '')}" placeholder="64px">
       </div>
     </div>
+    <div class="row" style="margin-top:6px"><div style="flex:1">
+      <label>Theme custom CSS (all slides)</label>
+      <textarea id="d-theme-customcss" rows="3" placeholder="background-image: radial-gradient(circle at bottom center, #0c2244 20%, #000000 100%);">${escHTML(d.theme?.customCSS || '')}</textarea>
+      <div class="empty-msg">Declarations only. Applied to every slide's canvas root. A per-slide custom CSS is appended afterwards and overrides this.</div>
+    </div></div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Code Theme (Syntax)</label>
       <select id="d-theme-code">
@@ -3819,6 +4022,11 @@ function wireSlideInspector(sl) {
       commitDirty(); renderCanvas();
     }
   };
+  $('i-customcss').oninput = () => {
+    const v = $('i-customcss').value;
+    if (v) sl.customCSS = v; else delete sl.customCSS;
+    markDirty(); renderCanvas();
+  };
   $('i-notes').oninput = () => { sl.notes = $('i-notes').value; markDirty(); };
 
   $('i-tr-type').onchange = () => {
@@ -3849,7 +4057,19 @@ function wireSlideInspector(sl) {
     markDirty();
   };
 
+  // The actions list lives in a floating panel, not the inspector. Re-render
+  // it whenever the slide inspector re-renders so its target dropdown / row
+  // count stays in sync with the slide's current elements.
+  renderActionsPanel();
+}
+
+// Wire the inputs inside the floating Deck panel. Called by renderDeckPanel
+// every time the panel body is (re-)written. Mirrors the per-element
+// inspector wiring style: each input writes through to state.deck and
+// markDirty()s.
+function wireDeckSettings() {
   const d = state.deck;
+  if (!d) return;
   $('d-author').oninput = () => { d.author = $('d-author').value; markDirty(); };
   wireColorPicker('d-theme-bg', val => {
     d.theme = d.theme || {}; d.theme.background = val; markDirty();
@@ -3866,6 +4086,12 @@ function wireSlideInspector(sl) {
     d.theme = d.theme || {};
     if (v) d.theme.fontSize = v; else delete d.theme.fontSize;
     if (v && v !== raw) $('d-theme-fs').value = v;
+    markDirty(); renderCanvas();
+  };
+  $('d-theme-customcss').oninput = () => {
+    d.theme = d.theme || {};
+    const v = $('d-theme-customcss').value;
+    if (v) d.theme.customCSS = v; else delete d.theme.customCSS;
     markDirty(); renderCanvas();
   };
   $('d-theme-code').onchange = () => {
@@ -3908,7 +4134,10 @@ function elementInspectorHTML(el) {
   const t = el.transform || {};
   const al = el.align || {};
   return `
-    <h3>${cap(el.type)} element</h3>
+    <h3>${cap(el.type)} element <span class="hdr-id" title="Element ID">${escHTML(el.id || '')}</span></h3>
+    <h3 style="margin-top:6px">Content</h3>
+    ${contentEditorHTML(el)}
+    <h3 style="margin-top:12px">Layout</h3>
     <div class="grid-2">
       <div><label>X</label><input type="number" id="i-x" value="${el.position.x}"></div>
       <div><label>Y</label><input type="number" id="i-y" value="${el.position.y}"></div>
@@ -3947,16 +4176,29 @@ function elementInspectorHTML(el) {
       <button data-v="middle" ${al.v === 'middle' ? 'class=active' : ''}>Middle</button>
       <button data-v="bottom" ${al.v === 'bottom' ? 'class=active' : ''}>Bottom</button>
     </div>
+    <h3 style="margin-top:12px">Padding</h3>
+    <div class="pad-cross">
+      <div class="pad-cell pad-top">
+        <label>Top</label><input type="number" id="i-pt" value="${el.padding?.top || 0}">
+      </div>
+      <div class="pad-cell pad-left">
+        <label>Left</label><input type="number" id="i-pl" value="${el.padding?.left || 0}">
+      </div>
+      <div class="pad-cell pad-mid"></div>
+      <div class="pad-cell pad-right">
+        <label>Right</label><input type="number" id="i-pr" value="${el.padding?.right || 0}">
+      </div>
+      <div class="pad-cell pad-bottom">
+        <label>Bottom</label><input type="number" id="i-pb" value="${el.padding?.bottom || 0}">
+      </div>
+    </div>
+    <div style="margin-top:6px">
+      <label><input type="checkbox" id="i-pad-link"> Link all sides</label>
+    </div>
     <h3 style="margin-top:12px">Custom CSS</h3>
     <textarea id="i-css" rows="3" spellcheck="false"
       placeholder="border: 2px solid #f0f; box-shadow: 0 0 12px #000;"
       style="width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,monospace;font-size:12px;resize:vertical;">${escHTML(el.customCSS || '')}</textarea>
-    <h3 style="margin-top:12px">Init actions (${(el.initActions || []).length})</h3>
-    ${initActionsHTML(el)}
-    <h3 style="margin-top:12px">Actions (${readActions(el).length})</h3>
-    ${animationEditorHTML(el)}
-    <h3 style="margin-top:12px">Content</h3>
-    ${contentEditorHTML(el)}
     <h3 style="margin-top:12px">Order</h3>
     <div class="btn-group">
       <button id="i-front" title="Bring to Front">Front</button>
@@ -3968,41 +4210,24 @@ function elementInspectorHTML(el) {
   `;
 }
 
-// Read the element's actions list, synthesizing from legacy el.animation
-// when needed. Mirrors model.NormalizeActions on the server side. Returns
-// a fresh array (never the live el.actions) when synthesizing, so callers
-// must call ensureActionsArray before mutating.
-function readActions(el) {
-  if (Array.isArray(el.actions) && el.actions.length) return el.actions;
-  if (el.animation && el.animation.trigger) {
-    return [{
-      trigger:   el.animation.trigger,
-      type:      el.animation.type || 'fade-in',
-      duration:  el.animation.duration || 500,
-      delay:     el.animation.delay || 0,
-      direction: el.animation.direction || undefined,
-      loop:      el.animation.loop || undefined,
-    }];
-  }
-  return [];
-}
+// ─── Slide-level actions ─────────────────────────────────────────────────
+//
+// Actions live on the slide (sl.actions) rather than per-element. Each entry
+// has a `target` field (element ID) plus the same trigger/duration/type/to
+// payload that used to be on element.actions.
+//
+// The `init` trigger replaces the old el.initActions list: an action with
+// trigger="init" applies its `to` block to the target's base state at slide
+// load with no animation. The Go renderer collapses init entries into the
+// element HTML before sending; the runtime never sees them.
 
-// Migrate legacy el.animation to el.actions in-place. Called the first
-// time the user edits an action so subsequent saves drop the legacy field.
-function ensureActionsArray(el) {
-  if (!Array.isArray(el.actions)) el.actions = [];
-  if (el.actions.length === 0 && el.animation && el.animation.trigger) {
-    el.actions.push({
-      trigger:   el.animation.trigger,
-      type:      el.animation.type || 'fade-in',
-      duration:  el.animation.duration || 500,
-      delay:     el.animation.delay || 0,
-      direction: el.animation.direction || undefined,
-      loop:      el.animation.loop || undefined,
-    });
-  }
-  delete el.animation;
-  return el.actions;
+// Lookup helper used by the inspector when an action references an element
+// by ID. Walks slide elements, container children, and table container cells
+// — same shape findElementAndOwner uses.
+function findElementByIDInSlide(sl, id) {
+  if (!id) return null;
+  const r = findElementAndOwner.call(null, id);
+  return r ? r.el : null;
 }
 
 const ACTION_TYPE_OPTIONS = [
@@ -4037,38 +4262,175 @@ function actionTypeKey(a) {
   return a.type || 'fade-in';
 }
 
-function animationEditorHTML(el) {
-  const actions = readActions(el);
-  const rowsHTML = actions.map((a, i) => actionRowHTML(el, a, i)).join('');
+// Best-effort label for a target option in the dropdown. Combines the
+// element's type and a short summary of its primary content / id so the
+// author can pick the right one without memorising IDs.
+function targetSummary(el) {
+  if (!el) return '';
+  const t = el.type || '';
+  const c = el.content || {};
+  let snippet = '';
+  if (t === 'text' && c.markdown) {
+    snippet = String(c.markdown).split('\n')[0].slice(0, 24);
+  } else if ((t === 'image' || t === 'gif' || t === 'video') && c.src) {
+    snippet = String(c.src).split('/').pop().slice(0, 24);
+  } else if (t === 'code' && c.name) {
+    snippet = String(c.name).slice(0, 24);
+  } else if (t === 'shape' && c.shape) {
+    snippet = c.shape;
+  } else if (t === 'terminal' && c.command) {
+    snippet = String(c.command).slice(0, 24);
+  } else if (t === 'url' && c.text) {
+    snippet = String(c.text).slice(0, 24);
+  }
+  const id = (el.id || '').slice(0, 6);
+  return snippet ? `${t}: ${snippet} [${id}]` : `${t} [${id}]`;
+}
+
+// Flat list of every element on the slide reachable as an action target.
+// Walks slide.elements + container children + table container-cell children.
+function targetableElements(sl) {
+  const out = [];
+  function walk(el) {
+    if (!el) return;
+    out.push(el);
+    if (el.type === 'container') {
+      const kids = (el.content && el.content.children) || [];
+      for (const k of kids) walk(k);
+    } else if (el.type === 'table') {
+      const rows = (el.content && el.content.rows) || [];
+      for (const row of rows) {
+        const cells = (row && row.cells) || [];
+        for (const cell of cells) {
+          if (cell && cell.mode === 'container' && Array.isArray(cell.elements)) {
+            for (const k of cell.elements) walk(k);
+          }
+        }
+      }
+    }
+  }
+  if (sl && Array.isArray(sl.elements)) {
+    for (const el of sl.elements) walk(el);
+  }
+  return out;
+}
+
+function ensureSlideActionsArray(sl) {
+  if (!Array.isArray(sl.actions)) sl.actions = [];
+  return sl.actions;
+}
+
+// Resolve the element a slide action targets. Returns null if the target
+// ID no longer matches any element on the slide.
+function resolveActionTarget(sl, a) {
+  if (!a || !a.target) return null;
+  return targetableElements(sl).find(e => e.id === a.target) || null;
+}
+
+function slideActionsHTML(sl) {
+  const actions = Array.isArray(sl.actions) ? sl.actions : [];
+  const targets = targetableElements(sl);
+  const focusOne = !!state.actionsFocusOne;
+  // Clamp the focused index so it always points at a real row even after
+  // a delete trims the list.
+  let focusIdx = state.actionsFocusIdx | 0;
+  if (focusIdx < 0) focusIdx = 0;
+  if (focusIdx >= actions.length) focusIdx = Math.max(0, actions.length - 1);
+  state.actionsFocusIdx = focusIdx;
+
+  const rowsHTML = actions.map((a, i) => {
+    const expanded = !focusOne || i === focusIdx;
+    return expanded
+      ? slideActionRowHTML(sl, a, i, targets)
+      : slideActionRowSummaryHTML(sl, a, i);
+  }).join('');
+
   const optsHTML = ACTION_TYPE_OPTIONS.map(o =>
     `<option value="${o.value}">${o.label}</option>`).join('');
+  const targetOptsHTML = targets.map(e =>
+    `<option value="${escAttr(e.id)}">${escHTML(targetSummary(e))}</option>`).join('');
+  // Focus-mode prev/next nav: only useful when there are at least 2 actions.
+  const navHTML = (focusOne && actions.length > 1) ? `
+    <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
+      <button id="i-act-focus-prev" type="button" ${focusIdx === 0 ? 'disabled' : ''}>← Prev</button>
+      <span style="flex:1;text-align:center;font-size:11px;color:#888">${focusIdx + 1} / ${actions.length}</span>
+      <button id="i-act-focus-next" type="button" ${focusIdx >= actions.length - 1 ? 'disabled' : ''}>Next →</button>
+    </div>` : '';
   return `
+    <div style="display:flex;align-items:center;gap:6px;padding-bottom:6px;border-bottom:1px solid #333;margin-bottom:6px">
+      <label style="display:flex;align-items:center;gap:4px;font-size:11px;cursor:pointer;user-select:none;margin:0;">
+        <input type="checkbox" id="i-act-focus-one" ${focusOne ? 'checked' : ''} style="margin:0;width:auto">
+        Show one at a time
+      </label>
+    </div>
     <div id="i-actions-list">${rowsHTML || '<div class="empty-msg" style="margin:6px 0">No actions yet.</div>'}</div>
-    <div class="row" style="margin-top:8px"><div style="flex:1;display:flex;gap:6px">
-      <select id="i-act-add-type" style="flex:1">${optsHTML}</select>
-      <button id="i-act-add" type="button">+ Add action</button>
+    ${navHTML}
+    <div class="row" style="margin-top:8px"><div style="flex:1;display:flex;gap:6px;align-items:flex-end">
+      <div style="flex:1">
+        <label style="font-size:11px;color:#888">Target</label>
+        <select id="i-act-add-target" style="width:100%">${targetOptsHTML || '<option value="">(no elements)</option>'}</select>
+      </div>
+      <div style="flex:1">
+        <label style="font-size:11px;color:#888">Type</label>
+        <select id="i-act-add-type" style="width:100%">${optsHTML}</select>
+      </div>
+      <button id="i-act-add" type="button" style="flex:0 0 auto">+ Add</button>
     </div></div>
     <div style="margin-top:6px"><button id="i-act-preview" type="button" style="width:100%;padding:6px;border-radius:3px;cursor:pointer">▶ Preview sequence</button></div>
   `;
 }
 
-// Per-action row, including a triggered/typed header and inline fields
-// for editing the action's properties.
-function actionRowHTML(el, a, i) {
+// Compact one-line summary for collapsed action rows in focus mode.
+// Shows "<n>. <target> · <trigger> · <type/desc>". Click to expand.
+function slideActionRowSummaryHTML(sl, a, i) {
+  const tk = actionTypeKey(a);
+  const targetEl = resolveActionTarget(sl, a);
+  const targetTxt = targetEl ? targetSummary(targetEl) : (a.target ? `(missing: ${a.target})` : '(no target)');
+  let detail = tk;
+  if (a.to) {
+    if (a.to.position) detail = `move → ${a.to.position.x ?? '·'},${a.to.position.y ?? '·'}`;
+    else if (a.to.size) detail = `resize → ${a.to.size.w ?? '·'}×${a.to.size.h ?? '·'}`;
+    else if (a.to.transform && typeof a.to.transform.rotate === 'number') detail = `rotate → ${a.to.transform.rotate}°`;
+    else if (typeof a.to.opacity === 'number') detail = `opacity → ${Math.round(a.to.opacity * 100)}%`;
+    else if (a.to.color) detail = `color → ${a.to.color}`;
+    else if (a.to.background) detail = `bg → ${a.to.background}`;
+  }
+  return `
+    <div class="action-row action-row-collapsed" data-act-i="${i}"
+         style="display:flex;align-items:center;gap:6px;padding:4px 6px;margin-top:4px;
+                border:1px solid #333;border-radius:4px;cursor:pointer;font-size:11px;">
+      <span style="font-weight:700;color:#888;flex:0 0 auto;min-width:14px">${i + 1}</span>
+      <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+        <span style="color:#aaa">${escHTML(targetTxt)}</span>
+        <span style="color:#666"> · </span>
+        <span style="color:#ffb060">${escHTML(a.trigger || 'click')}</span>
+        <span style="color:#666"> · </span>
+        <span>${escHTML(detail)}</span>
+      </span>
+    </div>`;
+}
+
+// Per-action row for the slide-level Actions panel. `i` is the index into
+// sl.actions; `targets` is the precomputed list of target elements so the
+// dropdown stays consistent across rows.
+function slideActionRowHTML(sl, a, i, targets) {
   const tk = actionTypeKey(a);
   const t  = a.trigger || 'click';
   const dur = a.duration ?? 500;
   const delay = a.delay || 0;
+  const targetEl = resolveActionTarget(sl, a);
+  // Bases for default-suggested values when the action has no `to.position`/
+  // `to.size` set yet. Fallbacks are zero so a missing target still renders.
+  const baseP = targetEl ? visiblePos(targetEl) : { x: 0, y: 0 };
+  const baseS = targetEl ? visibleSize(targetEl) : { w: 0, h: 0 };
+  const baseRot = targetEl ? (targetEl.transform?.rotate || 0) : 0;
 
   let body = '';
   switch (tk) {
     case 'fade-in':
     case 'fade-out':
     case 'zoom-in':
-      // Just duration; canned has no extra params.
-      break;
     case 'wait':
-      // No extra fields; just duration acts as the pause length.
       break;
     case 'fly-in':
     case 'wipe':
@@ -4092,15 +4454,15 @@ function actionRowHTML(el, a, i) {
     case 'move':
       body = `
         <div class="grid-2" style="margin-top:4px">
-          <div><label>X</label><input type="number" data-act-px value="${a.to?.position?.x ?? visiblePos(el).x}"></div>
-          <div><label>Y</label><input type="number" data-act-py value="${a.to?.position?.y ?? visiblePos(el).y}"></div>
+          <div><label>X</label><input type="number" data-act-px value="${a.to?.position?.x ?? baseP.x}"></div>
+          <div><label>Y</label><input type="number" data-act-py value="${a.to?.position?.y ?? baseP.y}"></div>
         </div>`;
       break;
     case 'resize':
       body = `
         <div class="grid-2" style="margin-top:4px">
-          <div><label>W</label><input type="number" data-act-sw value="${a.to?.size?.w ?? visibleSize(el).w}"></div>
-          <div><label>H</label><input type="number" data-act-sh value="${a.to?.size?.h ?? visibleSize(el).h}"></div>
+          <div><label>W</label><input type="number" data-act-sw value="${a.to?.size?.w ?? baseS.w}"></div>
+          <div><label>H</label><input type="number" data-act-sh value="${a.to?.size?.h ?? baseS.h}"></div>
         </div>`;
       break;
     case 'rotate': {
@@ -4109,7 +4471,7 @@ function actionRowHTML(el, a, i) {
         <div class="grid-2" style="margin-top:4px">
           <div>
             <label>Rotate (°)</label>
-            <input type="number" data-act-rot value="${a.to?.transform?.rotate ?? (el.transform?.rotate || 0)}">
+            <input type="number" data-act-rot value="${a.to?.transform?.rotate ?? baseRot}">
           </div>
           <div>
             <label>Direction</label>
@@ -4147,13 +4509,21 @@ function actionRowHTML(el, a, i) {
       break;
   }
 
-  const optsHTML = ACTION_TYPE_OPTIONS.map(o =>
+  const typeOptsHTML = ACTION_TYPE_OPTIONS.map(o =>
     `<option value="${o.value}" ${tk === o.value ? 'selected' : ''}>${o.label}</option>`).join('');
+  // Target dropdown — include the saved target even if it's no longer in the
+  // slide so the row doesn't silently re-bind to the wrong element.
+  let targetOpts = targets.map(e =>
+    `<option value="${escAttr(e.id)}" ${e.id === a.target ? 'selected' : ''}>${escHTML(targetSummary(e))}</option>`).join('');
+  if (a.target && !targets.some(e => e.id === a.target)) {
+    targetOpts = `<option value="${escAttr(a.target)}" selected>(missing: ${escHTML(a.target)})</option>` + targetOpts;
+  }
   return `
     <div class="action-row" data-act-i="${i}" style="border:1px solid #444;border-radius:4px;padding:6px;margin-top:6px">
       <div style="display:flex;align-items:center;gap:4px;min-width:0">
         <span style="font-weight:700;color:#888;min-width:14px;flex:0 0 auto">${i + 1}</span>
         <select data-act-trig style="flex:1 1 0;min-width:0">
+          <option value="init"           ${t === 'init'           ? 'selected' : ''}>Init (instant)</option>
           <option value="auto"           ${t === 'auto'           ? 'selected' : ''}>On load</option>
           <option value="click"          ${t === 'click'          ? 'selected' : ''}>On click</option>
           <option value="after-previous" ${t === 'after-previous' ? 'selected' : ''}>After prev.</option>
@@ -4164,8 +4534,12 @@ function actionRowHTML(el, a, i) {
         <button data-act-del  type="button" title="Remove"    style="flex:0 0 auto;padding:2px 6px;color:#f88">×</button>
       </div>
       <div style="margin-top:4px">
+        <label>Target</label>
+        <select data-act-target>${targetOpts}</select>
+      </div>
+      <div style="margin-top:4px">
         <label>Type</label>
-        <select data-act-type>${optsHTML}</select>
+        <select data-act-type>${typeOptsHTML}</select>
       </div>
       <div class="grid-2" style="margin-top:4px">
         <div><label>Duration (ms)</label><input type="number" min="0" step="50" data-act-dur value="${dur}"></div>
@@ -4196,7 +4570,7 @@ function contentEditorHTML(el) {
           Plaintext
         </label>
       </label>
-      <textarea id="c-md" style="margin-top:4px;">${escHTML(c.markdown || '')}</textarea>
+      <textarea id="c-md" style="margin-top:4px;overflow:hidden;resize:none;">${escHTML(c.markdown || '')}</textarea>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 64px"></div>
         <div><label>Color</label>${colorPickerHTML('c-col', c.color || '#222222')}</div>
@@ -4229,6 +4603,11 @@ function contentEditorHTML(el) {
         <button id="c-fit-contain" ${(!c.fit || c.fit === 'contain') ? 'class=active' : ''}>Contain</button>
         <button id="c-fit-cover" ${c.fit === 'cover' ? 'class=active' : ''}>Cover</button>
       </div>
+      <label style="margin-top:6px">Shape</label>
+      <div class="btn-group">
+        <button id="c-shape-rect"    ${(!c.shape || c.shape === 'rect') ? 'class=active' : ''}>Rectangle</button>
+        <button id="c-shape-ellipse" ${c.shape === 'ellipse' ? 'class=active' : ''}>Ellipse / Circle</button>
+      </div>
     `;
     case 'gif': return `
       <label>Source URL or asset path (animated gif/png/webp)</label>
@@ -4244,6 +4623,11 @@ function contentEditorHTML(el) {
       <div class="btn-group">
         <button id="c-fit-contain" ${(!c.fit || c.fit === 'contain') ? 'class=active' : ''}>Contain</button>
         <button id="c-fit-cover" ${c.fit === 'cover' ? 'class=active' : ''}>Cover</button>
+      </div>
+      <label style="margin-top:6px">Shape</label>
+      <div class="btn-group">
+        <button id="c-shape-rect"    ${(!c.shape || c.shape === 'rect') ? 'class=active' : ''}>Rectangle</button>
+        <button id="c-shape-ellipse" ${c.shape === 'ellipse' ? 'class=active' : ''}>Ellipse / Circle</button>
       </div>
     `;
     case 'video': return `
@@ -4288,6 +4672,7 @@ function contentEditorHTML(el) {
         <label><input type="checkbox" id="c-autoplay" ${c.autoplay ? 'checked' : ''}> Autoplay</label>
         <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
         <label><input type="checkbox" id="c-muted" ${c.muted ? 'checked' : ''}> Muted</label>
+        <label title="Hide the player in the viewer (still in DOM so actions can play/pause/seek it)"><input type="checkbox" id="c-hidden" ${c.hidden ? 'checked' : ''}> Hidden in viewer</label>
       </div>
     `;
     case 'shape': {
@@ -4304,6 +4689,7 @@ function contentEditorHTML(el) {
       const cur = c.shape || 'rect';
       const opts = shapes.map(([v, l]) =>
         `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`).join('');
+      const hasImg = !!c.image;
       return `
         <label>Shape</label>
         <select id="c-shape-sel">${opts}</select>
@@ -4312,6 +4698,23 @@ function contentEditorHTML(el) {
           <div><label>Stroke</label>${colorPickerHTML('c-stroke', c.stroke || '#000000')}</div>
           <div><label>Stroke W</label><input type="number" id="c-sw" value="${c.strokeWidth || 0}"></div>
           <div><label>Radius</label><input type="number" id="c-rad" value="${c.radius || 0}"></div>
+        </div>
+        <label style="margin-top:6px">Image fill (clipped to shape; overrides Fill color)</label>
+        <div class="inline-pick">
+          <input type="text" id="c-img" value="${escAttr(c.image || '')}" placeholder="asset path or URL">
+          <button id="c-img-browse" type="button" title="Pick from assets/">Browse…</button>
+          <button id="c-img-clear" type="button" title="Remove image fill" ${hasImg ? '' : 'disabled'}>×</button>
+        </div>
+        <div style="margin-top:4px">
+          <label>Upload new</label>
+          <input type="file" id="c-img-upload" accept="image/*">
+        </div>
+        <div style="margin-top:6px;display:${hasImg ? 'block' : 'none'}" id="c-img-fit-row">
+          <label>Image fit</label>
+          <div class="btn-group">
+            <button id="c-img-fit-cover"   ${(!c.imageFit || c.imageFit === 'cover')  ? 'class=active' : ''}>Cover</button>
+            <button id="c-img-fit-contain" ${c.imageFit === 'contain' ? 'class=active' : ''}>Contain</button>
+          </div>
         </div>
       `;
     }
@@ -4742,10 +5145,16 @@ function contentEditorHTML(el) {
 // a sensible starting point (zero-distance moves are easy to tweak).
 // First action on an element defaults to On-load; subsequent actions default
 // to After-prev so a chain plays automatically without extra clicks.
-function defaultActionFor(el, typeKey) {
-  const existing = (Array.isArray(el.actions) ? el.actions.length : 0);
+// Build a fresh slide-level action targeting `el` (or no element when null).
+// First action on a target defaults to On-load; subsequent actions targeting
+// the same element default to After-prev so a chain plays automatically.
+function defaultSlideActionFor(sl, target, typeKey) {
+  const el = target;
+  const targetID = el ? el.id : '';
+  const existing = Array.isArray(sl.actions)
+    ? sl.actions.filter(x => x.target === targetID).length : 0;
   const trigger = existing === 0 ? 'auto' : 'after-previous';
-  const base = { trigger, duration: 500 };
+  const base = { target: targetID, trigger, duration: 500 };
   switch (typeKey) {
     case 'fade-in': case 'fade-out': case 'zoom-in':
       return { ...base, type: typeKey };
@@ -4756,15 +5165,15 @@ function defaultActionFor(el, typeKey) {
     case 'wait':
       return { ...base, type: 'wait', duration: 1000 };
     case 'move': {
-      const vp = visiblePos(el);
+      const vp = el ? visiblePos(el) : { x: 0, y: 0 };
       return { ...base, to: { position: { x: vp.x, y: vp.y } } };
     }
     case 'resize': {
-      const vs = visibleSize(el);
+      const vs = el ? visibleSize(el) : { w: 0, h: 0 };
       return { ...base, to: { size: { w: vs.w, h: vs.h } } };
     }
     case 'rotate':
-      return { ...base, to: { transform: { rotate: el.transform?.rotate || 0 } } };
+      return { ...base, to: { transform: { rotate: el ? (el.transform?.rotate || 0) : 0 } } };
     case 'opacity':
       return { ...base, to: { opacity: 1 } };
     case 'color':
@@ -4775,225 +5184,12 @@ function defaultActionFor(el, typeKey) {
   return { ...base, type: 'fade-in' };
 }
 
-// ─── Init actions ────────────────────────────────────────────────────────
-//
-// Init actions are property-delta `to` blocks applied to the element's base
-// state at load time, with no animation. They live in el.initActions, are
-// merged into the rendered DOM via applyInitsJS, and persist alongside the
-// element on disk (model.Element.InitActions). The editor exposes them as a
-// dedicated section so authors can shift starting position / opacity / etc.
-// without polluting the regular action timeline.
-
-const INIT_TYPE_OPTIONS = [
-  { value: 'move',    label: 'Move' },
-  { value: 'resize',  label: 'Resize' },
-  { value: 'rotate',  label: 'Rotate' },
-  { value: 'opacity', label: 'Opacity' },
-  { value: 'color',   label: 'Color' },
-  { value: 'bg',      label: 'Background' },
-];
-
-// Identify which property a saved init `to`-block sets, so the type
-// dropdown can be populated. Same precedence as actionTypeKey.
-function initTypeKey(to) {
-  if (!to) return 'move';
-  if (to.position)  return 'move';
-  if (to.size)      return 'resize';
-  if (to.transform) return 'rotate';
-  if (typeof to.opacity === 'number') return 'opacity';
-  if (to.color)      return 'color';
-  if (to.background) return 'bg';
-  return 'move';
-}
-
-function defaultInitFor(el, typeKey) {
-  switch (typeKey) {
-    case 'resize':  { const vs = visibleSize(el); return { size: { w: vs.w, h: vs.h } }; }
-    case 'rotate':  return { transform: { rotate: el.transform?.rotate || 0 } };
-    case 'opacity': return { opacity: 1 };
-    case 'color':   return { color: '#222222' };
-    case 'bg':      return { background: '#ffffff' };
-    default:        { const vp = visiblePos(el); return { position: { x: vp.x, y: vp.y } }; }
-  }
-}
-
-function initActionsHTML(el) {
-  const inits = Array.isArray(el.initActions) ? el.initActions : [];
-  const rowsHTML = inits.map((to, i) => initRowHTML(el, to, i)).join('');
-  const optsHTML = INIT_TYPE_OPTIONS.map(o =>
-    `<option value="${o.value}">${o.label}</option>`).join('');
-  return `
-    <div id="i-inits-list">${rowsHTML || '<div class="empty-msg" style="margin:6px 0">No init actions.</div>'}</div>
-    <div class="row" style="margin-top:8px"><div style="flex:1;display:flex;gap:6px">
-      <select id="i-init-add-type" style="flex:1">${optsHTML}</select>
-      <button id="i-init-add" type="button">+ Add init</button>
-    </div></div>
-  `;
-}
-
-function initRowHTML(el, to, i) {
-  const tk = initTypeKey(to);
-  let body = '';
-  switch (tk) {
-    case 'move':
-      body = `
-        <div class="grid-2" style="margin-top:4px">
-          <div><label>X</label><input type="number" data-init-px value="${to?.position?.x ?? visiblePos(el).x}"></div>
-          <div><label>Y</label><input type="number" data-init-py value="${to?.position?.y ?? visiblePos(el).y}"></div>
-        </div>`;
-      break;
-    case 'resize':
-      body = `
-        <div class="grid-2" style="margin-top:4px">
-          <div><label>W</label><input type="number" data-init-sw value="${to?.size?.w ?? visibleSize(el).w}"></div>
-          <div><label>H</label><input type="number" data-init-sh value="${to?.size?.h ?? visibleSize(el).h}"></div>
-        </div>`;
-      break;
-    case 'rotate':
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Rotate (°)</label>
-          <input type="number" data-init-rot value="${to?.transform?.rotate ?? (el.transform?.rotate || 0)}">
-        </div></div>`;
-      break;
-    case 'opacity': {
-      const opVal = to?.opacity ?? 1;
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Opacity (<span data-init-op-pct>${Math.round(opVal * 100)}</span>%)</label>
-          <input type="range" min="0" max="1" step="0.05" data-init-op value="${opVal}" style="width:100%">
-        </div></div>`;
-      break;
-    }
-    case 'color':
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Color</label>
-          <input type="text" data-init-col value="${escAttr(to?.color || '')}" placeholder="#222 or rgb(...)">
-        </div></div>`;
-      break;
-    case 'bg':
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Background</label>
-          <input type="text" data-init-bg value="${escAttr(to?.background || '')}" placeholder="#fff or transparent">
-        </div></div>`;
-      break;
-  }
-  const optsHTML = INIT_TYPE_OPTIONS.map(o =>
-    `<option value="${o.value}" ${tk === o.value ? 'selected' : ''}>${o.label}</option>`).join('');
-  return `
-    <div class="init-row" data-init-i="${i}" style="border:1px solid #444;border-radius:4px;padding:6px;margin-top:6px">
-      <div style="display:flex;align-items:center;gap:4px;min-width:0">
-        <span style="font-weight:700;color:#888;min-width:14px;flex:0 0 auto">${i + 1}</span>
-        <select data-init-type style="flex:1 1 0;min-width:0">${optsHTML}</select>
-        <button data-init-up   type="button" title="Move up"   style="flex:0 0 auto;padding:2px 6px" ${i === 0 ? 'disabled' : ''}>↑</button>
-        <button data-init-down type="button" title="Move down" style="flex:0 0 auto;padding:2px 6px">↓</button>
-        <button data-init-del  type="button" title="Remove"    style="flex:0 0 auto;padding:2px 6px;color:#f88">×</button>
-      </div>
-      ${body}
-    </div>`;
-}
-
-function ensureInitsArray(el) {
-  if (!Array.isArray(el.initActions)) el.initActions = [];
-  return el.initActions;
-}
-
-function wireInitInspector(el) {
-  const list = $('i-inits-list');
-  const addBtn = $('i-init-add');
-  if (!list || !addBtn) return;
-
-  const refresh = () => { renderInspector(); renderCanvas(); };
-
-  const reorder = (i, delta) => {
-    const inits = ensureInitsArray(el);
-    const j = i + delta;
-    if (j < 0 || j >= inits.length) return;
-    const tmp = inits[i]; inits[i] = inits[j]; inits[j] = tmp;
-    markDirty(); refresh();
-  };
-
-  list.querySelectorAll('.init-row').forEach(row => {
-    const i = parseInt(row.dataset.initI, 10);
-    const get = sel => row.querySelector(sel);
-    const inits = ensureInitsArray(el);
-    if (!inits[i]) return;
-
-    const typeSel = get('[data-init-type]');
-    if (typeSel) typeSel.onchange = () => {
-      inits[i] = defaultInitFor(el, typeSel.value);
-      markDirty(); refresh();
-    };
-    const px = get('[data-init-px]'), py = get('[data-init-py]');
-    if (px) px.oninput = () => {
-      inits[i].position = inits[i].position || {};
-      inits[i].position.x = parseInt(px.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    if (py) py.oninput = () => {
-      inits[i].position = inits[i].position || {};
-      inits[i].position.y = parseInt(py.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    const sw = get('[data-init-sw]'), sh = get('[data-init-sh]');
-    if (sw) sw.oninput = () => {
-      inits[i].size = inits[i].size || {};
-      inits[i].size.w = parseInt(sw.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    if (sh) sh.oninput = () => {
-      inits[i].size = inits[i].size || {};
-      inits[i].size.h = parseInt(sh.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    const rot = get('[data-init-rot]');
-    if (rot) rot.oninput = () => {
-      inits[i].transform = inits[i].transform || {};
-      inits[i].transform.rotate = parseInt(rot.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    const op = get('[data-init-op]');
-    if (op) op.oninput = () => {
-      const v = parseFloat(op.value);
-      inits[i].opacity = v;
-      const pct = get('[data-init-op-pct]');
-      if (pct) pct.textContent = Math.round(v * 100);
-      markDirty(); renderCanvas();
-    };
-    const col = get('[data-init-col]');
-    if (col) col.oninput = () => {
-      inits[i].color = col.value;
-      markDirty(); renderCanvas();
-    };
-    const bg = get('[data-init-bg]');
-    if (bg) bg.oninput = () => {
-      inits[i].background = bg.value;
-      markDirty(); renderCanvas();
-    };
-    const up = get('[data-init-up]'), down = get('[data-init-down]'), del = get('[data-init-del]');
-    if (up)   up.onclick   = () => reorder(i, -1);
-    if (down) down.onclick = () => reorder(i, +1);
-    if (del)  del.onclick  = () => {
-      inits.splice(i, 1);
-      if (inits.length === 0) delete el.initActions;
-      markDirty(); refresh();
-    };
-  });
-
-  addBtn.onclick = () => {
-    const typeKey = $('i-init-add-type').value;
-    const inits = ensureInitsArray(el);
-    inits.push(defaultInitFor(el, typeKey));
-    markDirty(); refresh();
-  };
-}
-
-// Convert an existing action to a new type. Preserves trigger/duration/
-// delay/easing but resets the type-specific fields.
-function convertActionType(a, typeKey, el) {
-  const fresh = defaultActionFor(el, typeKey);
+// Convert an existing slide action to a new type. Preserves target/trigger/
+// duration/delay/easing but resets the type-specific fields.
+function convertSlideActionType(a, typeKey, sl) {
+  const target = resolveActionTarget(sl, a);
+  const fresh = defaultSlideActionFor(sl, target, typeKey);
+  fresh.target   = a.target || '';
   fresh.trigger  = a.trigger || 'click';
   fresh.duration = a.duration || 500;
   if (a.delay)  fresh.delay  = a.delay;
@@ -5001,147 +5197,673 @@ function convertActionType(a, typeKey, el) {
   return fresh;
 }
 
-function wireAnimationInspector(el) {
+// ─── Floating actions panel ──────────────────────────────────────────────
+//
+// Lives in #actions-panel (defined in editor.html). Hidden by default;
+// toggled by the toolbar button #btn-actions. Inside, it hosts the same
+// markup as the old in-inspector Actions section (slideActionsHTML) and
+// the same wiring (wireSlideActionsInspector). Position + size persist
+// to localStorage so the panel reopens where the author last left it.
+
+const ACTIONS_PANEL_KEY = 'slides.actionsPanel';
+
+function loadActionsPanelState() {
+  try {
+    const raw = localStorage.getItem(ACTIONS_PANEL_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return null;
+}
+
+function saveActionsPanelState(s) {
+  try { localStorage.setItem(ACTIONS_PANEL_KEY, JSON.stringify(s)); } catch {}
+}
+
+// One-time DOM wiring: drag the header to move the panel, drag the
+// bottom-right grip to resize, X-button to close. Called once at editor
+// boot from initActionsPanel().
+function wireActionsPanelChrome() {
+  const panel = $('actions-panel');
+  if (!panel || panel.dataset.wired === '1') return;
+  panel.dataset.wired = '1';
+
+  // Restore saved geometry (if any). Keep within current viewport so a
+  // panel saved on a wider screen doesn't open off-screen.
+  const saved = loadActionsPanelState() || {};
+  // Hydrate focus-mode flags from the same store. Honor an explicitly-saved
+  // `false` so a user who turned the toggle off keeps it off across reloads —
+  // hence the typeof check rather than a plain truthy test.
+  if (typeof saved.focusOne === 'boolean') state.actionsFocusOne = saved.focusOne;
+  if (typeof saved.focusIdx === 'number') state.actionsFocusIdx = saved.focusIdx;
+  const w = clampInt(saved.w, 280, Math.max(280, window.innerWidth - 40), 380);
+  const h = clampInt(saved.h, 200, Math.max(200, window.innerHeight - 40), 480);
+  // Default position: top-right with a 16px gap, mirroring the CSS default.
+  const defX = Math.max(16, window.innerWidth - w - 16);
+  const defY = 80;
+  const x = clampInt(saved.x, 0, Math.max(0, window.innerWidth - 60), defX);
+  const y = clampInt(saved.y, 0, Math.max(0, window.innerHeight - 60), defY);
+  Object.assign(panel.style, {
+    left:  x + 'px', top: y + 'px',
+    right: 'auto',   bottom: 'auto',
+    width: w + 'px', height: h + 'px',
+  });
+  if (saved.open) panel.hidden = false;
+
+  function persist() {
+    const r = panel.getBoundingClientRect();
+    saveActionsPanelState({
+      x: Math.round(r.left), y: Math.round(r.top),
+      w: Math.round(r.width), h: Math.round(r.height),
+      open: !panel.hidden,
+    });
+  }
+
+  // Drag the header to move.
+  const head = panel.querySelector('[data-drag-handle]');
+  if (head) {
+    head.addEventListener('mousedown', e => {
+      // Don't start a drag from the close button.
+      if (e.target.closest('button')) return;
+      e.preventDefault();
+      const r = panel.getBoundingClientRect();
+      const ox = e.clientX - r.left, oy = e.clientY - r.top;
+      function move(ev) {
+        const nx = Math.max(0, Math.min(window.innerWidth  - 60, ev.clientX - ox));
+        const ny = Math.max(0, Math.min(window.innerHeight - 30, ev.clientY - oy));
+        panel.style.left = nx + 'px';
+        panel.style.top  = ny + 'px';
+      }
+      function up() {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        persist();
+      }
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  }
+
+  // Bottom-right grip resize.
+  const grip = panel.querySelector('[data-resize-handle]');
+  if (grip) {
+    grip.addEventListener('mousedown', e => {
+      e.preventDefault();
+      const r = panel.getBoundingClientRect();
+      const ox = e.clientX, oy = e.clientY;
+      const baseW = r.width, baseH = r.height;
+      function move(ev) {
+        const nw = Math.max(280, baseW + (ev.clientX - ox));
+        const nh = Math.max(200, baseH + (ev.clientY - oy));
+        panel.style.width  = nw + 'px';
+        panel.style.height = nh + 'px';
+      }
+      function up() {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        persist();
+      }
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  }
+
+  // X close.
+  const closeBtn = $('actions-panel-close');
+  if (closeBtn) {
+    closeBtn.onclick = () => { panel.hidden = true; persist(); };
+  }
+
+  // Toolbar toggle.
+  const toggle = $('btn-actions');
+  if (toggle) {
+    toggle.onclick = () => {
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) renderActionsPanel();
+      persist();
+    };
+  }
+}
+
+function clampInt(v, lo, hi, fallback) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+// Re-render the panel body for the current slide. Called from
+// wireSlideInspector (so the panel stays in sync as the author switches
+// slides) and from the toggle handler. No-op when the panel isn't in the
+// DOM yet (i.e. before initActionsPanel has run).
+function renderActionsPanel() {
+  const panel = $('actions-panel');
+  const body  = $('actions-panel-body');
+  const count = $('actions-panel-count');
+  if (!panel || !body) return;
+  const sl = state.currentSlide;
+  if (!sl) {
+    body.innerHTML = '<div class="empty-msg">No slide selected.</div>';
+    if (count) count.textContent = '';
+    return;
+  }
+  body.innerHTML = slideActionsHTML(sl);
+  if (count) count.textContent = `(${(sl.actions || []).length})`;
+  wireSlideActionsInspector(sl);
+}
+
+function initActionsPanel() {
+  wireActionsPanelChrome();
+  renderActionsPanel();
+}
+
+// ─── Floating keybindings panel ──────────────────────────────────────────
+//
+// Same chrome as the actions panel (drag header, resize grip, X close,
+// geometry persisted to localStorage). Lists three actions — next, prev,
+// run — and lets the author bind multiple keys per action. Bindings live
+// under `slides.keybindings` (managed by /static/keybindings.js) and are
+// shared with the viewer.
+
+const KB_PANEL_KEY = 'slides.keybindingsPanel';
+
+function loadKbPanelState() {
+  try { const raw = localStorage.getItem(KB_PANEL_KEY); if (raw) return JSON.parse(raw); } catch {}
+  return null;
+}
+function saveKbPanelState(s) {
+  try { localStorage.setItem(KB_PANEL_KEY, JSON.stringify(s)); } catch {}
+}
+
+function wireKbPanelChrome() {
+  const panel = $('keybindings-panel');
+  if (!panel || panel.dataset.wired === '1') return;
+  panel.dataset.wired = '1';
+
+  const saved = loadKbPanelState() || {};
+  const w = clampInt(saved.w, 280, Math.max(280, window.innerWidth - 40), 360);
+  const h = clampInt(saved.h, 200, Math.max(200, window.innerHeight - 40), 360);
+  const defX = Math.max(16, window.innerWidth - w - 16);
+  const defY = 80;
+  const x = clampInt(saved.x, 0, Math.max(0, window.innerWidth - 60), defX);
+  const y = clampInt(saved.y, 0, Math.max(0, window.innerHeight - 60), defY);
+  Object.assign(panel.style, {
+    left: x + 'px', top: y + 'px',
+    right: 'auto', bottom: 'auto',
+    width: w + 'px', height: h + 'px',
+  });
+  if (saved.open) panel.hidden = false;
+
+  function persist() {
+    const r = panel.getBoundingClientRect();
+    saveKbPanelState({
+      x: Math.round(r.left), y: Math.round(r.top),
+      w: Math.round(r.width), h: Math.round(r.height),
+      open: !panel.hidden,
+    });
+  }
+
+  const head = panel.querySelector('[data-drag-handle]');
+  if (head) {
+    head.addEventListener('mousedown', e => {
+      if (e.target.closest('button')) return;
+      e.preventDefault();
+      const r = panel.getBoundingClientRect();
+      const ox = e.clientX - r.left, oy = e.clientY - r.top;
+      function move(ev) {
+        const nx = Math.max(0, Math.min(window.innerWidth  - 60, ev.clientX - ox));
+        const ny = Math.max(0, Math.min(window.innerHeight - 30, ev.clientY - oy));
+        panel.style.left = nx + 'px';
+        panel.style.top  = ny + 'px';
+      }
+      function up() {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        persist();
+      }
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  }
+
+  const grip = panel.querySelector('[data-resize-handle]');
+  if (grip) {
+    grip.addEventListener('mousedown', e => {
+      e.preventDefault();
+      const r = panel.getBoundingClientRect();
+      const ox = e.clientX, oy = e.clientY;
+      const baseW = r.width, baseH = r.height;
+      function move(ev) {
+        panel.style.width  = Math.max(280, baseW + (ev.clientX - ox)) + 'px';
+        panel.style.height = Math.max(200, baseH + (ev.clientY - oy)) + 'px';
+      }
+      function up() {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        persist();
+      }
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  }
+
+  const closeBtn = $('keybindings-panel-close');
+  if (closeBtn) closeBtn.onclick = () => { panel.hidden = true; persist(); };
+
+  const toggle = $('btn-keybindings');
+  if (toggle) {
+    toggle.onclick = () => {
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) renderKbPanel();
+      persist();
+    };
+  }
+}
+
+const KB_LABELS = { next: 'Next slide', prev: 'Previous slide', run: 'Run', menu: 'Open menu' };
+const KB_HINTS = {
+  next: 'Advance to the next slide / next click-step. While the menu is open, moves the selection.',
+  prev: 'Go back to the previous slide / undo last click-step. While the menu is open, moves the selection.',
+  run:  'Run every terminal on the current slide (in element order) and play any audio/video. While the menu is open, opens the highlighted slide.',
+  menu: 'Open a thumbnail menu of all slides; use next/prev to move the selection, run to open it.',
+};
+
+function renderKbPanel() {
+  const body = $('keybindings-panel-body');
+  if (!body) return;
+  const b = window.SlidesKeybindings.load();
+  const rows = SlidesKeybindings.ACTIONS.map(action => {
+    const keys = b[action] || [];
+    const chips = keys.map((k, i) => `
+      <span class="kb-chip" data-action="${action}" data-idx="${i}">
+        <span class="kb-chip-name">${escHTML(SlidesKeybindings.displayName(k))}</span>
+        <button type="button" class="kb-chip-x" data-kb-remove title="Remove">×</button>
+      </span>`).join('');
+    return `
+      <div class="kb-row" data-action="${action}">
+        <div class="kb-row-head">
+          <div class="kb-row-title">${KB_LABELS[action]}</div>
+          <button type="button" class="kb-add" data-kb-add data-action="${action}">+ Add key</button>
+        </div>
+        <div class="kb-row-hint">${KB_HINTS[action]}</div>
+        <div class="kb-chips">${chips || '<span class="empty-msg">No keys bound.</span>'}</div>
+      </div>`;
+  }).join('');
+  body.innerHTML = `
+    <div class="kb-intro">
+      Press <b>+ Add key</b>, then press the key you want to bind. Bindings
+      are per-browser and apply to the viewer.
+    </div>
+    ${rows}
+    <div class="kb-footer">
+      <button type="button" id="kb-reset">Reset to defaults</button>
+    </div>`;
+  wireKbPanelBody();
+}
+
+function wireKbPanelBody() {
+  const body = $('keybindings-panel-body');
+  if (!body) return;
+
+  body.querySelectorAll('[data-kb-remove]').forEach(btn => {
+    btn.onclick = () => {
+      const chip = btn.closest('.kb-chip');
+      if (!chip) return;
+      const action = chip.dataset.action;
+      const idx = parseInt(chip.dataset.idx, 10);
+      const b = SlidesKeybindings.load();
+      if (!Array.isArray(b[action])) return;
+      b[action].splice(idx, 1);
+      SlidesKeybindings.save(b);
+      renderKbPanel();
+    };
+  });
+
+  body.querySelectorAll('[data-kb-add]').forEach(btn => {
+    btn.onclick = () => {
+      const action = btn.dataset.action;
+      const row = btn.closest('.kb-row');
+      // Replace the row's chip strip with a "press a key…" capture box. The
+      // first keydown writes the binding; Esc cancels.
+      const chipsEl = row.querySelector('.kb-chips');
+      const original = chipsEl.innerHTML;
+      chipsEl.innerHTML = '<span class="kb-capturing">Press a key… (Esc to cancel)</span>';
+      const capture = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === 'Escape') {
+          cleanup();
+          chipsEl.innerHTML = original;
+          return;
+        }
+        const k = SlidesKeybindings.canonKey(e);
+        if (!k) {
+          // Plain modifier press — ignore and keep capturing.
+          return;
+        }
+        const b = SlidesKeybindings.load();
+        if (!Array.isArray(b[action])) b[action] = [];
+        if (!b[action].includes(k)) b[action].push(k);
+        SlidesKeybindings.save(b);
+        cleanup();
+        renderKbPanel();
+      };
+      const cleanup = () => {
+        window.removeEventListener('keydown', capture, true);
+      };
+      // Use capture-phase so we beat the editor's own keyboard shortcuts.
+      window.addEventListener('keydown', capture, true);
+    };
+  });
+
+  const resetBtn = $('kb-reset');
+  if (resetBtn) {
+    resetBtn.onclick = () => {
+      // Re-save the defaults explicitly so other tabs see the storage event.
+      const fresh = {};
+      for (const a of SlidesKeybindings.ACTIONS) fresh[a] = SlidesKeybindings.DEFAULTS[a].slice();
+      SlidesKeybindings.save(fresh);
+      renderKbPanel();
+    };
+  }
+}
+
+function initKeybindingsPanel() {
+  wireKbPanelChrome();
+}
+
+// ─── Floating deck-settings panel ────────────────────────────────────────
+//
+// Same chrome as the actions/keybindings panels. The body is built from
+// deckSettingsHTML(state.deck) and wired by wireDeckSettings(). Re-rendered
+// whenever the panel is opened or whenever the deck changes (e.g. after a
+// remote save bumps state.deck — see refreshFromRemote / loadDeck).
+
+const DECK_PANEL_KEY = 'slides.deckPanel';
+
+function loadDeckPanelState() {
+  try { const raw = localStorage.getItem(DECK_PANEL_KEY); if (raw) return JSON.parse(raw); } catch {}
+  return null;
+}
+function saveDeckPanelState(s) {
+  try { localStorage.setItem(DECK_PANEL_KEY, JSON.stringify(s)); } catch {}
+}
+
+function wireDeckPanelChrome() {
+  const panel = $('deck-panel');
+  if (!panel || panel.dataset.wired === '1') return;
+  panel.dataset.wired = '1';
+
+  const saved = loadDeckPanelState() || {};
+  const w = clampInt(saved.w, 280, Math.max(280, window.innerWidth - 40), 380);
+  const h = clampInt(saved.h, 200, Math.max(200, window.innerHeight - 40), 520);
+  // Default position offsets from the actions panel so they don't overlap
+  // when both are first opened on a fresh editor.
+  const defX = Math.max(16, window.innerWidth - w - 16);
+  const defY = 120;
+  const x = clampInt(saved.x, 0, Math.max(0, window.innerWidth - 60), defX);
+  const y = clampInt(saved.y, 0, Math.max(0, window.innerHeight - 60), defY);
+  Object.assign(panel.style, {
+    left: x + 'px', top: y + 'px',
+    right: 'auto', bottom: 'auto',
+    width: w + 'px', height: h + 'px',
+  });
+  if (saved.open) panel.hidden = false;
+
+  function persist() {
+    const r = panel.getBoundingClientRect();
+    saveDeckPanelState({
+      x: Math.round(r.left), y: Math.round(r.top),
+      w: Math.round(r.width), h: Math.round(r.height),
+      open: !panel.hidden,
+    });
+  }
+
+  const head = panel.querySelector('[data-drag-handle]');
+  if (head) {
+    head.addEventListener('mousedown', e => {
+      if (e.target.closest('button')) return;
+      e.preventDefault();
+      const r = panel.getBoundingClientRect();
+      const ox = e.clientX - r.left, oy = e.clientY - r.top;
+      function move(ev) {
+        const nx = Math.max(0, Math.min(window.innerWidth  - 60, ev.clientX - ox));
+        const ny = Math.max(0, Math.min(window.innerHeight - 30, ev.clientY - oy));
+        panel.style.left = nx + 'px';
+        panel.style.top  = ny + 'px';
+      }
+      function up() {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        persist();
+      }
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  }
+
+  const grip = panel.querySelector('[data-resize-handle]');
+  if (grip) {
+    grip.addEventListener('mousedown', e => {
+      e.preventDefault();
+      const r = panel.getBoundingClientRect();
+      const ox = e.clientX, oy = e.clientY;
+      const baseW = r.width, baseH = r.height;
+      function move(ev) {
+        panel.style.width  = Math.max(280, baseW + (ev.clientX - ox)) + 'px';
+        panel.style.height = Math.max(200, baseH + (ev.clientY - oy)) + 'px';
+      }
+      function up() {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        persist();
+      }
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  }
+
+  const closeBtn = $('deck-panel-close');
+  if (closeBtn) closeBtn.onclick = () => { panel.hidden = true; persist(); };
+
+  const toggle = $('btn-deck');
+  if (toggle) {
+    toggle.onclick = () => {
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) renderDeckPanel();
+      persist();
+    };
+  }
+}
+
+// Re-render the panel body for the current deck. Safe to call when the deck
+// hasn't loaded yet (state.deck is null) — we just leave the body as-is.
+function renderDeckPanel() {
+  const panel = $('deck-panel');
+  const body  = $('deck-panel-body');
+  if (!panel || !body) return;
+  if (!state.deck) {
+    body.innerHTML = '<div class="empty-msg">Deck not loaded.</div>';
+    return;
+  }
+  body.innerHTML = deckSettingsHTML(state.deck);
+  wireDeckSettings();
+}
+
+function initDeckPanel() {
+  wireDeckPanelChrome();
+  renderDeckPanel();
+}
+
+function wireSlideActionsInspector(sl) {
   const list = $('i-actions-list');
   const addBtn = $('i-act-add');
   if (!list || !addBtn) return;
 
-  // Save edits to a particular action and re-render the inspector + canvas.
-  const refresh = () => {
-    renderInspector();
-    renderCanvas();
-  };
+  // The list lives in the floating panel; renderInspector() only refreshes
+  // the panel when the slide branch runs. Always re-render the panel
+  // explicitly so action add/delete/reorder updates the rows immediately
+  // even while an element is selected.
+  const refresh = () => { renderInspector(); renderActionsPanel(); renderCanvas(); };
 
   const reorder = (i, delta) => {
-    const acts = ensureActionsArray(el);
+    const acts = ensureSlideActionsArray(sl);
     const j = i + delta;
     if (j < 0 || j >= acts.length) return;
     const tmp = acts[i]; acts[i] = acts[j]; acts[j] = tmp;
     markDirty(); refresh();
   };
 
+  // Focus-mode chrome: the "show one at a time" checkbox + prev/next
+  // navigation. State is owned by editor state (state.actionsFocusOne /
+  // state.actionsFocusIdx) and persisted alongside the panel geometry.
+  const focusCb = $('i-act-focus-one');
+  if (focusCb) {
+    focusCb.onchange = () => {
+      state.actionsFocusOne = focusCb.checked;
+      saveActionsPanelState({
+        ...(loadActionsPanelState() || {}),
+        focusOne: state.actionsFocusOne,
+      });
+      renderActionsPanel();
+    };
+  }
+  const persistFocusIdx = () => {
+    saveActionsPanelState({
+      ...(loadActionsPanelState() || {}),
+      focusOne: !!state.actionsFocusOne,
+      focusIdx: state.actionsFocusIdx | 0,
+    });
+  };
+  const focusPrev = $('i-act-focus-prev');
+  if (focusPrev) focusPrev.onclick = () => {
+    state.actionsFocusIdx = Math.max(0, (state.actionsFocusIdx | 0) - 1);
+    persistFocusIdx();
+    renderActionsPanel();
+  };
+  const focusNext = $('i-act-focus-next');
+  if (focusNext) focusNext.onclick = () => {
+    const acts = Array.isArray(sl.actions) ? sl.actions : [];
+    state.actionsFocusIdx = Math.min(acts.length - 1, (state.actionsFocusIdx | 0) + 1);
+    persistFocusIdx();
+    renderActionsPanel();
+  };
+
+  // Click on a collapsed row to focus / expand it.
+  list.querySelectorAll('.action-row-collapsed').forEach(row => {
+    row.onclick = () => {
+      state.actionsFocusIdx = parseInt(row.dataset.actI, 10) || 0;
+      persistFocusIdx();
+      renderActionsPanel();
+    };
+  });
+
   list.querySelectorAll('.action-row').forEach(row => {
     const i = parseInt(row.dataset.actI, 10);
     const get = sel => row.querySelector(sel);
-    const acts = readActions(el);
+    const acts = ensureSlideActionsArray(sl);
     const a = acts[i];
     if (!a) return;
 
+    const tgtSel = get('[data-act-target]');
+    if (tgtSel) tgtSel.onchange = () => {
+      acts[i].target = tgtSel.value;
+      markDirty(); refresh();
+    };
     const trigSel = get('[data-act-trig]');
     if (trigSel) trigSel.onchange = () => {
-      const acts = ensureActionsArray(el);
       acts[i].trigger = trigSel.value;
       markDirty(); refresh();
     };
     const typeSel = get('[data-act-type]');
     if (typeSel) typeSel.onchange = () => {
-      const acts = ensureActionsArray(el);
-      acts[i] = convertActionType(acts[i], typeSel.value, el);
+      acts[i] = convertSlideActionType(acts[i], typeSel.value, sl);
       markDirty(); refresh();
     };
     const durIn = get('[data-act-dur]');
     if (durIn) durIn.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].duration = parseInt(durIn.value, 10) || 0;
       markDirty();
     };
     const delayIn = get('[data-act-delay]');
     if (delayIn) delayIn.oninput = () => {
-      const acts = ensureActionsArray(el);
       const v = parseInt(delayIn.value, 10) || 0;
       if (v) acts[i].delay = v; else delete acts[i].delay;
       markDirty();
     };
     const easeSel = get('[data-act-ease]');
     if (easeSel) easeSel.onchange = () => {
-      const acts = ensureActionsArray(el);
-      // Drop the field when the value is the default so JSON stays terse.
       if (easeSel.value && easeSel.value !== 'ease') acts[i].easing = easeSel.value;
       else delete acts[i].easing;
       markDirty();
     };
 
-    // Type-specific.
     const dirSel = get('[data-act-dir]');
     if (dirSel) dirSel.onchange = () => {
-      ensureActionsArray(el)[i].direction = dirSel.value;
+      acts[i].direction = dirSel.value;
       markDirty();
     };
     const loopCb = get('[data-act-loop]');
     if (loopCb) loopCb.onchange = () => {
-      const acts = ensureActionsArray(el);
       if (loopCb.checked) acts[i].loop = true; else delete acts[i].loop;
       markDirty();
     };
     const px = get('[data-act-px]'), py = get('[data-act-py]');
     if (px) px.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].to = acts[i].to || {}; acts[i].to.position = acts[i].to.position || {};
       acts[i].to.position.x = parseInt(px.value, 10) || 0;
-      markDirty();
+      markDirty(); renderCanvas();
     };
     if (py) py.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].to = acts[i].to || {}; acts[i].to.position = acts[i].to.position || {};
       acts[i].to.position.y = parseInt(py.value, 10) || 0;
-      markDirty();
+      markDirty(); renderCanvas();
     };
     const sw = get('[data-act-sw]'), sh = get('[data-act-sh]');
     if (sw) sw.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].to = acts[i].to || {}; acts[i].to.size = acts[i].to.size || {};
       acts[i].to.size.w = parseInt(sw.value, 10) || 0;
-      markDirty();
+      markDirty(); renderCanvas();
     };
     if (sh) sh.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].to = acts[i].to || {}; acts[i].to.size = acts[i].to.size || {};
       acts[i].to.size.h = parseInt(sh.value, 10) || 0;
-      markDirty();
+      markDirty(); renderCanvas();
     };
     const rot = get('[data-act-rot]');
     if (rot) rot.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].to = acts[i].to || {}; acts[i].to.transform = acts[i].to.transform || {};
       acts[i].to.transform.rotate = parseInt(rot.value, 10) || 0;
-      markDirty();
+      markDirty(); renderCanvas();
     };
     const rotDir = get('[data-act-rot-dir]');
     if (rotDir) rotDir.onchange = () => {
-      const acts = ensureActionsArray(el);
       const v = rotDir.value;
-      // Drop the field for the default so JSON stays terse.
       if (v && v !== 'shortest') acts[i].direction = v;
       else delete acts[i].direction;
       markDirty();
     };
     const op = get('[data-act-op]');
     if (op) op.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].to = acts[i].to || {};
       const v = parseFloat(op.value);
       acts[i].to.opacity = v;
       const pct = get('[data-act-op-pct]');
       if (pct) pct.textContent = Math.round(v * 100);
-      markDirty();
+      markDirty(); renderCanvas();
     };
     const col = get('[data-act-col]');
     if (col) col.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].to = acts[i].to || {}; acts[i].to.color = col.value;
-      markDirty();
+      markDirty(); renderCanvas();
     };
     const bg = get('[data-act-bg]');
     if (bg) bg.oninput = () => {
-      const acts = ensureActionsArray(el);
       acts[i].to = acts[i].to || {}; acts[i].to.background = bg.value;
-      markDirty();
+      markDirty(); renderCanvas();
     };
 
     get('[data-act-up]')  && (get('[data-act-up]').onclick   = () => reorder(i, -1));
     get('[data-act-down]') && (get('[data-act-down]').onclick = () => reorder(i, +1));
     get('[data-act-del]') && (get('[data-act-del]').onclick  = () => {
-      const acts = ensureActionsArray(el);
       acts.splice(i, 1);
       markDirty(); refresh();
     });
@@ -5149,100 +5871,24 @@ function wireAnimationInspector(el) {
 
   addBtn.onclick = () => {
     const typeKey = $('i-act-add-type').value;
-    const acts = ensureActionsArray(el);
-    acts.push(defaultActionFor(el, typeKey));
+    const targetID = $('i-act-add-target') ? $('i-act-add-target').value : '';
+    const acts = ensureSlideActionsArray(sl);
+    const target = targetableElements(sl).find(e => e.id === targetID) || null;
+    acts.push(defaultSlideActionFor(sl, target, typeKey));
+    // In focus mode, jump to the newly-added row so the author can edit it
+    // without first scrolling/clicking to expand it.
+    state.actionsFocusIdx = acts.length - 1;
     markDirty(); refresh();
   };
 
   if ($('i-act-preview')) {
-    $('i-act-preview').onclick = () => previewElementAnimation(el);
+    $('i-act-preview').onclick = () => playSlideSequence();
   }
 }
 
-// Replay the element's full action sequence on the editor canvas.
-// Trigger semantics are honored:
-//   - 'after-previous' awaits the prior action.
-//   - 'with-previous'  starts in parallel with the prior action.
-//   - 'auto' / 'click' both start a new sequential block.
-// At the end, the canvas is re-rendered to restore the base state.
-async function previewElementAnimation(el) {
-  const actions = readActions(el);
-  if (!actions.length) return;
-  const node = document.querySelector(`#canvas-scaler .el[data-id="${CSS.escape(el.id)}"]`);
-  if (!node) return;
-
-  // Single shared `cur` state so a with-previous sibling started in the
-  // same tick reads the just-projected post-state of the prior action,
-  // not the stale pre-state. Same trick playSlideSequence uses.
-  const baseProps = {
-    left: node.style.left, top: node.style.top,
-    width: node.style.width, height: node.style.height,
-    transform: node.style.transform,
-    opacity: node.style.opacity || '1',
-    color: node.style.color || '',
-    background: node.style.background || '',
-  };
-  const ref = { cur: { ...baseProps } };
-
-  async function playOne(a) {
-    if (a.to) {
-      const next = applyToPreview(ref.cur, a.to, a);
-      const diff = diffPropsPreview(ref.cur, next);
-      // Project synchronously so a with-previous sibling reads the
-      // post-state when it computes its own from/to.
-      ref.cur = next;
-      if (!diff) return;
-      const [from, to, changed] = diff;
-      const dur = a.duration ?? 500;
-      if (dur === 0) {
-        if (a.delay) await new Promise(r => setTimeout(r, a.delay));
-        commitChanged(node, next, changed);
-        return;
-      }
-      const anim = node.animate([from, to], {
-        duration: dur,
-        delay:    a.delay    || 0,
-        easing:   a.easing   || 'ease',
-        fill: 'forwards',
-      });
-      await new Promise(r => { anim.onfinish = r; setTimeout(r, dur + (a.delay || 0) + 100); });
-      try { anim.cancel(); } catch {}
-      commitChanged(node, next, changed);
-    } else if (a.type) {
-      playCannedPreview(node, a);
-      await new Promise(r => setTimeout(r, (a.duration ?? 500) + (a.delay || 0) + 50));
-    }
-  }
-
-  // Walk the timeline: each 'auto' or 'click' starts a new block. The
-  // followers ('after-previous' / 'with-previous') extend that block.
-  // Within a block, with-previous runs in parallel; after-previous
-  // awaits the running parallel set before kicking off serially.
-  let i = 0;
-  while (i < actions.length) {
-    const head = actions[i];
-    if (head.trigger === 'after-previous' || head.trigger === 'with-previous') {
-      // Defensive: shouldn't happen if action 0 is auto/click; just skip.
-      i++;
-      continue;
-    }
-    let parallel = [playOne(head)];
-    let j = i + 1;
-    while (j < actions.length && (actions[j].trigger === 'after-previous' || actions[j].trigger === 'with-previous')) {
-      if (actions[j].trigger === 'with-previous') {
-        parallel.push(playOne(actions[j]));
-      } else {
-        await Promise.all(parallel);
-        parallel = [playOne(actions[j])];
-      }
-      j++;
-    }
-    await Promise.all(parallel);
-    i = j;
-  }
-  // Restore base state and re-render so the canvas matches the saved data.
-  setTimeout(() => renderCanvas(), 250);
-}
+// Per-element preview is gone; the slide-level "Preview sequence" button
+// owns playback now. Kept this comment as a navigation breadcrumb in case
+// anyone greps for the old name.
 
 // Parse "rotate(<n>deg) scale(<n>,<n>) skew(<n>deg,<n>deg)" into its
 // component values so partial action updates can preserve the unmentioned
@@ -5369,9 +6015,24 @@ function playCannedPreview(node, a) {
 
 let slidePreviewActive = false;
 let slidePreviewAbort  = false;
+// Promise that resolves when the currently-running preview's cleanup has
+// finished. Callers that need to wait for a hard stop (e.g. selectSlide,
+// which is about to repaint the canvas) await this. Reset to null on idle.
+let slidePreviewDone   = null;
 
 function stopSlidePreview() {
   slidePreviewAbort = true;
+}
+
+// Stop any in-flight preview and wait until it's torn down. Safe to call
+// when nothing is running. Used by selectSlide so a preview started on the
+// outgoing slide can't write to the incoming slide's DOM.
+async function awaitPreviewStopped() {
+  if (!slidePreviewActive) return;
+  slidePreviewAbort = true;
+  if (slidePreviewDone) {
+    try { await slidePreviewDone; } catch {}
+  }
 }
 
 async function playSlideSequence() {
@@ -5380,45 +6041,66 @@ async function playSlideSequence() {
   if (!sl) return;
   slidePreviewActive = true;
   slidePreviewAbort  = false;
+  // Track when the cleanup tail finishes so awaitPreviewStopped() can join.
+  let resolveDone;
+  slidePreviewDone = new Promise(r => { resolveDone = r; });
   $('btn-play').style.display = 'none';
   $('btn-stop').style.display = '';
 
-  // Snapshot per-element base state and build per-element action lists.
-  const states = new Map(); // elID -> { node, base, cur, actions }
-  for (const el of sl.elements) {
-    const actions = readActions(el);
-    if (!actions.length) continue;
-    const node = document.querySelector(`#canvas-scaler .el[data-id="${CSS.escape(el.id)}"]`);
-    if (!node) continue;
-    const base = {
-      left: node.style.left, top: node.style.top,
-      width: node.style.width, height: node.style.height,
-      transform: node.style.transform,
-      opacity: node.style.opacity || '1',
-      color: node.style.color || '',
-      background: node.style.background || '',
+  // Snapshot per-target DOM state. The action timeline is one big list that
+  // can interleave targets; init entries are already folded into the canvas
+  // by renderCanvas, so we only walk non-init actions here.
+  const actions = (Array.isArray(sl.actions) ? sl.actions : []).filter(a => a.trigger !== 'init');
+
+  // states keyed by target ID -> { node, cur }
+  const states = new Map();
+  function ensureState(target) {
+    if (!target) return null;
+    let st = states.get(target);
+    if (st) return st;
+    const node = document.querySelector(`#canvas-scaler .el[data-id="${CSS.escape(target)}"]`);
+    if (!node) return null;
+    st = {
+      node,
+      cur: {
+        left: node.style.left, top: node.style.top,
+        width: node.style.width, height: node.style.height,
+        transform: node.style.transform,
+        opacity: node.style.opacity || '1',
+        color: node.style.color || '',
+        background: node.style.background || '',
+      },
     };
-    states.set(el.id, { node, base, cur: { ...base }, actions });
-    // Hide elements whose first action is a click-trigger canned entrance.
-    if (actions[0].trigger === 'click' && !actions[0].to) {
-      node.style.visibility = 'hidden';
+    states.set(target, st);
+    return st;
+  }
+
+  // Hide targets whose first non-init action is a click-trigger canned
+  // entrance (matches viewer behaviour: such elements appear on first click).
+  const firstActionByTarget = new Map();
+  for (let i = 0; i < actions.length; i++) {
+    if (!firstActionByTarget.has(actions[i].target)) firstActionByTarget.set(actions[i].target, actions[i]);
+  }
+  for (const [target, a] of firstActionByTarget) {
+    if (a.trigger === 'click' && !a.to) {
+      const st = ensureState(target);
+      if (st) st.node.style.visibility = 'hidden';
     }
   }
 
-  // Play one action; resolves when it ends. Updates the per-element cur state.
-  async function playOne(elID, action) {
-    const st = states.get(elID);
-    if (!st || slidePreviewAbort) return;
+  async function playOne(action) {
+    if (slidePreviewAbort) return;
     if (action.type === 'wait') {
       await new Promise(r => setTimeout(r, (action.duration || 0) + (action.delay || 0)));
       return;
     }
+    const st = ensureState(action.target);
+    if (!st) return;
     if (action.to) {
       const next = applyToPreview(st.cur, action.to, action);
       const diff = diffPropsPreview(st.cur, next);
-      // Project the post-state SYNCHRONOUSLY so a with-previous sibling
-      // started in the same tick computes its own `from` against this
-      // action's `to` rather than the pre-action state.
+      // Project synchronously so a with-previous sibling started in the
+      // same tick computes its `from` against this action's `to`.
       st.cur = next;
       if (diff) {
         const [from, to, changed] = diff;
@@ -5433,10 +6115,7 @@ async function playSlideSequence() {
             easing:   action.easing   || 'ease',
             fill: 'forwards',
           });
-          await new Promise(r => {
-            anim.onfinish = r;
-            setTimeout(r, dur + (action.delay || 0) + 100);
-          });
+          await new Promise(r => { anim.onfinish = r; setTimeout(r, dur + (action.delay || 0) + 100); });
           try { anim.cancel(); } catch {}
           commitChanged(st.node, next, changed);
         }
@@ -5448,90 +6127,85 @@ async function playSlideSequence() {
     }
   }
 
-  // Run an element's auto chain (auto + after-previous + with-previous followers).
-  // 'after-previous' awaits the prior action; 'with-previous' starts in parallel.
-  async function runAutoChain(elID) {
-    const st = states.get(elID);
-    if (!st) return;
-    let i = 0;
-    while (i < st.actions.length && !slidePreviewAbort) {
-      if (st.actions[i].trigger === 'auto') {
-        let parallel = [playOne(elID, st.actions[i])];
-        let j = i + 1;
-        while (j < st.actions.length && (st.actions[j].trigger === 'after-previous' || st.actions[j].trigger === 'with-previous')) {
-          if (slidePreviewAbort) break;
-          if (st.actions[j].trigger === 'with-previous') {
-            parallel.push(playOne(elID, st.actions[j]));
-          } else {
-            await Promise.all(parallel);
-            parallel = [playOne(elID, st.actions[j])];
-          }
-          j++;
-        }
+  // Build chains/clusters in slide-action order. An auto chain starts at
+  // every auto trigger; a click cluster starts at every click trigger.
+  // after-previous / with-previous followers extend whichever chain or
+  // cluster is currently being built. with-previous items inside a chain
+  // run in parallel with the prior item; after-previous awaits.
+  const autoChains = [];
+  const clickClusters = [];
+  let i = 0;
+  while (i < actions.length) {
+    const a = actions[i];
+    const followers = [];
+    let j = i + 1;
+    while (j < actions.length && (actions[j].trigger === 'after-previous' || actions[j].trigger === 'with-previous')) {
+      followers.push(j);
+      j++;
+    }
+    if (a.trigger === 'auto') {
+      autoChains.push([i, ...followers]);
+    } else if (a.trigger === 'click') {
+      clickClusters.push([i, ...followers]);
+    }
+    i = j === i + 1 && a.trigger !== 'auto' && a.trigger !== 'click' ? i + 1 : j;
+  }
+
+  async function playChain(chain) {
+    let parallel = [playOne(actions[chain[0]])];
+    for (let k = 1; k < chain.length && !slidePreviewAbort; k++) {
+      const a = actions[chain[k]];
+      if (a.trigger === 'with-previous') {
+        parallel.push(playOne(a));
+      } else {
         await Promise.all(parallel);
-        i = j;
-      } else {
-        i++;
+        parallel = [playOne(a)];
       }
     }
+    await Promise.all(parallel);
   }
 
-  // Build click clusters in slide-element / action order.
-  const clusters = [];
-  for (const el of sl.elements) {
-    const acts = readActions(el);
-    let i = 0;
-    while (i < acts.length) {
-      if (acts[i].trigger === 'click') {
-        const cluster = [{ elID: el.id, actionIdx: i }];
-        let j = i + 1;
-        while (j < acts.length && (acts[j].trigger === 'after-previous' || acts[j].trigger === 'with-previous')) {
-          cluster.push({ elID: el.id, actionIdx: j });
-          j++;
-        }
-        clusters.push(cluster);
-        i = j;
-      } else {
-        i++;
-      }
-    }
-  }
+  // Auto chains play in parallel.
+  await Promise.all(autoChains.map(c => playChain(c)));
 
-  // Kick off all autos in parallel.
-  const autoPromises = [];
-  for (const [elID] of states) autoPromises.push(runAutoChain(elID));
-  await Promise.all(autoPromises);
-
-  // Step through each click cluster with a pause between. Within a
-  // cluster, with-previous items run in parallel with the prior item.
-  for (const cluster of clusters) {
+  // Click clusters play sequentially with a fixed gap.
+  for (const cluster of clickClusters) {
     if (slidePreviewAbort) break;
     await new Promise(r => setTimeout(r, 700));
     if (slidePreviewAbort) break;
-    let parallel = [];
-    for (const item of cluster) {
-      if (slidePreviewAbort) break;
-      const st = states.get(item.elID);
-      if (!st) continue;
-      const a = st.actions[item.actionIdx];
-      if (a.trigger === 'with-previous' && parallel.length) {
-        parallel.push(playOne(item.elID, a));
-      } else {
-        if (parallel.length) await Promise.all(parallel);
-        parallel = [playOne(item.elID, a)];
-      }
-    }
-    if (parallel.length) await Promise.all(parallel);
+    await playChain(cluster);
   }
 
-  // Restore: re-render the slide so the saved base state is visible again.
+  // When aborted (e.g. user switched slides), skip the 400ms tail — the
+  // caller is about to repaint and waits on slidePreviewDone, so making it
+  // wait an extra ~half-second feels sluggish.
+  const tail = slidePreviewAbort ? 0 : 400;
   setTimeout(() => {
     slidePreviewActive = false;
     slidePreviewAbort  = false;
     $('btn-play').style.display = '';
     $('btn-stop').style.display = 'none';
     renderCanvas();
-  }, 400);
+    if (resolveDone) resolveDone();
+    slidePreviewDone = null;
+  }, tail);
+}
+
+// syncInspectorGeom updates the x/y/w/h inputs in place without rebuilding the
+// inspector DOM. Called during drag/resize so the numbers track the canvas
+// without stealing focus from any input the user happens to be typing in
+// (rare, but cheap insurance — the wholesale renderInspector() it replaces
+// detached the focused input on every mousemove).
+function syncInspectorGeom(el) {
+  const p = visiblePos(el), s = visibleSize(el);
+  const set = (id, v) => {
+    const n = $(id);
+    if (n && document.activeElement !== n) n.value = String(v);
+  };
+  set('i-x', p.x);
+  set('i-y', p.y);
+  set('i-w', s.w);
+  set('i-h', s.h);
 }
 
 function wireElementInspector(el) {
@@ -5543,15 +6217,21 @@ function wireElementInspector(el) {
   num('i-y',  v => el.position.y = v);
   // W/H honour the lock-ratio flag: editing one input scales the other so the
   // base ratio is preserved. The ratio is captured BEFORE applying the new value.
+  // W and H inputs intentionally avoid renderInspector() — that path rebuilds
+  // the inspector DOM on every keystroke and yanks focus out of the input
+  // mid-typing, so the user could only enter one digit at a time. We update
+  // just the *partner* field's .value when lockRatio scales it.
   if ($('i-w')) {
     $('i-w').oninput = () => {
       const newW = parseFloat($('i-w').value) || 0;
       if (el.lockRatio && el.size.w > 0 && el.size.h > 0 && newW > 0) {
         const ratio = el.size.w / el.size.h;
         el.size.h = Math.max(1, Math.round(newW / ratio));
+        const hN = $('i-h');
+        if (hN && document.activeElement !== hN) hN.value = String(el.size.h);
       }
       el.size.w = newW;
-      markDirty(); renderCanvas(); renderInspector();
+      markDirty(); renderCanvas();
     };
   }
   if ($('i-h')) {
@@ -5560,9 +6240,11 @@ function wireElementInspector(el) {
       if (el.lockRatio && el.size.w > 0 && el.size.h > 0 && newH > 0) {
         const ratio = el.size.w / el.size.h;
         el.size.w = Math.max(1, Math.round(newH * ratio));
+        const wN = $('i-w');
+        if (wN && document.activeElement !== wN) wN.value = String(el.size.w);
       }
       el.size.h = newH;
-      markDirty(); renderCanvas(); renderInspector();
+      markDirty(); renderCanvas();
     };
   }
   if ($('i-lock-ratio')) {
@@ -5600,6 +6282,33 @@ function wireElementInspector(el) {
     el.align.v = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
   });
 
+  // Padding (4 sides). When the user ticks "Link all sides" the side they
+  // type into propagates to the other three; we update partner inputs' .value
+  // directly so focus stays in the input that's being typed (mirrors the W/H
+  // fix — never call renderInspector() during oninput).
+  const padIDs = { top: 'i-pt', right: 'i-pr', bottom: 'i-pb', left: 'i-pl' };
+  function writePadding(side, raw) {
+    const v = Math.max(0, Math.round(parseFloat(raw) || 0));
+    if (!el.padding) el.padding = {};
+    if ($('i-pad-link') && $('i-pad-link').checked) {
+      el.padding.top = v; el.padding.right = v; el.padding.bottom = v; el.padding.left = v;
+      for (const [s, id] of Object.entries(padIDs)) {
+        if (s === side) continue;
+        const n = $(id);
+        if (n && document.activeElement !== n) n.value = String(v);
+      }
+    } else {
+      el.padding[side] = v;
+    }
+    // Drop the field entirely when all sides are 0 — keeps slide JSON clean.
+    const p = el.padding;
+    if (!p.top && !p.right && !p.bottom && !p.left) delete el.padding;
+    markDirty(); renderCanvas();
+  }
+  for (const [side, id] of Object.entries(padIDs)) {
+    if ($(id)) $(id).oninput = () => writePadding(side, $(id).value);
+  }
+
   if ($('i-css')) {
     $('i-css').oninput = () => {
       const v = $('i-css').value;
@@ -5619,14 +6328,14 @@ function wireElementInspector(el) {
     markDirty(); renderCanvas(); renderInspector();
   };
 
-  wireInitInspector(el);
-  wireAnimationInspector(el);
-
   // type-specific
   el.content = el.content || {};
   switch (el.type) {
-    case 'text':
-      $('c-md').oninput = () => { el.content.markdown = $('c-md').value; markDirty(); renderCanvas(); };
+    case 'text': {
+      const md = $('c-md');
+      const fitMd = () => { md.style.height = 'auto'; md.style.height = md.scrollHeight + 'px'; };
+      md.oninput = () => { el.content.markdown = md.value; fitMd(); markDirty(); renderCanvas(); };
+      requestAnimationFrame(fitMd);
       $('c-plain').onchange = () => { el.content.isPlaintext = $('c-plain').checked; markDirty(); renderCanvas(); };
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
@@ -5634,6 +6343,7 @@ function wireElementInspector(el) {
       $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
       break;
+    }
     case 'image':
     case 'gif':
       $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
@@ -5657,6 +6367,8 @@ function wireElementInspector(el) {
       };
       $('c-fit-contain').onclick = () => { el.content.fit = 'contain'; markDirty(); renderCanvas(); renderInspector(); };
       $('c-fit-cover').onclick = () => { el.content.fit = 'cover'; markDirty(); renderCanvas(); renderInspector(); };
+      $('c-shape-rect').onclick    = () => { delete el.content.shape; markDirty(); renderCanvas(); renderInspector(); };
+      $('c-shape-ellipse').onclick = () => { el.content.shape = 'ellipse'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'video':
       $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
@@ -5719,6 +6431,7 @@ function wireElementInspector(el) {
       $('c-autoplay').onchange = () => { el.content.autoplay = $('c-autoplay').checked; markDirty(); };
       $('c-loop').onchange     = () => { el.content.loop     = $('c-loop').checked;     markDirty(); };
       $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
+      $('c-hidden').onchange   = () => { el.content.hidden   = $('c-hidden').checked;   markDirty(); renderCanvas(); };
       break;
     case 'shape':
       $('c-shape-sel').onchange = () => { el.content.shape = $('c-shape-sel').value; markDirty(); renderCanvas(); renderInspector(); };
@@ -5726,6 +6439,48 @@ function wireElementInspector(el) {
       wireColorPicker('c-stroke', val => { el.content.stroke = val; markDirty(); renderCanvas(); });
       $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 0; markDirty(); renderCanvas(); };
       $('c-rad').oninput = () => { el.content.radius = parseInt($('c-rad').value, 10) || 0; markDirty(); renderCanvas(); };
+      // Image fill: empty input drops the field entirely so the shape falls
+      // back to its solid Fill color. Fit toggle is hidden until there's an
+      // image to apply it to.
+      $('c-img').oninput = () => {
+        const v = stripAssetPrefix($('c-img').value);
+        if (v) el.content.image = v; else delete el.content.image;
+        $('c-img-fit-row').style.display = el.content.image ? 'block' : 'none';
+        $('c-img-clear').disabled = !el.content.image;
+        markDirty(); renderCanvas();
+      };
+      $('c-img-browse').onclick = async () => {
+        const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
+        if (picked) {
+          el.content.image = stripAssetPrefix(picked);
+          $('c-img').value = el.content.image;
+          $('c-img-fit-row').style.display = 'block';
+          $('c-img-clear').disabled = false;
+          commitDirty(); renderCanvas();
+        }
+      };
+      $('c-img-upload').onchange = async () => {
+        const f = $('c-img-upload').files[0];
+        if (!f) return;
+        const path = await uploadFile(f);
+        if (path) {
+          el.content.image = stripAssetPrefix(path);
+          $('c-img').value = el.content.image;
+          $('c-img-fit-row').style.display = 'block';
+          $('c-img-clear').disabled = false;
+          commitDirty(); renderCanvas();
+        }
+      };
+      $('c-img-clear').onclick = () => {
+        delete el.content.image;
+        delete el.content.imageFit;
+        $('c-img').value = '';
+        $('c-img-fit-row').style.display = 'none';
+        $('c-img-clear').disabled = true;
+        markDirty(); renderCanvas();
+      };
+      $('c-img-fit-cover').onclick   = () => { delete el.content.imageFit; markDirty(); renderCanvas(); renderInspector(); };
+      $('c-img-fit-contain').onclick = () => { el.content.imageFit = 'contain'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'code':
       $('c-name').oninput = () => { el.content.name = $('c-name').value; markDirty(); };
@@ -7155,6 +7910,9 @@ window.addEventListener('DOMContentLoaded', () => {
       renderCanvas();
     };
   }
+  initActionsPanel();
+  initKeybindingsPanel();
+  initDeckPanel();
   boot();
 });
 
@@ -7426,6 +8184,16 @@ function toggleTheme() {
 
 function escAttr(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 function escHTML(s) { return String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
+// Mirror render/render.go sanitizeCustomCSS: strip attribute-escape chars and
+// guarantee a trailing `;` so the next style segment can't merge into the last
+// declaration. Declarations only — selectors / @-rules are not supported.
+function sanitizeCustomCSS(s) {
+  s = String(s || '').trim();
+  if (!s) return '';
+  s = s.replace(/["<>]/g, '');
+  if (!s.endsWith(';')) s += ';';
+  return s;
+}
 function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
 
 function fontFamilyPickerHTML(id, val) {

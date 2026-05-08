@@ -7,9 +7,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/oktalz/slides/model"
 )
+
+// shapePatternSeq is a process-wide counter used to suffix shape image-fill
+// pattern IDs. Element IDs are short random strings (not always globally
+// unique across slides) and the print page renders every slide into the same
+// document, so a counter is the simplest way to guarantee no `<pattern>` ID
+// clashes within a document. The cost is non-deterministic HTML output —
+// acceptable since the renderer's output isn't hashed or diffed anywhere.
+var shapePatternSeq atomic.Uint64
 
 // Slide renders one slide as an HTML fragment positioned inside a 1920x1080 canvas root.
 // The returned string is a <div class="slide-canvas"> ... </div> with absolutely-positioned
@@ -50,15 +59,27 @@ func SlideForPrint(d model.Deck, sl model.Slide) string {
 func slideHTML(d model.Deck, sl model.Slide, forPrint bool) string {
 	var b strings.Builder
 	bg := slideBackground(d, sl)
-	fmt.Fprintf(&b, `<div class="slide-canvas" data-slide-id="%s" style="width:%dpx;height:%dpx;%s">`,
-		html.EscapeString(sl.ID), d.Canvas.Width, d.Canvas.Height, bg)
-	for _, el := range sl.Elements {
-		if forPrint {
-			// CollapseActionsForPrint already applies InitActions internally.
-			el = model.CollapseActionsForPrint(el)
-		} else {
-			el = model.ApplyInits(el)
+
+	// Print path: collapse every action (init + timeline) into the elements'
+	// final visible state and emit no action data — print never animates.
+	// Viewer/editor path: pre-apply inits so elements appear at their resting
+	// state on first paint, then hand the remaining (non-init) actions to the
+	// runtime via data-slide-actions on the canvas root.
+	var actionsAttr string
+	if forPrint {
+		sl = model.CollapseSlideForPrint(sl)
+	} else {
+		sl = model.ApplySlideInits(sl)
+		if len(sl.Actions) > 0 {
+			if raw, err := json.Marshal(sl.Actions); err == nil {
+				actionsAttr = ` data-slide-actions="` + html.EscapeString(string(raw)) + `"`
+			}
 		}
+	}
+
+	fmt.Fprintf(&b, `<div class="slide-canvas" data-slide-id="%s"%s style="width:%dpx;height:%dpx;%s">`,
+		html.EscapeString(sl.ID), actionsAttr, d.Canvas.Width, d.Canvas.Height, bg)
+	for _, el := range sl.Elements {
 		renderElement(&b, d, el)
 	}
 	b.WriteString(`</div>`)
@@ -92,6 +113,12 @@ func slideBackground(d model.Deck, sl model.Slide) string {
 	}
 	if d.Theme.Color != "" {
 		fmt.Fprintf(&s, "color:%s;", html.EscapeString(d.Theme.Color))
+	}
+	if css := sanitizeCustomCSS(d.Theme.CustomCSS); css != "" {
+		s.WriteString(css)
+	}
+	if css := sanitizeCustomCSS(sl.CustomCSS); css != "" {
+		s.WriteString(css)
 	}
 	return s.String()
 }
@@ -163,61 +190,13 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 	}
 }
 
-// animAttrs returns the data-* attributes for element identity and animation.
-// Emits two things on every element's outer div:
-//
-//   - data-actions: JSON array of all actions (the new runtime reads this).
-//   - data-anim-*:  legacy single-animation attributes derived from the first
-//                   canned-type action, kept so the T2/T3 runtime keeps
-//                   working until A2 switches it over to data-actions.
-//
-// Both legacy element.animation and modern element.actions are funneled
-// through model.NormalizeActions so callers see a single list.
+// animAttrs returns the data-* attributes for element identity. Action data
+// no longer lives on individual elements — the slide canvas carries a
+// data-slide-actions blob that the runtime parses once per slide. We still
+// emit data-el-id so the runtime (and other code: terminal, etc.) can find
+// the element to apply effects to.
 func animAttrs(el model.Element) string {
-	var s strings.Builder
-	fmt.Fprintf(&s, ` data-el-id="%s"`, html.EscapeString(el.ID))
-	actions := model.NormalizeActions(el)
-	if len(actions) == 0 {
-		return s.String()
-	}
-	if b, err := json.Marshal(actions); err == nil {
-		fmt.Fprintf(&s, ` data-actions="%s"`, html.EscapeString(string(b)))
-	}
-	// Legacy data-anim-* attrs: derived from the first canned-type action so
-	// the existing viewer runtime (which reads data-anim-trigger / -type /
-	// -duration / -delay / -direction / -loop) keeps working. Property-delta
-	// actions don't fit this shape and are left for the new runtime.
-	first := actions[0]
-	if first.To != nil {
-		return s.String()
-	}
-	trigger := first.Trigger
-	if trigger != "auto" && trigger != "click" {
-		return s.String()
-	}
-	if first.Type == "wait" {
-		// "wait" is a no-op pause handled by the modern data-actions runtime.
-		// The legacy single-animation path has no equivalent and would emit a
-		// nonexistent CSS class — skip it.
-		return s.String()
-	}
-	animType := first.Type
-	if animType == "" {
-		animType = "fade-in"
-	}
-	dur := first.Duration
-	if dur <= 0 {
-		dur = 500
-	}
-	fmt.Fprintf(&s, ` data-anim-trigger="%s" data-anim-type="%s" data-anim-duration="%d" data-anim-delay="%d"`,
-		html.EscapeString(trigger), html.EscapeString(animType), dur, first.Delay)
-	if first.Direction != "" {
-		fmt.Fprintf(&s, ` data-anim-direction="%s"`, html.EscapeString(first.Direction))
-	}
-	if first.Loop {
-		s.WriteString(` data-anim-loop="1"`)
-	}
-	return s.String()
+	return ` data-el-id="` + html.EscapeString(el.ID) + `"`
 }
 
 func elementStyle(el model.Element) string {
@@ -247,6 +226,12 @@ func elementStyle(el model.Element) string {
 		s.WriteString("text-align:right;align-items:flex-end;")
 	default:
 		s.WriteString("text-align:left;align-items:flex-start;")
+	}
+	// Padding emitted before CustomCSS so customCSS can still override on a
+	// case-by-case basis. box-sizing:border-box is already set above, so
+	// padding shrinks the inner content area without growing the box.
+	if p := el.Padding; p != nil && (p.Top|p.Right|p.Bottom|p.Left) != 0 {
+		fmt.Fprintf(&s, "padding:%dpx %dpx %dpx %dpx;", p.Top, p.Right, p.Bottom, p.Left)
 	}
 	if css := sanitizeCustomCSS(el.CustomCSS); css != "" {
 		s.WriteString(css)
@@ -316,6 +301,10 @@ func renderImage(b *strings.Builder, el model.Element, style string, c model.Ima
 	if fit == "" {
 		fit = "contain"
 	}
+	// Shape prefix (border-radius for ellipse) goes BEFORE elementStyle's
+	// output so user-authored CustomCSS (which is appended inside style) still
+	// wins per-property if they want to override.
+	style = imageShapePrefix(c.Shape) + style
 	fmt.Fprintf(b, `<div class="el el-image"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
 		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), html.EscapeString(fit))
 }
@@ -328,8 +317,18 @@ func renderGIF(b *strings.Builder, el model.Element, style string, c model.GIFCo
 	if fit == "" {
 		fit = "contain"
 	}
+	style = imageShapePrefix(c.Shape) + style
 	fmt.Fprintf(b, `<div class="el el-gif"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
 		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), html.EscapeString(fit))
+}
+
+// imageShapePrefix returns the inline-style fragment that clips an image
+// element to the requested shape. Returned string ends with `;` (or is empty).
+func imageShapePrefix(shape string) string {
+	if shape == "ellipse" {
+		return "border-radius:50%;"
+	}
+	return ""
 }
 
 func renderVideo(b *strings.Builder, el model.Element, style string, c model.VideoContent) {
@@ -365,7 +364,9 @@ func renderAudio(b *strings.Builder, el model.Element, style string, c model.Aud
 	var attrs strings.Builder
 	// Audio without controls and without autoplay would be invisible & silent;
 	// default the rendered tag to controls=on if neither is set.
-	showControls := c.Controls || (!c.Autoplay && !c.Loop)
+	// When Hidden is set, the author intends the audio to be driven by actions,
+	// so don't force controls on.
+	showControls := c.Controls || (!c.Autoplay && !c.Loop && !c.Hidden)
 	if showControls {
 		attrs.WriteString(" controls")
 	}
@@ -378,8 +379,12 @@ func renderAudio(b *strings.Builder, el model.Element, style string, c model.Aud
 	if c.Muted || c.Autoplay {
 		attrs.WriteString(" muted")
 	}
+	wrapStyle := style
+	if c.Hidden {
+		wrapStyle += "display:none;"
+	}
 	fmt.Fprintf(b, `<div class="el el-audio"%s style="%s"><audio src="%s"%s style="width:100%%;height:100%%;display:block"></audio></div>`,
-		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), attrs.String())
+		animAttrs(el), wrapStyle, html.EscapeString(assetURL(c.Src)), attrs.String())
 }
 
 // shapePolygons maps a shape name to a viewBox="0 0 100 100" polygon points string.
@@ -406,28 +411,66 @@ const heartPath = "M50,90 C50,90 10,60 10,35 C10,18 22,8 35,8 C42,8 47,12 50,18 
 
 func renderShape(b *strings.Builder, el model.Element, style string, c model.ShapeContent) {
 	fmt.Fprintf(b, `<div class="el el-shape"%s style="%s">`, animAttrs(el), style)
-	fill := html.EscapeString(orDef(c.Fill, "#cccccc"))
 	stroke := html.EscapeString(orDef(c.Stroke, "none"))
+	// fillAttr is the SVG `fill="..."` value: an image-pattern reference when
+	// c.Image is set, otherwise the solid Fill color. defs is the <defs>
+	// fragment that defines that pattern (empty when there is no image).
+	fillAttr, defs := shapeFillAttr(el.ID, c)
+	// Heart and polygons use viewBox="0 0 100 100"; ellipse and rect use the
+	// element's own pixel dimensions. The pattern uses objectBoundingBox so
+	// it works in either coordinate system without changes.
 	switch c.Shape {
 	case "ellipse":
-		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><ellipse cx="50%%" cy="50%%" rx="50%%" ry="50%%" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-			fill, stroke, c.StrokeWidth)
+		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none">%s<ellipse cx="50%%" cy="50%%" rx="50%%" ry="50%%" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+			defs, fillAttr, stroke, c.StrokeWidth)
 	case "line":
+		// Lines have no fill area, so the image (if any) is ignored.
 		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><line x1="0" y1="50%%" x2="100%%" y2="50%%" stroke="%s" stroke-width="%d"/></svg>`,
 			html.EscapeString(orDef(c.Stroke, "#000")), orInt(c.StrokeWidth, 2))
 	case "heart":
-		fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="%s" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-			heartPath, fill, stroke, c.StrokeWidth)
+		fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 100 100" preserveAspectRatio="none">%s<path d="%s" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+			defs, heartPath, fillAttr, stroke, c.StrokeWidth)
 	default:
 		if pts, ok := shapePolygons[c.Shape]; ok {
-			fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 100 100" preserveAspectRatio="none"><polygon points="%s" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-				pts, fill, stroke, c.StrokeWidth)
+			fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 100 100" preserveAspectRatio="none">%s<polygon points="%s" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+				defs, pts, fillAttr, stroke, c.StrokeWidth)
 		} else {
-			fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><rect x="0" y="0" width="100%%" height="100%%" rx="%d" ry="%d" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-				c.Radius, c.Radius, fill, stroke, c.StrokeWidth)
+			fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none">%s<rect x="0" y="0" width="100%%" height="100%%" rx="%d" ry="%d" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
+				defs, c.Radius, c.Radius, fillAttr, stroke, c.StrokeWidth)
 		}
 	}
 	b.WriteString(`</div>`)
+}
+
+// shapeFillAttr returns (fillAttr, defs) for a shape:
+//   - if c.Image is non-empty, fillAttr is `url(#pat-<elID>)` and defs is a
+//     <defs> block with a <pattern> wrapping an <image>. patternUnits is
+//     objectBoundingBox so the pattern fills the bounding box of whatever
+//     element it's applied to (works for both pixel and viewBox-relative
+//     shapes without per-shape sizing math).
+//   - otherwise fillAttr is the escaped solid fill color and defs is empty.
+//
+// The image's preserveAspectRatio mirrors the ImageContent fit semantics:
+// "contain" → xMidYMid meet (letterboxed); anything else (default "cover")
+// → xMidYMid slice (cropped). This matches what authors expect when they
+// pick a Fit on the inspector.
+func shapeFillAttr(elID string, c model.ShapeContent) (string, string) {
+	if c.Image == "" {
+		return html.EscapeString(orDef(c.Fill, "#cccccc")), ""
+	}
+	// Suffix with a process-wide counter so two shapes can't collide on the
+	// pattern ID even when they share an element ID across slides in the
+	// print document.
+	patID := fmt.Sprintf("pat-%s-%d", html.EscapeString(elID), shapePatternSeq.Add(1))
+	preserve := "xMidYMid slice"
+	if c.ImageFit == "contain" {
+		preserve = "xMidYMid meet"
+	}
+	defs := fmt.Sprintf(
+		`<defs><pattern id="%s" patternUnits="objectBoundingBox" patternContentUnits="objectBoundingBox" width="1" height="1"><image href="%s" x="0" y="0" width="1" height="1" preserveAspectRatio="%s"/></pattern></defs>`,
+		patID, html.EscapeString(assetURL(c.Image)), preserve,
+	)
+	return "url(#" + patID + ")", defs
 }
 
 func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string, c model.CodeContent) {

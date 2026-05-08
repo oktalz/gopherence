@@ -9,6 +9,7 @@
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
+<script src="/static/keybindings.js"></script>
 </head>
 <body>
 <div class="app">
@@ -20,6 +21,8 @@
     <button id="btn-redo" title="Redo (Ctrl+Shift+Z)">↷</button>
     <button id="btn-assets" title="Assets browser">📁 Assets</button>
     <button id="btn-theme" title="Toggle light/dark">◐</button>
+    <button id="btn-keybindings" title="Toggle keybindings panel">Keys</button>
+    <button id="btn-deck" title="Toggle deck settings panel">Deck</button>
     <div id="presence-strip" class="presence-strip" title="Other editors online"></div>
     <span id="dirty" class="dirty clean">✓ saved</span>
     <button id="btn-save">Save</button>
@@ -73,6 +76,7 @@
           <input type="checkbox" id="btn-end-state" style="margin:0">
           End state
         </label>
+        <button id="btn-actions" title="Toggle actions panel">Actions</button>
         <button id="btn-play" title="Preview slide actions">▶ Play</button>
         <button id="btn-stop" title="Stop preview" style="display:none">■ Stop</button>
       </div>
@@ -85,6 +89,50 @@
 
 <div id="inspector" class="inspector">
   <div class="empty-msg">No slide selected.</div>
+</div>
+
+<!-- Floating slide-actions panel. Hidden by default; toggled by #btn-actions
+     in the toolbar. Body markup is written by renderActionsPanel() in
+     editor.js; drag/resize/close wiring is in wireActionsPanelChrome(). -->
+<div id="actions-panel" class="actions-panel" hidden>
+  <div class="actions-panel-head" data-drag-handle>
+    <span class="actions-panel-title">Slide actions</span>
+    <span class="actions-panel-count" id="actions-panel-count"></span>
+    <span style="flex:1"></span>
+    <button class="actions-panel-close" id="actions-panel-close" title="Close" type="button">×</button>
+  </div>
+  <div class="actions-panel-body" id="actions-panel-body">
+    <div class="empty-msg">No slide selected.</div>
+  </div>
+  <div class="actions-panel-resize" data-resize-handle></div>
+</div>
+
+<!-- Floating keybindings panel. Same chrome as #actions-panel (drag header,
+     resize grip, close X, geometry persisted to localStorage). Body is
+     written by renderKeybindingsPanel() in editor.js. The bindings
+     themselves persist under `slides.keybindings` and are shared with the
+     viewer (same origin, same key). -->
+<div id="keybindings-panel" class="actions-panel" hidden>
+  <div class="actions-panel-head" data-drag-handle>
+    <span class="actions-panel-title">Keybindings</span>
+    <span style="flex:1"></span>
+    <button class="actions-panel-close" id="keybindings-panel-close" title="Close" type="button">×</button>
+  </div>
+  <div class="actions-panel-body" id="keybindings-panel-body"></div>
+  <div class="actions-panel-resize" data-resize-handle></div>
+</div>
+
+<!-- Floating deck-settings panel. Same chrome as the others. Body holds
+     the author/theme/canvas/transition controls that used to live in the
+     slide inspector under "Deck". -->
+<div id="deck-panel" class="actions-panel" hidden>
+  <div class="actions-panel-head" data-drag-handle>
+    <span class="actions-panel-title">Deck settings</span>
+    <span style="flex:1"></span>
+    <button class="actions-panel-close" id="deck-panel-close" title="Close" type="button">×</button>
+  </div>
+  <div class="actions-panel-body" id="deck-panel-body"></div>
+  <div class="actions-panel-resize" data-resize-handle></div>
 </div>
 
 <datalist id="font-options">

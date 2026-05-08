@@ -45,6 +45,11 @@ type Theme struct {
 	FontSize   string `json:"fontSize,omitempty"`
 	Color      string `json:"color,omitempty"`
 	CodeTheme  string `json:"codeTheme,omitempty"`
+	// CustomCSS is a freeform CSS declaration list applied to every slide's
+	// canvas root after the structured background fields. Useful for
+	// background-image gradients and other escape-hatch styling. A per-slide
+	// CustomCSS is appended afterwards and overrides this.
+	CustomCSS string `json:"customCSS,omitempty"`
 }
 
 // DefaultThemeFontSize is the deck-wide default applied to text/url elements
@@ -70,7 +75,16 @@ type Slide struct {
 	ID         string      `json:"id"`
 	Title      string      `json:"title,omitempty"`
 	Background *Background `json:"background,omitempty"`
+	// CustomCSS is a freeform CSS declaration list appended to this slide's
+	// canvas root style after the structured background fields and the deck
+	// Theme.CustomCSS. Use this for things the structured fields can't
+	// express, e.g. `background-image: radial-gradient(...);`.
+	CustomCSS  string      `json:"customCSS,omitempty"`
 	Elements   []Element   `json:"elements"`
+	// Actions is the slide-level animation timeline. Each entry targets one
+	// element by ID via SlideAction.Target. Trigger="init" entries are applied
+	// instantly to the target's base state before the playable timeline runs.
+	Actions    []SlideAction `json:"actions,omitempty"`
 	Notes      string      `json:"notes,omitempty"`
 	Transition *Transition `json:"transition,omitempty"`
 	// Hidden: when true, the slide is excluded from the viewer and print
@@ -103,22 +117,22 @@ type Element struct {
 	Z            int             `json:"z"`
 	Opacity      *float64        `json:"opacity,omitempty"`
 	GroupID      string          `json:"groupId,omitempty"`
-	LockRatio    bool            `json:"lockRatio,omitempty"`    // when true, user resize preserves w/h ratio. Actions/init actions still set sizes freely.
-	LockPosition bool            `json:"lockPosition,omitempty"` // when true, user drag/arrow-nudge can't move the element. Actions/init actions still write position freely.
-	Animation    *Animation      `json:"animation,omitempty"`    // legacy; preserved for read-compat
-	Actions      []Action        `json:"actions,omitempty"`
-	InitActions  []ActionTo      `json:"initActions,omitempty"` // applied at load time as instant property writes; logically part of the element's base state
+	LockRatio    bool            `json:"lockRatio,omitempty"`    // when true, user resize preserves w/h ratio. Slide actions still set sizes freely.
+	LockPosition bool            `json:"lockPosition,omitempty"` // when true, user drag/arrow-nudge can't move the element. Slide actions still write position freely.
+	Padding      *Padding        `json:"padding,omitempty"`      // inner padding on the element box; rendered with box-sizing:border-box so it eats into the visible content area without changing position/size
 	CustomCSS    string          `json:"customCSS,omitempty"`
 	Content      json.RawMessage `json:"content"`
 }
 
-type Animation struct {
-	Trigger   string `json:"trigger"`             // "auto" | "click"
-	Type      string `json:"type"`                // "fade-in" | "fly-in" | "zoom-in" | "wipe" | "spin"
-	Duration  int    `json:"duration,omitempty"`  // ms; default 500
-	Delay     int    `json:"delay,omitempty"`     // ms; default 0
-	Direction string `json:"direction,omitempty"` // "left" | "right" | "up" | "down" (fly-in, wipe)
-	Loop      bool   `json:"loop,omitempty"`      // true = infinite (spin)
+// Padding is the per-side inner padding (in canvas px) applied to an element's
+// outer box. All fields default to 0 when nil/zero. The struct is a pointer on
+// Element so omitting it round-trips as no field at all rather than four
+// explicit zeros — keeps existing slide JSON noise-free.
+type Padding struct {
+	Top    int `json:"top,omitempty"`
+	Right  int `json:"right,omitempty"`
+	Bottom int `json:"bottom,omitempty"`
+	Left   int `json:"left,omitempty"`
 }
 
 type Position struct {
@@ -165,14 +179,20 @@ type TextContent struct {
 type ImageContent struct {
 	Src string `json:"src"`
 	Fit string `json:"fit,omitempty"`
+	// Shape clips the rendered image to a non-rectangular outline.
+	// "" / "rect" leave the image as a rectangle; "ellipse" clips to a
+	// circle/ellipse via border-radius:50% on the wrapper. Mirrors the
+	// container's Shape field for consistency.
+	Shape string `json:"shape,omitempty"`
 }
 
 // GIFContent is identical to an image but the editor surfaces it as a
 // distinct element type so animated GIF/PNG/WEBP files are easy to find
 // in the toolbar. Renders the same <img> tag as ImageContent.
 type GIFContent struct {
-	Src string `json:"src"`
-	Fit string `json:"fit,omitempty"`
+	Src   string `json:"src"`
+	Fit   string `json:"fit,omitempty"`
+	Shape string `json:"shape,omitempty"` // see ImageContent.Shape
 }
 
 type VideoContent struct {
@@ -191,6 +211,9 @@ type AudioContent struct {
 	Autoplay bool   `json:"autoplay,omitempty"`
 	Loop     bool   `json:"loop,omitempty"`
 	Muted    bool   `json:"muted,omitempty"`
+	// Hidden keeps the element in the DOM (so slide actions can play/pause/seek it)
+	// but invisible in the viewer.
+	Hidden bool `json:"hidden,omitempty"`
 }
 
 type ShapeContent struct {
@@ -199,6 +222,11 @@ type ShapeContent struct {
 	Stroke      string `json:"stroke,omitempty"`
 	StrokeWidth int    `json:"strokeWidth,omitempty"`
 	Radius      int    `json:"radius,omitempty"`
+	// Image, when non-empty, fills the shape with an SVG <pattern> sourced
+	// from this asset path or URL instead of the solid Fill color. Stroke is
+	// still drawn on top. Ignored for shape="line" (no fill area).
+	Image    string `json:"image,omitempty"`
+	ImageFit string `json:"imageFit,omitempty"` // "" / "cover" / "contain" — defaults to cover
 }
 
 type CodeContent struct {

@@ -472,6 +472,8 @@ html, body {
 
 .presenter-scaler .slide-canvas {
   position: relative;
+  /* See viewer.css .slide-canvas — same stacking-context fix for negative-z. */
+  isolation: isolate;
   overflow: hidden;
   background: #fff;
   width: 100%;
