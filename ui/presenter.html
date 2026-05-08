@@ -16,6 +16,7 @@
 <script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
 <script src="/static/markdown.js"></script>
+<script src="/static/shared-sse.js"></script>
 <script src="/static/action-runtime.js"></script>
 </head>
 <body>
@@ -435,40 +436,36 @@ function updateNavButtons() {
 }
 
 // ─── Live sync (SSE) ──────────────────────────────────────────────────────
-let slideEventSource = null;
+let slideUnsub = null;
 function ensureSlideEvents() {
-  if (slideEventSource) return;
-  try {
-    slideEventSource = new EventSource('/api/slide/events');
-    slideEventSource.addEventListener('goto', e => {
-      let payload = null;
-      try { payload = JSON.parse(e.data); } catch { return; }
-      if (!payload || typeof payload.index !== 'number') return;
-      if (payload.ts && payload.ts <= lastRemoteTs) return;
-      lastRemoteTs = payload.ts || 0;
-      const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
-      const targetStep  = payload.step || 0;
-      const becameBlank = !!payload.blank;
-      blank = becameBlank;
-      if (targetSlide !== cur) {
-        cur = targetSlide;
-        stepIndex = targetStep;
-        renderCurrent();
-      } else {
-        stepIndex = targetStep;
-        applyPresenterStep(stepIndex);
-        updateStepChip();
-        updateNavButtons();
-      }
-    });
-    slideEventSource.onerror = () => {};
-  } catch {}
+  if (slideUnsub) return;
+  slideUnsub = SharedSSE.subscribe('slide', 'goto', e => {
+    let payload = null;
+    try { payload = JSON.parse(e.data); } catch { return; }
+    if (!payload || typeof payload.index !== 'number') return;
+    if (payload.ts && payload.ts <= lastRemoteTs) return;
+    lastRemoteTs = payload.ts || 0;
+    const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
+    const targetStep  = payload.step || 0;
+    const becameBlank = !!payload.blank;
+    blank = becameBlank;
+    if (targetSlide !== cur) {
+      cur = targetSlide;
+      stepIndex = targetStep;
+      renderCurrent();
+    } else {
+      stepIndex = targetStep;
+      applyPresenterStep(stepIndex);
+      updateStepChip();
+      updateNavButtons();
+    }
+  });
 }
 
 function closeSlideEvents() {
-  if (!slideEventSource) return;
-  try { slideEventSource.close(); } catch {}
-  slideEventSource = null;
+  if (!slideUnsub) return;
+  try { slideUnsub(); } catch {}
+  slideUnsub = null;
 }
 
 // ─── Driving the deck ─────────────────────────────────────────────────────

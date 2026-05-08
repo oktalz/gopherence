@@ -14,6 +14,7 @@
 <script src="/static/qrcode/qrcode.min.js"></script>
 <script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
+<script src="/static/shared-sse.js"></script>
 <script src="/static/action-runtime.js"></script>
 <style>
   .slide-num {
@@ -370,21 +371,18 @@ async function replayTerminalOutput(box, opts) {
 // authed tab) creates/updates/deletes/reorders a slide, refetch the deck
 // and re-render the current slide. Coalesce bursts so a multi-event
 // commit (e.g. delete + putDeck) only triggers one refresh.
-let deckEventSource = null;
+let deckSubscribed = false;
 let deckRefreshTimer = null;
 function ensureDeckEvents() {
-  if (deckEventSource) return;
-  try {
-    deckEventSource = new EventSource('/api/deck/events');
-    deckEventSource.addEventListener('deck', () => {
-      if (deckRefreshTimer) return;
-      deckRefreshTimer = setTimeout(() => {
-        deckRefreshTimer = null;
-        refreshDeckFromRemote();
-      }, 150);
-    });
-    deckEventSource.onerror = () => { /* browser auto-reconnects */ };
-  } catch {}
+  if (deckSubscribed) return;
+  deckSubscribed = true;
+  SharedSSE.subscribe('deck', 'deck', () => {
+    if (deckRefreshTimer) return;
+    deckRefreshTimer = setTimeout(() => {
+      deckRefreshTimer = null;
+      refreshDeckFromRemote();
+    }, 150);
+  });
 }
 
 async function refreshDeckFromRemote() {
@@ -413,32 +411,28 @@ async function refreshDeckFromRemote() {
 // Subscribe once to the server's slide-navigation SSE stream. When another
 // presenter moves to a slide or step, follow them — but suppress the echo so
 // we don't re-broadcast our own remote-driven move.
-let slideEventSource = null;
+let slideSubscribed = false;
 function ensureSlideEvents() {
-  if (slideEventSource) return;
-  try {
-    slideEventSource = new EventSource('/api/slide/events');
-    slideEventSource.addEventListener('goto', e => {
-      let payload = null;
-      try { payload = JSON.parse(e.data); } catch { return; }
-      if (!payload || typeof payload.index !== 'number') return;
-      if (payload.ts && payload.ts <= lastRemoteTs) return;
-      lastRemoteTs = payload.ts || 0;
-      document.body.classList.toggle('is-blank', !!payload.blank);
-      const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
-      const targetStep  = payload.step || 0;
-      applyingRemoteGoto = true;
-      if (targetSlide !== cur) {
-        cur = targetSlide;
-        showCurrent({ targetStep }).finally(() => { applyingRemoteGoto = false; });
-      } else {
-        // Same slide — advance or retreat steps without a slide transition.
-        applyRemoteStep(targetStep);
-        applyingRemoteGoto = false;
-      }
-    });
-    slideEventSource.onerror = () => { /* browser auto-reconnects */ };
-  } catch {}
+  if (slideSubscribed) return;
+  slideSubscribed = true;
+  SharedSSE.subscribe('slide', 'goto', e => {
+    let payload = null;
+    try { payload = JSON.parse(e.data); } catch { return; }
+    if (!payload || typeof payload.index !== 'number') return;
+    if (payload.ts && payload.ts <= lastRemoteTs) return;
+    lastRemoteTs = payload.ts || 0;
+    document.body.classList.toggle('is-blank', !!payload.blank);
+    const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
+    const targetStep  = payload.step || 0;
+    applyingRemoteGoto = true;
+    if (targetSlide !== cur) {
+      cur = targetSlide;
+      showCurrent({ targetStep }).finally(() => { applyingRemoteGoto = false; });
+    } else {
+      applyRemoteStep(targetStep);
+      applyingRemoteGoto = false;
+    }
+  });
 }
 
 async function applyRemoteStep(targetStep) {
@@ -467,26 +461,21 @@ async function broadcastGoto(index, step) {
 
 // Subscribe once to the server's terminal-event SSE stream. On each event,
 // find any matching terminal currently on screen and refresh its output.
-let terminalEventSource = null;
+let terminalSubscribed = false;
 function ensureTerminalEvents() {
-  if (terminalEventSource) return;
-  try {
-    terminalEventSource = new EventSource('/api/terminal/events');
-    terminalEventSource.addEventListener('run', e => {
-      let payload = null;
-      try { payload = JSON.parse(e.data); } catch { return; }
-      if (!payload || !payload.slideId || !payload.elId) return;
-      const sel = '.slide-canvas[data-slide-id="' + CSS.escape(payload.slideId) +
-                  '"] .el-terminal-box[data-el-id="' + CSS.escape(payload.elId) + '"]';
-      activeScaler.querySelectorAll(sel).forEach(box => {
-        const showExit = box.dataset.showExit === '1';
-        replayTerminalOutput(box, { showExit });
-      });
+  if (terminalSubscribed) return;
+  terminalSubscribed = true;
+  SharedSSE.subscribe('terminal', 'run', e => {
+    let payload = null;
+    try { payload = JSON.parse(e.data); } catch { return; }
+    if (!payload || !payload.slideId || !payload.elId) return;
+    const sel = '.slide-canvas[data-slide-id="' + CSS.escape(payload.slideId) +
+                '"] .el-terminal-box[data-el-id="' + CSS.escape(payload.elId) + '"]';
+    activeScaler.querySelectorAll(sel).forEach(box => {
+      const showExit = box.dataset.showExit === '1';
+      replayTerminalOutput(box, { showExit });
     });
-    terminalEventSource.onerror = () => {
-      // Browser auto-reconnects; nothing to do here.
-    };
-  } catch {}
+  });
 }
 
 // Editable code: <pre> is shown by default with full Prism highlighting. When

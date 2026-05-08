@@ -709,7 +709,7 @@ const api = {
 const presence = {
   me: null,                       // { sessionId, username, color }
   users: new Map(),               // sessionId -> { sessionId, username, color, slideId, selection[], lastSeen }
-  source: null,                   // EventSource for /api/presence/events
+  source: null,                   // SharedSSE unsubscribe fn for presence
   hbTimer: null,                  // debounced heartbeat scheduler
   hbInterval: null,               // periodic-keepalive interval id
 };
@@ -785,13 +785,12 @@ async function ensurePresence() {
     return;
   }
 
-  // Subscribe to the fan-out stream. Note this uses the cookie auth path;
-  // EventSource can't set Authorization headers, but slides_token cookie is
-  // set at login so it rides along with the request automatically. In
-  // no-admin mode we tack the chosen display name onto the URL since SSE
-  // can't carry custom headers and the server has no other way to learn it.
-  presence.source = new EventSource(NoAdmin.urlWithName('/api/presence/events'));
-  presence.source.addEventListener('presence', e => {
+  // Subscribe to the fan-out stream via the shared SSE multiplexer so all
+  // same-origin tabs share one underlying connection. The leader builds the
+  // URL via NoAdmin.urlWithName at the moment it opens the EventSource, so
+  // username carries through. Cookie auth rides along automatically; in
+  // no-admin mode the leader's chosen display name is what the server sees.
+  presence.source = SharedSSE.subscribe('presence', 'presence', e => {
     let ev = null;
     try { ev = JSON.parse(e.data); } catch { return; }
     if (!ev || !ev.state || !ev.state.sessionId) return;
@@ -803,7 +802,6 @@ async function ensurePresence() {
     }
     renderPresence();
   });
-  presence.source.onerror = () => { /* browser auto-reconnects */ };
 
   // Send an initial heartbeat so others see us right away, then keep
   // re-sending every 5s as a keepalive (server TTL is 10s).
@@ -979,32 +977,29 @@ function renderPresenceRailDots() {
 // Echoes of our own writes (matching SLIDES_ORIGIN) are dropped; everything
 // else triggers a coalesced refresh so a multi-event commit (delete + putDeck)
 // only repaints once.
-let deckEventSource = null;
+let deckSubscribed = false;
 let deckRefreshTimer = null;
 let pendingRemote = { rail: false, currentID: null };
 function ensureDeckEvents() {
-  if (deckEventSource) return;
-  try {
-    deckEventSource = new EventSource('/api/deck/events');
-    deckEventSource.addEventListener('deck', e => {
-      let payload = null;
-      try { payload = JSON.parse(e.data); } catch { return; }
-      if (!payload || payload.origin === SLIDES_ORIGIN) return;
-      pendingRemote.rail = true;
-      // If the slide currently being edited changed remotely, mark it for
-      // reload. Skip if the local copy is dirty — we'd rather keep the user's
-      // unsaved edits than clobber them with the remote version.
-      if (payload.slideId && state.currentID && payload.slideId === state.currentID) {
-        pendingRemote.currentID = state.currentID;
-      }
-      if (deckRefreshTimer) return;
-      deckRefreshTimer = setTimeout(() => {
-        deckRefreshTimer = null;
-        applyRemoteDeckChange();
-      }, 200);
-    });
-    deckEventSource.onerror = () => { /* browser auto-reconnects */ };
-  } catch {}
+  if (deckSubscribed) return;
+  deckSubscribed = true;
+  SharedSSE.subscribe('deck', 'deck', e => {
+    let payload = null;
+    try { payload = JSON.parse(e.data); } catch { return; }
+    if (!payload || payload.origin === SLIDES_ORIGIN) return;
+    pendingRemote.rail = true;
+    // If the slide currently being edited changed remotely, mark it for
+    // reload. Skip if the local copy is dirty — we'd rather keep the user's
+    // unsaved edits than clobber them with the remote version.
+    if (payload.slideId && state.currentID && payload.slideId === state.currentID) {
+      pendingRemote.currentID = state.currentID;
+    }
+    if (deckRefreshTimer) return;
+    deckRefreshTimer = setTimeout(() => {
+      deckRefreshTimer = null;
+      applyRemoteDeckChange();
+    }, 200);
+  });
 }
 
 async function applyRemoteDeckChange() {
