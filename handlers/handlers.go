@@ -764,6 +764,22 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	}
 	page = strings.ReplaceAll(page, "<!--PRISM_THEME-->", htmlEscape(prismTheme))
 	page = strings.ReplaceAll(page, "<!--FIT-->", fit)
+	outsideColor := strings.TrimSpace(deck.Theme.OutsideColor)
+	if outsideColor == "" {
+		outsideColor = "#555"
+	}
+	page = strings.ReplaceAll(page, "<!--OUTSIDE_COLOR-->", htmlEscape(outsideColor))
+	// Outside custom CSS is rendered into the body's style="" attribute,
+	// so we sanitize the same way render.sanitizeCustomCSS does (strip the
+	// attribute-escape chars and guarantee a trailing `;`) before escaping.
+	outsideCSS := strings.TrimSpace(deck.Theme.OutsideCustomCSS)
+	if outsideCSS != "" {
+		outsideCSS = strings.NewReplacer(`"`, "", `<`, "", `>`, "").Replace(outsideCSS)
+		if !strings.HasSuffix(outsideCSS, ";") {
+			outsideCSS += ";"
+		}
+	}
+	page = strings.ReplaceAll(page, "<!--OUTSIDE_CUSTOM_CSS-->", htmlEscape(outsideCSS))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, page)
 }

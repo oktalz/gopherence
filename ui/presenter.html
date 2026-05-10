@@ -7,9 +7,11 @@
 <link rel="stylesheet" href="/static/animations.css">
 <link rel="stylesheet" href="/static/presenter.css">
 <link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
+<link rel="stylesheet" href="/static/prism/slides-overrides.css">
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
+<script src="/static/prism/scoped-loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
 <script src="/static/qrcode/qrcode.min.js"></script>
@@ -325,6 +327,7 @@ async function renderCurrent() {
 
   scaler.innerHTML = html;
   if (window.Prism) Prism.highlightAllUnder(scaler);
+  if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(scaler);
   wireMermaids(scaler);
   wireQRCodes(scaler);
   wireCharts(scaler);
@@ -369,6 +372,7 @@ async function renderNextThumb() {
     const html = await fetch('/api/slide/render?id=' + encodeURIComponent(id)).then(r => r.text());
     nextThumbInner.innerHTML = html;
     if (window.Prism) Prism.highlightAllUnder(nextThumbInner);
+    if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(nextThumbInner);
     wireMermaids(nextThumbInner);
     wireQRCodes(nextThumbInner);
     wireCharts(nextThumbInner);

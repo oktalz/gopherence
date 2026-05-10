@@ -473,6 +473,24 @@ func shapeFillAttr(elID string, c model.ShapeContent) (string, string) {
 	return "url(#" + patID + ")", defs
 }
 
+// sanitizeThemeName trims a theme name to characters that are safe in a CSS
+// class and a static-asset filename ([a-zA-Z0-9_-]). Anything else is dropped.
+// The resulting class is matched both server-side (HTML) and client-side
+// (scoped-loader's regex), so they must agree on the allowed character set.
+func sanitizeThemeName(s string) string {
+	var out strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z',
+			r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9',
+			r == '-', r == '_':
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
 func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string, c model.CodeContent) {
 	lang := c.Language
 	if lang == "" {
@@ -527,6 +545,21 @@ func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string
 	// Add structural inline styles to prevent Prism CSS from overriding and causing scrollbars
 	preStyle.WriteString("margin:0;width:100%;height:100%;padding:16px;box-sizing:border-box;overflow:auto;")
 
+	// Horizontal alignment: Prism stylesheets set `text-align:left` on
+	// `pre[class*="language-"]`, which beats inheritance from the parent
+	// element style. Re-assert text-align on the pre so align.h center/right
+	// actually shows up. Vertical centering is intentionally not applied —
+	// the pre fills 100% height, so v-align of a single child block has no
+	// visual effect (and doing so would require shrink-wrapping the pre).
+	switch el.Align.H {
+	case "center":
+		preStyle.WriteString("text-align:center;")
+	case "right":
+		preStyle.WriteString("text-align:right;")
+	default:
+		preStyle.WriteString("text-align:left;")
+	}
+
 	dynAttr := ""
 	if c.Dynamic {
 		dynAttr = ` data-dynamic="1"`
@@ -535,9 +568,16 @@ func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string
 	if c.Editable {
 		editAttr = ` data-editable="1"`
 	}
+	// Per-element theme override: only emit the scope class when it actually
+	// differs from the deck-wide theme, so a deck whose default is "okaidia"
+	// doesn't load a redundant scoped copy of the same stylesheet.
+	classAttr := "el el-code"
+	if c.Theme != "" && c.Theme != d.Theme.CodeTheme {
+		classAttr += " code-theme-" + sanitizeThemeName(c.Theme)
+	}
 	fmt.Fprintf(b,
-		`<div class="el el-code"%s data-code-name="%s" data-file="%s" data-start-line="%d" data-lines="%d"%s%s style="%s">`,
-		animAttrs(el), html.EscapeString(c.Name), html.EscapeString(c.File), c.StartLine, c.Lines,
+		`<div class="%s"%s data-file="%s" data-start-line="%d" data-lines="%d"%s%s style="%s">`,
+		classAttr, animAttrs(el), html.EscapeString(c.File), c.StartLine, c.Lines,
 		dynAttr, editAttr, style)
 	if c.Editable {
 		// Stack a Prism-highlighted <pre> and a <textarea> in the same spot but
@@ -876,17 +916,22 @@ func renderTerminal(b *strings.Builder, d model.Deck, el model.Element, style st
 	fmt.Fprintf(b,
 		`<div class="el-terminal-box" data-el-id="%s" data-cmd="%s" data-cwd="%s" data-run-h="%s" `+
 			`data-run-font-family="%s" data-run-font-size="%s" `+
-			`data-use-code="%s" data-target-file="%s"%s `+
+			`data-use-code-id="%s" data-target-file="%s" `+
+			`data-command-from-code-id="%s"%s `+
 			`style="width:100%%;height:100%%;box-sizing:border-box;padding:16px;`+
 			`background:%s;color:%s;font-family:%s;font-size:%s;`+
 			`overflow:auto;white-space:pre-wrap;word-break:break-all;position:relative;">`,
 		html.EscapeString(el.ID),
 		html.EscapeString(c.Command), html.EscapeString(c.Cwd), runH,
 		html.EscapeString(c.RunFontFamily), html.EscapeString(c.RunFontSize),
-		html.EscapeString(c.UseCode), html.EscapeString(c.TargetFile), autoAttr,
+		html.EscapeString(c.UseCodeID), html.EscapeString(c.TargetFile),
+		html.EscapeString(c.CommandFromCodeID), autoAttr,
 		html.EscapeString(bg), html.EscapeString(color),
 		html.EscapeString(font), html.EscapeString(fontSize))
-	if !c.HideCommand {
+	// When the command is sourced from a code element, the linked code element
+	// is the source of truth and visually shows the command — suppress the
+	// duplicate prompt line here regardless of HideCommand.
+	if !c.HideCommand && c.CommandFromCodeID == "" {
 		fmt.Fprintf(b,
 			`<div class="el-terminal-prompt" style="opacity:.85;">%s%s</div>`,
 			html.EscapeString(prompt), html.EscapeString(c.Command))

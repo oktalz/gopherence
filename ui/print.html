@@ -4,9 +4,11 @@
 <meta charset="utf-8">
 <title><!--TITLE--></title>
 <link rel="stylesheet" href="/static/prism/<!--PRISM_THEME-->.min.css">
+<link rel="stylesheet" href="/static/prism/slides-overrides.css">
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
+<script src="/static/prism/scoped-loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
 <script src="/static/qrcode/qrcode.min.js"></script>
@@ -29,7 +31,7 @@
   html, body {
     margin: 0;
     padding: 0;
-    background: #555;
+    background: <!--OUTSIDE_COLOR-->;
   }
   /* On screen: show paper-shaped previews. */
   .page {
@@ -137,7 +139,7 @@
   }
 </style>
 </head>
-<body>
+<body style="<!--OUTSIDE_CUSTOM_CSS-->">
 <div class="toolbar">
   <div style="font-size:11px;color:#aaa;line-height:1.4">
     The slide is scaled to fit whatever paper your printer is set to.
@@ -163,6 +165,13 @@
   at native pixel coordinates — no transform math, no DPI assumptions.
 -->
 <!--SLIDES-->
+
+<script>
+// Per-element code themes — load any scoped Prism stylesheets referenced by
+// the rendered slides before letting Prism highlight (the global theme is
+// already loaded; scoped ones override it only on elements that opted in).
+if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(document);
+</script>
 
 <script>
 // Render mermaid diagrams. Done up-front so layout settles before print.

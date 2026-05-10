@@ -6,9 +6,11 @@
 <link rel="stylesheet" href="/static/viewer.css">
 <link rel="stylesheet" href="/static/animations.css">
 <link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
+<link rel="stylesheet" href="/static/prism/slides-overrides.css">
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
+<script src="/static/prism/scoped-loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
 <script src="/static/qrcode/qrcode.min.js"></script>
@@ -303,6 +305,8 @@ async function loadDeck() {
     themeLink.href = '/static/prism/' + codeTheme + '.min.css';
   }
 
+  applyOutsideColor();
+
   if (slideIDs.length === 0) {
     empty.style.display = 'flex';
     counter.textContent = '0 / 0';
@@ -314,12 +318,17 @@ async function loadDeck() {
   } else {
     document.getElementById('controls').style.display = 'none';
   }
+  // An explicit `#N` in the URL means the user (or a deep link) is asking for
+  // a specific slide — honor it instead of snapping to the presenter's
+  // position on refresh. Without this check, refreshing /view#24 would jump
+  // back to slide 1 whenever the presenter hadn't moved off it.
+  const hadExplicitHash = /^#\d+$/.test(location.hash);
   cur = clamp(parseHashIndex(), 0, slideIDs.length - 1);
   fitScale();
   await showCurrent({ instant: true });
 
   // If this viewer isn't the presenter, catch up to wherever the presenter is.
-  if (!canPresent) {
+  if (!canPresent && !hadExplicitHash) {
     try {
       const state = await fetch('/api/slide/current').then(r => r.json());
       if (typeof state.slide === 'number' && state.slide !== cur) {
@@ -329,6 +338,12 @@ async function loadDeck() {
         applyingRemoteGoto = false;
         if (runtime) runtime.stepIndex = state.step || 0;
       }
+      document.body.classList.toggle('is-blank', !!state.blank);
+    } catch {}
+  } else if (!canPresent) {
+    // Still need the blank flag even when we skipped the position catch-up.
+    try {
+      const state = await fetch('/api/slide/current').then(r => r.json());
       document.body.classList.toggle('is-blank', !!state.blank);
     } catch {}
   }
@@ -480,11 +495,49 @@ function ensureDeckEvents() {
   });
 }
 
+// Mirror render/render.go sanitizeCustomCSS: declarations-only, strip the
+// attribute-escape chars, ensure a trailing `;`.
+function sanitizeOutsideCSS(s) {
+  s = String(s || '').trim();
+  if (!s) return '';
+  s = s.replace(/["<>]/g, '');
+  if (!s.endsWith(';')) s += ';';
+  return s;
+}
+
+// Paint the letterbox (area outside the slide canvas) with the deck-configured
+// color and optional custom CSS, falling back to the built-in #111. Keeps the
+// body and stage in sync so transitions and the slide picker overlay sit on
+// the right backdrop. Custom CSS is appended after the color so it can
+// override (e.g. background-image gradient).
+function applyOutsideColor() {
+  const t = (deck && deck.theme) || {};
+  const c = t.outsideColor || '';
+  const css = sanitizeOutsideCSS(t.outsideCustomCSS || '');
+  for (const node of [document.body, stageEl]) {
+    // Wipe any previous outside-style overrides without disturbing other
+    // inline styles set by the rest of the viewer (stage's flex centering,
+    // body's overflow, etc., all live in the stylesheet — nothing else
+    // writes to .style on these nodes).
+    node.style.background = c || '';
+    // Strip any prior custom-css we appended so re-applies don't accumulate.
+    if (node.dataset.outsideCss) {
+      node.style.cssText = node.style.cssText.replace(node.dataset.outsideCss, '');
+      delete node.dataset.outsideCss;
+    }
+    if (css) {
+      node.style.cssText += css;
+      node.dataset.outsideCss = css;
+    }
+  }
+}
+
 async function refreshDeckFromRemote() {
   try {
     const fresh = await fetch('/api/deck').then(r => r.json());
     deck = fresh;
     slideIDs = await fetchVisibleSlideIDs(deck);
+    applyOutsideColor();
     // Re-render of the current slide below will overwrite the title with
     // the slide's, so this just ensures the tab name updates immediately
     // on a deck rename even if the current slide has no title of its own.
@@ -573,6 +626,27 @@ function ensureTerminalEvents() {
   });
 }
 
+// Pick black or white based on perceived luminance of the background color.
+// Accepts any color string the browser's getComputedStyle returns — that's
+// always one of: rgb(r,g,b), rgba(r,g,b,a), or "transparent". For transparent
+// (alpha 0) we fall back to white, since the most common case of an
+// untouched code element is a dark Prism theme where the background actually
+// comes from the <pre>'s own painted CSS rather than computed-style alpha 0.
+// Threshold 0.55 instead of 0.5 to bias slightly toward white text, which
+// reads a bit better on mid-tone backgrounds.
+function contrastColor(bg) {
+  const m = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)/.exec(bg || '');
+  if (!m) return '#fff';
+  const a = m[4] === undefined ? 1 : parseFloat(m[4]);
+  if (a === 0) return '#fff';
+  const r = +m[1] / 255, g = +m[2] / 255, b = +m[3] / 255;
+  // Relative luminance per WCAG, slightly simplified — gamma-correct each
+  // channel then weight by sRGB coefficients.
+  const lin = c => c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  const L = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  return L > 0.55 ? '#000' : '#fff';
+}
+
 // Editable code: <pre> is shown by default with full Prism highlighting. When
 // the user clicks the <pre>, we swap to a <textarea> so they can edit. On blur
 // (or after a typing pause), we re-highlight from the textarea's value and
@@ -585,6 +659,25 @@ function wireEditableCodes(root) {
     if (!pre || !codeEl || !ta || node.dataset.wired) return;
     node.dataset.wired = '1';
 
+    // Copy the rendered <pre>'s background onto the textarea, then pick a
+    // text color that's the high-contrast opposite of that background. The
+    // theme's own foreground often looks washed out as a single solid color
+    // (it's tuned to sit alongside bright token colors, not stand alone), so
+    // black-on-light / white-on-dark reads better in edit mode. Run on init
+    // and again on the next frame to catch scoped themes loaded async after
+    // first paint.
+    const mirrorTextareaFromPre = () => {
+      const cs = window.getComputedStyle(pre);
+      ta.style.background = cs.backgroundColor;
+      const fg = contrastColor(cs.backgroundColor);
+      ta.style.color = fg;
+      ta.style.caretColor = fg;
+    };
+    // Run once after paint and again on the next frame; scoped Prism themes
+    // are loaded asynchronously and the second pass catches that case.
+    mirrorTextareaFromPre();
+    requestAnimationFrame(mirrorTextareaFromPre);
+
     const showPre = () => {
       codeEl.textContent = ta.value;
       if (window.Prism) Prism.highlightElement(codeEl);
@@ -593,12 +686,7 @@ function wireEditableCodes(root) {
     };
     const showTA = () => {
       ta.value = codeEl.textContent;
-      // Mirror the <pre>'s painted background/color (Prism theme or inline
-      // override) onto the textarea so editing doesn't reveal the slide
-      // background behind a transparent textarea.
-      const cs = window.getComputedStyle(pre);
-      ta.style.background = cs.backgroundColor;
-      ta.style.color = cs.color;
+      mirrorTextareaFromPre();
       pre.style.display = 'none';
       ta.style.display = '';
       ta.focus();
@@ -615,11 +703,11 @@ function wireEditableCodes(root) {
   });
 }
 
-// Look up a code element by data-code-name within the currently-rendered slide.
+// Look up a code element by element id within the currently-rendered slide.
 // Returns its current source (textarea value or text content) and metadata.
-function findCodeByName(name) {
-  if (!name) return null;
-  const node = document.querySelector('.el-code[data-code-name="' + CSS.escape(name) + '"]');
+function findCodeByID(id) {
+  if (!id) return null;
+  const node = document.querySelector('.el-code[data-el-id="' + CSS.escape(id) + '"]');
   if (!node) return null;
   const ta = node.querySelector('textarea.el-code-edit');
   const codeEl = node.querySelector('code');
@@ -712,7 +800,8 @@ function wireTerminals(root) {
     box.dataset.wired = '1';
     const cmd = box.dataset.cmd || '';
     const cwd = box.dataset.cwd || '';
-    const useCode = box.dataset.useCode || '';
+    const useCodeID = box.dataset.useCodeId || '';
+    const commandFromCodeID = box.dataset.commandFromCodeId || '';
     const targetFileOverride = box.dataset.targetFile || '';
     const showExit = box.dataset.showExit === '1';
     const slideID = box.closest('.slide-canvas')?.dataset.slideId || '';
@@ -727,15 +816,24 @@ function wireTerminals(root) {
     const runH = box.dataset.runH || 'right';
     const btn = document.createElement('button');
     btn.textContent = '▶ Run';
+    // The button is appended to the outer .el wrapper, whose absolute-position
+    // offsets are measured from its padding edge. To keep the button inside
+    // the element's padding (i.e. over the terminal box), read the wrapper's
+    // computed padding and add it to the offsets.
+    const elWrap = box.parentElement || box;
+    const cs = (elWrap !== box) ? getComputedStyle(elWrap) : null;
+    const padTop   = cs ? (parseFloat(cs.paddingTop)   || 0) : 0;
+    const padLeft  = cs ? (parseFloat(cs.paddingLeft)  || 0) : 0;
+    const padRight = cs ? (parseFloat(cs.paddingRight) || 0) : 0;
     let posCss = '';
-    if (runH === 'left')        posCss = 'left:8px;';
+    if (runH === 'left')        posCss = `left:${8 + padLeft}px;`;
     else if (runH === 'center') posCss = 'left:50%;transform:translateX(-50%);';
-    else                        posCss = 'right:8px;';
-    btn.style.cssText = 'position:absolute;top:8px;z-index:2;' + posCss +
+    else                        posCss = `right:${8 + padRight}px;`;
+    btn.style.cssText = `position:absolute;top:${8 + padTop}px;z-index:2;` + posCss +
       'background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:4px 10px;border-radius:3px;cursor:pointer;opacity:.9;';
     if (box.dataset.runFontFamily) btn.style.fontFamily = box.dataset.runFontFamily;
     if (box.dataset.runFontSize)   btn.style.fontSize   = box.dataset.runFontSize;
-    (box.parentElement || box).appendChild(btn);
+    elWrap.appendChild(btn);
 
     let running = false;
     let abortCtrl = null;
@@ -778,13 +876,13 @@ function wireTerminals(root) {
       out.textContent = '';
       runLines = [];
 
-      // Optional pre-step: splice the current source of a named code element
-      // into a file. Determine target path + line range.
+      // Optional pre-step: splice the current source of a referenced code
+      // element into a file. Determine target path + line range.
       let splicePath = '';
-      if (useCode) {
-        const code = findCodeByName(useCode);
+      if (useCodeID) {
+        const code = findCodeByID(useCodeID);
         if (!code) {
-          writeStatus(`[splice] code element "${useCode}" not found on this slide`, '#ff8888');
+          writeStatus(`[splice] code element "${useCodeID}" not found on this slide`, '#ff8888');
           running = false;
           btn.textContent = '▶ Run';
           return;
@@ -826,7 +924,23 @@ function wireTerminals(root) {
         btn.textContent = '▶ Run';
       };
 
-      abortCtrl = streamRun(cmd, cwd, { slideID, elID }, {
+      // Resolve the command. When commandFromCodeId is set, pull the live
+      // source of the referenced code element instead of using the static
+      // dataset value — lets the audience-editable code drive what runs.
+      let runCmd = cmd;
+      if (commandFromCodeID) {
+        const code = findCodeByID(commandFromCodeID);
+        if (!code) {
+          writeStatus(`[command] code element "${commandFromCodeID}" not found on this slide`, '#ff8888');
+          if (splicePath) await restore(splicePath);
+          running = false;
+          btn.textContent = '▶ Run';
+          return;
+        }
+        runCmd = code.source || '';
+      }
+
+      abortCtrl = streamRun(runCmd, cwd, { slideID, elID }, {
         onLine: (line, stream) => {
           const d = document.createElement('div');
           if (stream === 'stderr') d.style.color = '#ff8888';
@@ -950,6 +1064,7 @@ async function showCurrent(opts = {}) {
   inactiveScaler.innerHTML = '';
   inactiveScaler.appendChild(wrap);
   if (window.Prism) Prism.highlightAllUnder(inactiveScaler);
+  if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(inactiveScaler);
   wireEditableCodes(inactiveScaler);
   wireTerminals(inactiveScaler);
   wireMermaids(inactiveScaler);
@@ -1073,8 +1188,15 @@ function go(delta) {
 document.getElementById('prev').onclick = () => go(-1);
 document.getElementById('next').onclick = () => go(1);
 
-let wheelAcc = 0;
-let lastWheelTime = 0;
+// One slide per wheel "gesture": fire on the first non-trivial event, then
+// lock out further navigation until the wheel goes quiet for ~120ms. This
+// matches discrete mouse-wheel notches naturally; for trackpads and smooth
+// wheels that emit a long burst of small events, the lockout extends as long
+// as the user keeps scrolling, so a single swipe still moves exactly one
+// slide rather than racing through the deck.
+let wheelLockUntil = 0;
+const WHEEL_GESTURE_QUIET_MS = 120;
+const WHEEL_MIN_DELTA = 4; // ignore sub-pixel jitter from precision trackpads
 window.addEventListener('wheel', e => {
   let t = e.target;
   while (t && t !== document.body) {
@@ -1089,25 +1211,19 @@ window.addEventListener('wheel', e => {
     t = t.parentNode;
   }
 
+  if (Math.abs(e.deltaY) < WHEEL_MIN_DELTA) return;
+
   const now = Date.now();
-  if (now < lastWheelTime) return;
-
-  if (now - lastWheelTime > 400) {
-    wheelAcc = 0;
+  // Push the lockout out on every event so a single trackpad swipe (which
+  // emits many events back-to-back) only triggers once: we navigate on the
+  // first event and refuse the rest until the wheel goes quiet.
+  if (now < wheelLockUntil) {
+    wheelLockUntil = now + WHEEL_GESTURE_QUIET_MS;
+    return;
   }
 
-  lastWheelTime = now;
-  wheelAcc += e.deltaY;
-
-  if (wheelAcc > 80) {
-    go(1);
-    wheelAcc = 0;
-    lastWheelTime = now + 10;
-  } else if (wheelAcc < -80) {
-    go(-1);
-    wheelAcc = 0;
-    lastWheelTime = now + 10;
-  }
+  if (e.deltaY > 0) go(1); else go(-1);
+  wheelLockUntil = now + WHEEL_GESTURE_QUIET_MS;
 });
 
 function isEditableTarget(el) {
@@ -1257,6 +1373,7 @@ async function buildMenuGrid(titlesByID) {
   });
   menuGrid.innerHTML = '';
   menuGrid.appendChild(frag);
+  if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(menuGrid);
 }
 
 // applyMenuFit scales each .menu-thumb-inner so the FHD canvas content fits

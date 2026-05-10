@@ -1124,7 +1124,9 @@ async function boot() {
   }
   await refreshThumbs();
   if (state.slideIDs.length > 0) {
-    await selectSlide(state.slideIDs[0]);
+    const m = /^#(\d+)$/.exec(location.hash);
+    const idx = m ? Math.max(0, Math.min(state.slideIDs.length - 1, parseInt(m[1], 10) - 1)) : 0;
+    await selectSlide(state.slideIDs[idx]);
   } else {
     renderRail();
     renderCanvas();
@@ -1248,6 +1250,8 @@ function renderRail() {
     const frame = t.querySelector('.thumb-frame');
     frame.innerHTML = state.thumbHTML[id] || '';
     fitThumb(frame);
+    if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(frame);
+    if (window.Prism) Prism.highlightAllUnder(frame);
     renderMermaidsIn(frame);
     renderQRCodesIn(frame);
     if (window.Slides && window.Slides.chart) {
@@ -1287,6 +1291,25 @@ function fitThumb(frame) {
   const cw = state.deck.canvas.width;
   const fw = frame.clientWidth || 200;
   inner.style.transform = `scale(${fw / cw})`;
+}
+
+function scrollRailToActive() {
+  const list = $('rail-list');
+  if (!list) return;
+  const active = list.querySelector('.thumb.active');
+  if (!active) return;
+  // The scroll viewport is the .rail ancestor (overflow-y: auto), not #rail-list.
+  const scroller = list.closest('.rail') || list.parentElement;
+  if (!scroller) return;
+  const run = () => {
+    const rView = scroller.getBoundingClientRect();
+    const rThumb = active.getBoundingClientRect();
+    if (rThumb.top < rView.top || rThumb.bottom > rView.bottom) {
+      active.scrollIntoView({ block: 'center' });
+    }
+  };
+  // Defer to next frame so thumbnail heights have settled after renderRail().
+  requestAnimationFrame(run);
 }
 
 function wireRailDrag(el) {
@@ -1336,9 +1359,12 @@ async function selectSlide(id) {
   state.currentID = id;
   state.currentSlide = await api.slide(id);
   state.currentSlideVersion = state.currentSlide.version || 0;
+  const idx = state.slideIDs.indexOf(id);
+  if (idx >= 0) history.replaceState(null, '', '#' + (idx + 1));
   selectOnly(null);
   resetHistoryToCurrent();
   renderRail();
+  scrollRailToActive();
   renderCanvas();
   renderInspector();
   // The actions panel can stay open across slide changes; refresh it
@@ -2090,12 +2116,22 @@ function fillShape(node, el) {
 
 function fillCode(node, el) {
   const c = el.content || {};
-  if (c.name) node.dataset.codeName = c.name;
   if (c.file) node.dataset.file = c.file;
   if (c.startLine) node.dataset.startLine = c.startLine;
   if (c.lines) node.dataset.lines = c.lines;
   if (c.dynamic) node.dataset.dynamic = '1';
   if (c.editable) node.dataset.editable = '1';
+  // Per-element theme override. Mirrors render.go: only emit the scope class
+  // when it actually differs from the deck-wide theme so we don't load a
+  // redundant scoped copy of the same stylesheet.
+  const deckTheme = state.deck?.theme?.codeTheme || '';
+  const safeTheme = (c.theme || '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (safeTheme && safeTheme !== deckTheme) {
+    node.classList.add('code-theme-' + safeTheme);
+    if (window.SlidesPrismScoped) {
+      window.SlidesPrismScoped.loadScopedTheme(safeTheme);
+    }
+  }
   const pre = document.createElement('pre');
   pre.style.margin = '0';
   pre.style.width = '100%';
@@ -2113,6 +2149,14 @@ function fillCode(node, el) {
   pre.style.overflow = 'auto';
   pre.style.fontFamily = c.fontFamily || 'ui-monospace, SFMono-Regular, Menlo, monospace';
   pre.style.fontSize = themeFontSize(c.fontSize);
+  // Re-assert text-align on the pre: Prism stylesheets set text-align:left
+  // on pre[class*="language-"] which would otherwise win over parent
+  // inheritance when align.h is center/right. Mirrors render.go.
+  switch (el.align && el.align.h) {
+    case 'center': pre.style.textAlign = 'center'; break;
+    case 'right':  pre.style.textAlign = 'right';  break;
+    default:       pre.style.textAlign = 'left';
+  }
   const code = document.createElement('code');
   const lang = c.language || 'plaintext';
   code.className = 'language-' + lang;
@@ -2354,11 +2398,19 @@ function fillTerminal(node, el) {
   const runH = c.runButtonH || 'right';
   const btn = document.createElement('div');
   btn.textContent = '▶ Run';
+  // Offset the button by the element's padding so it sits inside the padded
+  // content area (i.e. on top of the terminal box), not flush to the outer
+  // .el edge. Absolute-position offsets are measured from the padding edge,
+  // so we add the padding values back in explicitly.
+  const pad = el.padding || {};
+  const padTop   = pad.top   | 0;
+  const padLeft  = pad.left  | 0;
+  const padRight = pad.right | 0;
   let posCss = '';
-  if (runH === 'left')        posCss = 'left:8px;';
+  if (runH === 'left')        posCss = `left:${8 + padLeft}px;`;
   else if (runH === 'center') posCss = 'left:50%;transform:translateX(-50%);';
-  else                        posCss = 'right:8px;';
-  btn.style.cssText = 'position:absolute;top:8px;z-index:2;pointer-events:none;' + posCss +
+  else                        posCss = `right:${8 + padRight}px;`;
+  btn.style.cssText = `position:absolute;top:${8 + padTop}px;z-index:2;pointer-events:none;` + posCss +
     'background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:4px 10px;border-radius:3px;opacity:.85;';
   if (c.runFontFamily) btn.style.fontFamily = c.runFontFamily;
   if (c.runFontSize)   btn.style.fontSize   = c.runFontSize;
@@ -3293,8 +3345,18 @@ function startDrag(ev, el) {
     return { id: g.id, x: p.x, y: p.y };
   });
   let moved = false;
+  // Dead-zone: a click with sub-threshold cursor movement should not register
+  // as a drag. Otherwise a hand tremor on click nudges the element by 1–2 px
+  // and dirties the slide. Measured in screen pixels so it stays consistent
+  // across canvas zoom levels.
+  const DRAG_THRESHOLD_PX = 4;
   function move(e) {
-    moved = true;
+    if (!moved) {
+      const sdx = e.clientX - startX;
+      const sdy = e.clientY - startY;
+      if (sdx * sdx + sdy * sdy < DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) return;
+      moved = true;
+    }
     const dx = (e.clientX - startX) / state.scale;
     const dy = (e.clientY - startY) / state.scale;
     // Compute the snap offset based on the *primary* element only, then apply
@@ -3920,6 +3982,91 @@ function slideInspectorHTML(sl) {
   `;
 }
 
+// Prism syntax themes shown in both the deck-wide and per-element pickers.
+// Order is rough: light themes first, then dark, then specialty. Names are
+// the on-disk filename stems (without the .min.css suffix); we serve them
+// from /static/prism/<name>.min.css. Adding a theme here is enough — the
+// scoped-loader fetches whatever file the dropdown selects.
+const CODE_THEMES = [
+  { value: 'prism',                              label: 'Default (Light)' },
+  { value: 'prism-coy',                          label: 'Coy (Light)' },
+  { value: 'prism-coy-without-shadows',          label: 'Coy without shadows (Light)' },
+  { value: 'prism-solarizedlight',               label: 'Solarized Light' },
+  { value: 'prism-ghcolors',                     label: 'GH Colors (Light)' },
+  { value: 'prism-vs',                           label: 'Visual Studio (Light)' },
+  { value: 'prism-material-light',               label: 'Material Light' },
+  { value: 'prism-one-light',                    label: 'One Light' },
+  { value: 'prism-duotone-light',                label: 'Duotone Light' },
+  { value: 'prism-coldark-cold',                 label: 'Coldark Cold (Light)' },
+  { value: 'prism-base16-ateliersulphurpool-light', label: 'Atelier Sulphurpool (Light)' },
+  { value: 'prism-tomorrow',                     label: 'Tomorrow (Dark)' },
+  { value: 'prism-okaidia',                      label: 'Okaidia (Dark)' },
+  { value: 'prism-twilight',                     label: 'Twilight (Dark)' },
+  { value: 'prism-dark',                         label: 'Dark' },
+  { value: 'prism-vsc-dark-plus',                label: 'VS Code Dark+' },
+  { value: 'prism-one-dark',                     label: 'One Dark' },
+  { value: 'prism-atom-dark',                    label: 'Atom Dark' },
+  { value: 'prism-darcula',                      label: 'Darcula (JetBrains)' },
+  { value: 'prism-dracula',                      label: 'Dracula' },
+  { value: 'prism-nord',                         label: 'Nord' },
+  { value: 'prism-night-owl',                    label: 'Night Owl' },
+  { value: 'prism-material-dark',                label: 'Material Dark' },
+  { value: 'prism-material-oceanic',             label: 'Material Oceanic' },
+  { value: 'prism-gruvbox-dark',                 label: 'Gruvbox Dark' },
+  { value: 'prism-gruvbox-light',                label: 'Gruvbox Light' },
+  { value: 'prism-solarized-dark-atom',          label: 'Solarized Dark (Atom)' },
+  { value: 'prism-coldark-dark',                 label: 'Coldark Dark' },
+  { value: 'prism-lucario',                      label: 'Lucario' },
+  { value: 'prism-hopscotch',                    label: 'Hopscotch' },
+  { value: 'prism-pojoaque',                     label: 'Pojoaque' },
+  { value: 'prism-xonokai',                      label: 'Xonokai' },
+  { value: 'prism-z-touch',                      label: 'Z-Touch' },
+  { value: 'prism-cb',                           label: 'CB' },
+  { value: 'prism-a11y-dark',                    label: 'A11y Dark' },
+  { value: 'prism-shades-of-purple',             label: 'Shades of Purple' },
+  { value: 'prism-synthwave84',                  label: 'Synthwave 84' },
+  { value: 'prism-holi-theme',                   label: 'Holi' },
+  { value: 'prism-duotone-dark',                 label: 'Duotone Dark' },
+  { value: 'prism-duotone-earth',                label: 'Duotone Earth' },
+  { value: 'prism-duotone-forest',               label: 'Duotone Forest' },
+  { value: 'prism-duotone-sea',                  label: 'Duotone Sea' },
+  { value: 'prism-duotone-space',                label: 'Duotone Space' },
+];
+
+// Build <option> markup for a code-theme <select>. When `useDeckDefault` is
+// truthy a "Use deck theme" sentinel option (value="") is prepended — only
+// shown in the per-element picker. Treats an empty `selected` for the
+// deck-wide picker as "prism" so the default highlights correctly.
+function codeThemeOptionsHTML(selected, useDeckDefault) {
+  const sel = selected || (useDeckDefault ? '' : 'prism');
+  let html = '';
+  if (useDeckDefault) {
+    html += `<option value="" ${sel === '' ? 'selected' : ''}>Use deck theme</option>`;
+  }
+  for (const t of CODE_THEMES) {
+    html += `<option value="${t.value}" ${sel === t.value ? 'selected' : ''}>${t.label}</option>`;
+  }
+  return html;
+}
+
+// Wire ‹ / › arrow buttons to step the selection of a <select> by ±1, wrapping
+// at the ends. Fires the select's existing onchange/dispatched 'change' event
+// so the original handler does the live preview & dirty marking.
+function wireSelectArrows(selectId, prevBtnId, nextBtnId) {
+  const sel = document.getElementById(selectId);
+  const prev = document.getElementById(prevBtnId);
+  const next = document.getElementById(nextBtnId);
+  if (!sel || !prev || !next) return;
+  const step = (delta) => {
+    const n = sel.options.length;
+    if (n === 0) return;
+    sel.selectedIndex = ((sel.selectedIndex + delta) % n + n) % n;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  prev.onclick = () => step(-1);
+  next.onclick = () => step(+1);
+}
+
 // Body of the floating Deck-settings panel. The author/theme/canvas/
 // transition controls used to live at the bottom of the slide inspector;
 // they're factored out so the panel can show them without needing a slide
@@ -3934,6 +4081,16 @@ function deckSettingsHTML(d) {
       <div><label>Theme bg</label>${colorPickerHTML('d-theme-bg', d.theme?.background || '#ffffff')}</div>
       <div><label>Theme color</label>${colorPickerHTML('d-theme-col', d.theme?.color || '#222222')}</div>
     </div>
+    <div class="row" style="margin-top:6px"><div style="flex:1">
+      <label>Outside (letterbox) color</label>
+      ${colorPickerHTML('d-theme-outside', d.theme?.outsideColor || '', 'Default (#111 viewer / #555 print)')}
+      <div class="empty-msg">Painted around the slide when the viewer or print page is a different aspect ratio than the canvas.</div>
+    </div></div>
+    <div class="row" style="margin-top:6px"><div style="flex:1">
+      <label>Outside custom CSS</label>
+      <textarea id="d-theme-outside-customcss" rows="3" placeholder="background-image: radial-gradient(circle at top, #222, #000);">${escHTML(d.theme?.outsideCustomCSS || '')}</textarea>
+      <div class="empty-msg">Declarations only. Applied to the letterbox area on viewer and print, after Outside color — so this wins.</div>
+    </div></div>
     <div class="grid-2" style="margin-top:6px">
       <div>
         <label>Theme font family</label>
@@ -3951,15 +4108,13 @@ function deckSettingsHTML(d) {
     </div></div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Code Theme (Syntax)</label>
-      <select id="d-theme-code">
-        <option value="prism-tomorrow" ${d.theme?.codeTheme === 'prism-tomorrow' ? 'selected' : ''}>Tomorrow (Dark)</option>
-        <option value="prism-okaidia" ${d.theme?.codeTheme === 'prism-okaidia' ? 'selected' : ''}>Okaidia (Dark)</option>
-        <option value="prism-twilight" ${d.theme?.codeTheme === 'prism-twilight' ? 'selected' : ''}>Twilight (Dark)</option>
-        <option value="prism-dark" ${d.theme?.codeTheme === 'prism-dark' ? 'selected' : ''}>Dark</option>
-        <option value="prism" ${d.theme?.codeTheme === 'prism' || !d.theme?.codeTheme ? 'selected' : ''}>Default (Light)</option>
-        <option value="prism-solarizedlight" ${d.theme?.codeTheme === 'prism-solarizedlight' ? 'selected' : ''}>Solarized Light</option>
-        <option value="prism-coy" ${d.theme?.codeTheme === 'prism-coy' ? 'selected' : ''}>Coy (Light)</option>
-      </select>
+      <div class="theme-picker-row">
+        <button type="button" id="d-theme-code-prev" class="theme-arrow" title="Previous theme">‹</button>
+        <select id="d-theme-code">
+          ${codeThemeOptionsHTML(d.theme?.codeTheme, false)}
+        </select>
+        <button type="button" id="d-theme-code-next" class="theme-arrow" title="Next theme">›</button>
+      </div>
     </div></div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Canvas Format</label>
@@ -4077,6 +4232,17 @@ function wireDeckSettings() {
   wireColorPicker('d-theme-col', val => {
     d.theme = d.theme || {}; d.theme.color = val; markDirty();
   });
+  wireColorPicker('d-theme-outside', val => {
+    d.theme = d.theme || {};
+    if (val) d.theme.outsideColor = val; else delete d.theme.outsideColor;
+    markDirty();
+  });
+  $('d-theme-outside-customcss').oninput = () => {
+    d.theme = d.theme || {};
+    const v = $('d-theme-outside-customcss').value;
+    if (v) d.theme.outsideCustomCSS = v; else delete d.theme.outsideCustomCSS;
+    markDirty();
+  };
   wireFontFamilyPicker('d-theme-ff', val => {
     d.theme = d.theme || {}; d.theme.fontFamily = val; markDirty(); renderCanvas();
   });
@@ -4102,6 +4268,7 @@ function wireDeckSettings() {
     }
     markDirty(); renderCanvas();
   };
+  wireSelectArrows('d-theme-code', 'd-theme-code-prev', 'd-theme-code-next');
   $('d-canvas-size').onchange = () => rescaleCanvasFromPicker(d);
   $('d-show-num').onchange = () => { d.showSlideNumbers = $('d-show-num').checked; markDirty(); };
 
@@ -4719,12 +4886,20 @@ function contentEditorHTML(el) {
       `;
     }
     case 'code': return `
-      <label>Name (referenced by terminal "Use code")</label>
-      <input type="text" id="c-name" value="${escAttr(c.name || '')}" placeholder="e.g. main">
       <div class="grid-2" style="margin-top:6px">
         <div><label>Language</label><input type="text" id="c-lang" value="${escAttr(c.language || '')}"></div>
         <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '', 'Default (Theme)', 'code-bg-options')}</div>
       </div>
+      <div class="row" style="margin-top:6px"><div style="flex:1">
+        <label>Code theme (this element)</label>
+        <div class="theme-picker-row">
+          <button type="button" id="c-theme-prev" class="theme-arrow" title="Previous theme">‹</button>
+          <select id="c-theme">
+            ${codeThemeOptionsHTML(c.theme, true)}
+          </select>
+          <button type="button" id="c-theme-next" class="theme-arrow" title="Next theme">›</button>
+        </div>
+      </div></div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="64px"></div>
         <div style="grid-column: 1 / -1"><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
@@ -4825,7 +5000,9 @@ function contentEditorHTML(el) {
     `;
     case 'terminal': return `
       <label>Command (runs via <code>sh -c</code> on the server)</label>
-      <textarea id="c-cmd" style="min-height:80px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.command || '')}</textarea>
+      <textarea id="c-cmd" style="min-height:80px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" ${c.commandFromCodeId ? 'disabled' : ''}>${escHTML(c.command || '')}</textarea>
+      <label style="margin-top:6px">Read command from code element (live; ignores the textarea above when set)</label>
+      ${codeElementPickerHTML('c-cmdfrom-id', c.commandFromCodeId || '')}
       <div class="grid-2" style="margin-top:6px">
         <div><label>Working dir (relative to deck)</label><input type="text" id="c-cwd" value="${escAttr(c.cwd || '')}" placeholder="."></div>
         <div><label>Prompt</label><input type="text" id="c-prompt" value="${escAttr(c.prompt || '$ ')}"></div>
@@ -4858,8 +5035,8 @@ function contentEditorHTML(el) {
         <div><label>Text color</label>${colorPickerHTML('c-col', c.color || '', '#f0f0f0')}</div>
       </div>
       <h3 style="margin-top:12px">Code splice (optional)</h3>
-      <label>Use code element by name (writes its current source to a file before running, restores after)</label>
-      <input type="text" id="c-usecode" value="${escAttr(c.useCode || '')}" placeholder="e.g. main">
+      <label>Use code element (writes its current source to a file before running, restores after)</label>
+      ${codeElementPickerHTML('c-usecode-id', c.useCodeId || '')}
       <label style="margin-top:6px">Target file (overrides; falls back to code's <code>file</code> when dynamic)</label>
       <input type="text" id="c-tgtfile" value="${escAttr(c.targetFile || '')}" placeholder="e.g. main.go">
       <div style="margin-top:8px"><button id="c-run" style="width:100%;background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:6px;border-radius:3px;cursor:pointer">▶ Test run</button></div>
@@ -6483,11 +6660,16 @@ function wireElementInspector(el) {
       $('c-img-fit-contain').onclick = () => { el.content.imageFit = 'contain'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'code':
-      $('c-name').oninput = () => { el.content.name = $('c-name').value; markDirty(); };
       $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderCanvas(); };
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
+      $('c-theme').onchange = () => {
+        const v = $('c-theme').value;
+        if (v) el.content.theme = v; else delete el.content.theme;
+        markDirty(); renderCanvas();
+      };
+      wireSelectArrows('c-theme', 'c-theme-prev', 'c-theme-next');
       $('c-edit').onchange = () => { el.content.editable = $('c-edit').checked; markDirty(); renderCanvas(); };
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
       $('c-dyn').onchange = () => {
@@ -6570,7 +6752,11 @@ function wireElementInspector(el) {
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
-      $('c-usecode').oninput = () => { el.content.useCode = $('c-usecode').value; markDirty(); renderCanvas(); };
+      $('c-usecode-id').onchange = () => { el.content.useCodeId = $('c-usecode-id').value; markDirty(); renderCanvas(); };
+      $('c-cmdfrom-id').onchange = () => {
+        el.content.commandFromCodeId = $('c-cmdfrom-id').value;
+        markDirty(); renderCanvas(); renderInspector();
+      };
       $('c-tgtfile').oninput = () => { el.content.targetFile = $('c-tgtfile').value; markDirty(); renderCanvas(); };
       $('c-run').onclick = () => {
         const out = $('c-run-out');
@@ -7039,13 +7225,18 @@ function addElement(type) {
   if (w > frameW) w = Math.max(40, Math.floor(frameW * 0.8));
   if (h > frameH) h = Math.max(40, Math.floor(frameH * 0.8));
   const maxZ = owner.reduce((m, e) => Math.max(m, e.z || 0), 0);
+  // Code reads left-to-right top-to-bottom; centering it inside the box is
+  // almost never what an author wants. Other element types default to centered.
+  const defaultAlign = type === 'code'
+    ? { h: 'left', v: 'top' }
+    : { h: 'center', v: 'middle' };
   const el = {
     id,
     type,
     position: { x: Math.round((frameW - w) / 2), y: Math.round((frameH - h) / 2) },
     size: { w, h },
     transform: { scale: { x: 1, y: 1 }, rotate: 0, skew: { x: 0, y: 0 } },
-    align: { h: 'center', v: 'middle' },
+    align: defaultAlign,
     z: maxZ + 1,
     content: defaultContent(type),
   };
@@ -7875,7 +8066,6 @@ setInterval(() => {
 
 window.addEventListener('DOMContentLoaded', () => {
   $('btn-add').onclick = addSlide;
-  $('btn-save').onclick = saveNow;
   $('btn-undo').onclick = undo;
   $('btn-redo').onclick = redo;
   $('btn-theme').onclick = toggleTheme;
@@ -8195,6 +8385,31 @@ function sanitizeCustomCSS(s) {
   return s;
 }
 function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
+
+// Build a <select> listing every code element on the current slide. Each
+// option's value is the element's id; the label is a short preview of the
+// source plus a 6-char id chip so duplicates are still distinguishable.
+function codeElementPickerHTML(id, selectedID) {
+  const sl = state.currentSlide;
+  const codes = sl ? sl.elements.filter(e => e.type === 'code') : [];
+  let opts = `<option value="" ${!selectedID ? 'selected' : ''}>(none)</option>`;
+  for (const e of codes) {
+    const c = e.content || {};
+    const src = (c.source || c.file || '').trim();
+    const firstLine = src.split('\n')[0] || '';
+    const preview = firstLine.length > 40 ? firstLine.slice(0, 40) + '…' : firstLine;
+    const shortID = (e.id || '').slice(0, 6);
+    const lang = c.language ? ` [${c.language}]` : '';
+    const label = `${shortID}${lang} — ${preview || '(empty)'}`;
+    opts += `<option value="${escAttr(e.id)}" ${e.id === selectedID ? 'selected' : ''}>${escHTML(label)}</option>`;
+  }
+  // If selectedID points to a code element that's not on this slide, keep it
+  // visible so we don't silently drop the reference on render.
+  if (selectedID && !codes.some(e => e.id === selectedID)) {
+    opts += `<option value="${escAttr(selectedID)}" selected>${escHTML(selectedID)} (not on this slide)</option>`;
+  }
+  return `<select id="${id}" style="width:100%">${opts}</select>`;
+}
 
 function fontFamilyPickerHTML(id, val) {
   const isPreset = !val || [

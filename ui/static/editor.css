@@ -888,6 +888,25 @@ html, body {
 }
 .inline-pick button:hover { background: var(--bg-button-hover); }
 
+.theme-picker-row {
+  display: flex;
+  gap: 4px;
+  align-items: stretch;
+}
+.theme-picker-row select { flex: 1; min-width: 0; }
+.theme-arrow {
+  background: var(--bg-button);
+  color: var(--fg);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  padding: 0 10px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+}
+.theme-arrow:hover { background: var(--bg-button-hover); }
+
 .inline-color {
   display: flex;
   gap: 4px;

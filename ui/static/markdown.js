@@ -81,7 +81,7 @@
         if (spaces >= 4) { padStr = '72px'; }
         else if (spaces >= 2) { padStr = '48px'; }
         const checked = (m[3].toLowerCase() === 'x') ? ' checked="checked"' : '';
-        htmlOut += `<li style="margin-left:${padStr}; list-style-type:none;"><input type="checkbox" disabled${checked} style="width:1em; height:1em; vertical-align:-0.15em; margin-right:0.4em;"> ${renderInlineJS(m[4])}</li>`;
+        htmlOut += `<li style="margin-left:${padStr}; list-style-type:none; padding-left:1.6em; text-indent:-1.6em;"><input type="checkbox" disabled${checked} style="width:1em; height:1em; vertical-align:-0.15em; margin-right:0.4em;"> ${renderInlineJS(m[4])}</li>`;
         continue;
       }
 
@@ -89,11 +89,11 @@
       if (m) {
         if (!inUl) { closeBlocks(); htmlOut += '<ul style="margin:0; padding:0;">'; inUl = true; }
         const spaces = m[1].length;
-        let padStr = '24px';
+        let padStr = '48px';
         let style = 'disc';
-        if (spaces >= 4) { padStr = '72px'; style = 'square'; }
-        else if (spaces >= 2) { padStr = '48px'; style = 'circle'; }
-        htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:inside;">${renderInlineJS(m[3])}</li>`;
+        if (spaces >= 4) { padStr = '96px'; style = 'square'; }
+        else if (spaces >= 2) { padStr = '72px'; style = 'circle'; }
+        htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:outside;">${renderInlineJS(m[3])}</li>`;
         continue;
       }
 
@@ -101,11 +101,11 @@
       if (m) {
         if (!inOl) { closeBlocks(); htmlOut += '<ol style="margin:0; padding:0;">'; inOl = true; }
         const spaces = m[1].length;
-        let padStr = '24px';
+        let padStr = '48px';
         let style = 'decimal';
-        if (spaces >= 4) { padStr = '72px'; style = 'lower-roman'; }
-        else if (spaces >= 2) { padStr = '48px'; style = 'lower-alpha'; }
-        htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:inside;">${renderInlineJS(m[2])}</li>`;
+        if (spaces >= 4) { padStr = '96px'; style = 'lower-roman'; }
+        else if (spaces >= 2) { padStr = '72px'; style = 'lower-alpha'; }
+        htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:outside;">${renderInlineJS(m[2])}</li>`;
         continue;
       }
 

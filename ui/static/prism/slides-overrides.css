@@ -1,0 +1,27 @@
+/* Local overrides applied on top of every Prism theme.
+ *
+ * Loaded after prism.min.css and any per-element scoped theme. Scoped themes
+ * are rewritten by scoped-loader.js to live under `.code-theme-X` (specificity
+ * 0,2,0), so plain `.token.operator` selectors here can't beat them via the
+ * cascade. The rules in this file therefore use !important deliberately —
+ * they are vendor-reset declarations that must apply regardless of which
+ * Prism theme rewrote the same property.
+ *
+ * Keep this file small. Every rule here makes a Prism upgrade a little
+ * harder to verify. See CHANGES.md for the rationale behind each rule.
+ */
+
+/* Prism's light theme ships .token.operator (and entity/url, plus
+ * language-css/style strings) with a translucent white background to keep
+ * them legible on its cream default background. Every dark theme — Atom
+ * Dark, Dracula, One Dark, etc. — inherits that rule and ends up with a
+ * faint white box behind every `=`, URL, and CSS string. Reset to
+ * transparent across the board; each theme's own color rule is unaffected.
+ */
+.token.operator,
+.token.entity,
+.token.url,
+.language-css .token.string,
+.style .token.string {
+  background: transparent !important;
+}

@@ -115,7 +115,7 @@ func renderMarkdown(s string) string {
 			if m[3] == "x" || m[3] == "X" {
 				checked = ` checked="checked"`
 			}
-			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:none;\"><input type=\"checkbox\" disabled" + checked + " style=\"width:1em; height:1em; vertical-align:-0.15em; margin-right:0.4em;\"> " + renderInlineMarkdown(m[4]) + "</li>")
+			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:none; padding-left:1.6em; text-indent:-1.6em;\"><input type=\"checkbox\" disabled" + checked + " style=\"width:1em; height:1em; vertical-align:-0.15em; margin-right:0.4em;\"> " + renderInlineMarkdown(m[4]) + "</li>")
 			continue
 		}
 
@@ -127,16 +127,16 @@ func renderMarkdown(s string) string {
 				inUl = true
 			}
 			spaces := len(m[1])
-			padStr := "24px"
+			padStr := "48px"
 			style := "disc"
 			if spaces >= 4 {
-				padStr = "72px"
+				padStr = "96px"
 				style = "square"
 			} else if spaces >= 2 {
-				padStr = "48px"
+				padStr = "72px"
 				style = "circle"
 			}
-			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:" + style + "; list-style-position:inside;\">" + renderInlineMarkdown(m[3]) + "</li>")
+			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:" + style + "; list-style-position:outside;\">" + renderInlineMarkdown(m[3]) + "</li>")
 			continue
 		}
 
@@ -148,16 +148,16 @@ func renderMarkdown(s string) string {
 				inOl = true
 			}
 			spaces := len(m[1])
-			padStr := "24px"
+			padStr := "48px"
 			style := "decimal"
 			if spaces >= 4 {
-				padStr = "72px"
+				padStr = "96px"
 				style = "lower-roman"
 			} else if spaces >= 2 {
-				padStr = "48px"
+				padStr = "72px"
 				style = "lower-alpha"
 			}
-			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:" + style + "; list-style-position:inside;\">" + renderInlineMarkdown(m[2]) + "</li>")
+			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:" + style + "; list-style-position:outside;\">" + renderInlineMarkdown(m[2]) + "</li>")
 			continue
 		}
 

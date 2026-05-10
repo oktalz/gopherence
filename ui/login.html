@@ -75,10 +75,15 @@
   // Where to send the user after a successful sign-in. Honour ?next=… when
   // present (so /presenter and /editor each return to themselves), but only
   // accept same-origin paths to prevent open-redirect via the query.
+  // The browser never sends the URL fragment to the server, so the original
+  // `#…` from the protected page lands on /login itself; carry it forward
+  // unless `next` already has its own fragment.
   function nextTarget() {
     const raw = new URLSearchParams(location.search).get('next') || '';
-    if (raw.startsWith('/') && !raw.startsWith('//')) return raw;
-    return '/editor';
+    let path = '/editor';
+    if (raw.startsWith('/') && !raw.startsWith('//')) path = raw;
+    if (!path.includes('#') && location.hash) path += location.hash;
+    return path;
   }
 
   async function boot() {

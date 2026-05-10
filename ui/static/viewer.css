@@ -78,6 +78,22 @@ html, body {
   line-height: 1.35;
 }
 
+/* Edit mode: a <textarea> can only render one color, so we'll never get per-
+ * token highlighting like the read-mode <pre>. But the browser's UA styles
+ * (system text color, native font smoothing) tend to render textarea glyphs
+ * thinner and dimmer than the same characters in a <pre>, which next to
+ * Prism's bright tokens looks "washed out." Force the same weight, smoothing,
+ * and letter-spacing so the only visible difference between modes is the
+ * lack of syntax colors — not a font/contrast change. The base color itself
+ * is JS-mirrored from the <pre>'s computed style on render and on every swap
+ * to the textarea, so it tracks whichever Prism theme is in effect. */
+.el-code textarea.el-code-edit {
+  font-weight: 500;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  letter-spacing: 0;
+}
+
 .controls {
   position: fixed;
   bottom: 12px;

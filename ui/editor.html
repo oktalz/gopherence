@@ -6,9 +6,11 @@
 <link rel="stylesheet" href="/static/editor.css">
 <link rel="stylesheet" href="/static/animations.css">
 <link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
+<link rel="stylesheet" href="/static/prism/slides-overrides.css">
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
+<script src="/static/prism/scoped-loader.js"></script>
 <script src="/static/keybindings.js"></script>
 </head>
 <body>
@@ -25,7 +27,7 @@
     <button id="btn-deck" title="Toggle deck settings panel">Deck</button>
     <div id="presence-strip" class="presence-strip" title="Other editors online"></div>
     <span id="dirty" class="dirty clean">✓ saved</span>
-    <button id="btn-save">Save</button>
+    <a href="/presenter" target="_blank">Presenter</a>
     <a href="/view" target="_blank">View</a>
     <a href="/print" target="_blank">Print</a>
   </div>

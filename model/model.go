@@ -45,6 +45,15 @@ type Theme struct {
 	FontSize   string `json:"fontSize,omitempty"`
 	Color      string `json:"color,omitempty"`
 	CodeTheme  string `json:"codeTheme,omitempty"`
+	// OutsideColor paints the letterbox area shown by the viewer and print
+	// pages when the viewport doesn't match the canvas aspect ratio. Empty
+	// keeps the built-in defaults (#111 viewer, #555 print).
+	OutsideColor string `json:"outsideColor,omitempty"`
+	// OutsideCustomCSS is a freeform CSS declaration list applied to the
+	// letterbox area (body/page background) on viewer and print. Mirrors
+	// CustomCSS but for the area outside the slide canvas — useful for
+	// gradients or background-image escape hatches.
+	OutsideCustomCSS string `json:"outsideCustomCSS,omitempty"`
 	// CustomCSS is a freeform CSS declaration list applied to every slide's
 	// canvas root after the structured background fields. Useful for
 	// background-image gradients and other escape-hatch styling. A per-slide
@@ -230,7 +239,6 @@ type ShapeContent struct {
 }
 
 type CodeContent struct {
-	Name       string `json:"name,omitempty"`
 	Language   string `json:"language,omitempty"`
 	Source     string `json:"source"`
 	Theme      string `json:"theme,omitempty"`
@@ -578,7 +586,12 @@ type TerminalContent struct {
 	FontFamily    string `json:"fontFamily,omitempty"`
 	Background    string `json:"background,omitempty"`
 	Color         string `json:"color,omitempty"`
-	UseCode       string `json:"useCode,omitempty"`    // name of code element to splice before run
-	TargetFile    string `json:"targetFile,omitempty"` // override file path (relative to deck); falls back to code's file when dynamic
-	ShowExitCode  bool   `json:"showExitCode,omitempty"`
+	UseCodeID     string `json:"useCodeId,omitempty"`         // id of code element to splice before run
+	TargetFile    string `json:"targetFile,omitempty"`        // override file path (relative to deck); falls back to code's file when dynamic
+	// CommandFromCodeID, when set, makes the terminal read its command at run
+	// time from the current source of the referenced code element (looked up on
+	// the same slide). The static Command field is ignored, and the visible
+	// prompt line is suppressed — the linked code element already shows it.
+	CommandFromCodeID string `json:"commandFromCodeId,omitempty"`
+	ShowExitCode      bool   `json:"showExitCode,omitempty"`
 }
