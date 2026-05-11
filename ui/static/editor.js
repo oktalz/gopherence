@@ -1204,11 +1204,21 @@ async function boot() {
   });
 }
 
+// stripAutoplay removes the autoplay attribute (and our delayed-autoplay
+// marker) from the server-rendered HTML before it goes into thumbnails or
+// any other editor-side surface. Browsers would otherwise start playing
+// audio/video in thumbs the moment they hit the DOM.
+function stripAutoplay(html) {
+  return (html || '')
+    .replace(/\s+autoplay(?==|\s|>|\/>)/gi, '')
+    .replace(/\s+data-autoplay-delay="[^"]*"/gi, '');
+}
+
 // ---------- Rail ----------
 
 async function refreshThumbs() {
   for (const id of state.slideIDs) {
-    try { state.thumbHTML[id] = await api.render(id); }
+    try { state.thumbHTML[id] = stripAutoplay(await api.render(id)); }
     catch (e) { console.warn('render', id, e); }
   }
   const list = await fetch('/api/slides').then(r => r.json());
@@ -1511,6 +1521,7 @@ function buildElementNode(el) {
     case 'gif':    fillGIF(node, el);    break;
     case 'video':  fillVideo(node, el);  break;
     case 'audio':  fillAudio(node, el);  break;
+    case 'tts':    fillTTS(node, el);    break;
     case 'shape':  fillShape(node, el);  break;
     case 'code':   fillCode(node, el);   break;
     case 'embed':  fillEmbed(node, el);  break;
@@ -1987,11 +1998,20 @@ function fillVideo(node, el) {
   node.appendChild(v);
 }
 
+// audioDisplayMode mirrors render.go's audioDisplay() so the editor preview
+// matches what the viewer renders. Legacy `hidden:true` maps to "invisible".
+function audioDisplayMode(c) {
+  if (c.hidden) return 'invisible';
+  if (c.display === 'button' || c.display === 'icon' || c.display === 'invisible') return c.display;
+  return 'bar';
+}
+
 function fillAudio(node, el) {
   const c = el.content || {};
-  if (c.hidden) {
-    // Author marked this audio as hidden in the viewer (it's driven by actions).
-    // Render a placeholder badge in the editor so it stays visible & selectable.
+  const mode = audioDisplayMode(c);
+  if (mode === 'invisible') {
+    // Audio in DOM but no UI in the viewer. In the editor we still need
+    // something to click on, so render a placeholder badge.
     const badge = document.createElement('div');
     badge.style.width = '100%';
     badge.style.height = '100%';
@@ -2006,20 +2026,67 @@ function fillAudio(node, el) {
     badge.style.border = '1px dashed #bbb';
     badge.style.boxSizing = 'border-box';
     badge.style.pointerEvents = 'none';
-    badge.textContent = '🔈 hidden audio';
+    badge.textContent = '🔈 invisible audio';
     node.appendChild(badge);
     return;
   }
+  if (mode === 'button' || mode === 'icon') {
+    // Match the viewer's widget shape so the canvas preview is accurate.
+    const widget = document.createElement('div');
+    widget.className = 'audio-widget audio-widget-' + mode;
+    widget.dataset.state = 'paused';
+    widget.style.pointerEvents = 'none';
+    node.appendChild(widget);
+    return;
+  }
+  // mode === 'bar'
   const a = document.createElement('audio');
   a.src = assetDisplayURL(c.src);
-  // Always show controls in the editor so the element is visible and selectable.
   a.controls = true;
   a.style.width = '100%';
   a.style.height = '100%';
   a.style.display = 'block';
-  // Pointer events off so the audio control bar doesn't swallow drag/select.
   a.style.pointerEvents = 'none';
   node.appendChild(a);
+}
+
+// ttsDisplayMode mirrors render.go's ttsDisplay(). Default is "button".
+function ttsDisplayMode(c) {
+  if (c.display === 'icon' || c.display === 'invisible') return c.display;
+  return 'button';
+}
+
+// fillTTS paints the canvas preview for a TTS element. Like audio's
+// "invisible" mode, we never actually speak — that would be obnoxious in
+// the editor. The preview is just the widget shape (or a placeholder for
+// the invisible variant).
+function fillTTS(node, el) {
+  const c = el.content || {};
+  const mode = ttsDisplayMode(c);
+  if (mode === 'invisible') {
+    const badge = document.createElement('div');
+    badge.style.width = '100%';
+    badge.style.height = '100%';
+    badge.style.display = 'flex';
+    badge.style.alignItems = 'center';
+    badge.style.justifyContent = 'center';
+    badge.style.gap = '6px';
+    badge.style.fontFamily = 'system-ui, sans-serif';
+    badge.style.fontSize = '13px';
+    badge.style.color = '#666';
+    badge.style.background = 'repeating-linear-gradient(45deg, #f4f4f4, #f4f4f4 6px, #ececec 6px, #ececec 12px)';
+    badge.style.border = '1px dashed #bbb';
+    badge.style.boxSizing = 'border-box';
+    badge.style.pointerEvents = 'none';
+    badge.textContent = '💬 invisible tts';
+    node.appendChild(badge);
+    return;
+  }
+  const widget = document.createElement('div');
+  widget.className = 'tts-widget tts-widget-' + mode;
+  widget.dataset.state = 'paused';
+  widget.style.pointerEvents = 'none';
+  node.appendChild(widget);
 }
 
 // Polygon point definitions in a 0..100 viewBox; kept in sync with render.go.
@@ -4297,6 +4364,41 @@ function wireDeckSettings() {
   };
 }
 
+// Click-action picker: lets the author turn an element into a navigation
+// control in the viewer (next/prev/menu/goto). Stored on el.clickAction.
+// The "goto" kind exposes a slide picker; the chosen slide is stored by
+// ID (stable across reordering) and the 1-based index is kept in sync as
+// a fallback for old slide files that may resolve by index.
+function clickActionEditorHTML(el) {
+  const ca = el.clickAction || null;
+  const kind = ca && ca.kind ? ca.kind : '';
+  const opt = (v, label) =>
+    `<option value="${v}" ${kind === v ? 'selected' : ''}>${label}</option>`;
+  const slideIDs = state.slideIDs || [];
+  const titles = state.slideTitles || {};
+  // Build the goto-target dropdown from the deck's current slide list.
+  const targetOpts = slideIDs.map((id, i) => {
+    const sel = (ca && ca.kind === 'goto' && ca.slideId === id) ? 'selected' : '';
+    const title = titles[id] || '';
+    const label = `${i + 1}. ${title || id}`;
+    return `<option value="${escAttr(id)}" ${sel}>${escHTML(label)}</option>`;
+  }).join('');
+  const showGoto = (kind === 'goto') ? '' : 'display:none;';
+  return `
+    <select id="i-clickact-kind" style="width:100%">
+      ${opt('',     '(none)')}
+      ${opt('next', 'Next slide')}
+      ${opt('prev', 'Previous slide')}
+      ${opt('menu', 'Open slide menu')}
+      ${opt('goto', 'Go to slide…')}
+    </select>
+    <div id="i-clickact-goto-row" style="margin-top:6px;${showGoto}">
+      <label style="font-size:11px;color:#888">Target slide</label>
+      <select id="i-clickact-target" style="width:100%">${targetOpts || '<option value="">(no slides)</option>'}</select>
+    </div>
+  `;
+}
+
 function elementInspectorHTML(el) {
   const t = el.transform || {};
   const al = el.align || {};
@@ -4366,6 +4468,8 @@ function elementInspectorHTML(el) {
     <textarea id="i-css" rows="3" spellcheck="false"
       placeholder="border: 2px solid #f0f; box-shadow: 0 0 12px #000;"
       style="width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,monospace;font-size:12px;resize:vertical;">${escHTML(el.customCSS || '')}</textarea>
+    <h3 style="margin-top:12px">Click action</h3>
+    ${clickActionEditorHTML(el)}
     <h3 style="margin-top:12px">Order</h3>
     <div class="btn-group">
       <button id="i-front" title="Bring to Front">Front</button>
@@ -4823,6 +4927,9 @@ function contentEditorHTML(el) {
         <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
         <label><input type="checkbox" id="c-muted" ${c.muted ? 'checked' : ''}> Muted</label>
       </div>
+      <div id="c-autoplay-delay-row" style="margin-top:6px;${c.autoplay ? '' : 'display:none;'}">
+        <label>Autoplay delay (ms) <input type="number" id="c-autoplay-delay" min="0" step="50" value="${c.autoplayDelay != null ? c.autoplayDelay : 500}" style="width:80px"></label>
+      </div>
     `;
     case 'audio': return `
       <label>Source URL or asset path</label>
@@ -4835,11 +4942,61 @@ function contentEditorHTML(el) {
         <input type="file" id="c-upload" accept="audio/*">
       </div>
       <div style="margin-top:6px">
+        <label>Display
+          <select id="c-display" style="margin-left:6px">
+            <option value="bar"      ${audioDisplayMode(c) === 'bar'       ? 'selected' : ''}>Full bar</option>
+            <option value="button"   ${audioDisplayMode(c) === 'button'    ? 'selected' : ''}>Play/pause button</option>
+            <option value="icon"     ${audioDisplayMode(c) === 'icon'      ? 'selected' : ''}>Speaker icon</option>
+            <option value="invisible"${audioDisplayMode(c) === 'invisible' ? 'selected' : ''}>Invisible</option>
+          </select>
+        </label>
+      </div>
+      <div id="c-controls-row" style="margin-top:6px;${audioDisplayMode(c) === 'bar' ? '' : 'display:none;'}">
         <label><input type="checkbox" id="c-controls" ${c.controls !== false ? 'checked' : ''}> Controls</label>
+      </div>
+      <div style="margin-top:6px">
         <label><input type="checkbox" id="c-autoplay" ${c.autoplay ? 'checked' : ''}> Autoplay</label>
         <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
         <label><input type="checkbox" id="c-muted" ${c.muted ? 'checked' : ''}> Muted</label>
-        <label title="Hide the player in the viewer (still in DOM so actions can play/pause/seek it)"><input type="checkbox" id="c-hidden" ${c.hidden ? 'checked' : ''}> Hidden in viewer</label>
+      </div>
+      <div id="c-autoplay-delay-row" style="margin-top:6px;${c.autoplay ? '' : 'display:none;'}">
+        <label>Autoplay delay (ms) <input type="number" id="c-autoplay-delay" min="0" step="50" value="${c.autoplayDelay != null ? c.autoplayDelay : 500}" style="width:80px"></label>
+      </div>
+    `;
+    case 'tts': return `
+      <label>Text to speak</label>
+      <textarea id="c-text" rows="4" style="width:100%;resize:vertical">${escAttr(c.text || '')}</textarea>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Voice</label>
+          <select id="c-voice" style="width:100%"><option value="">(default)</option></select>
+        </div>
+        <div><label>Lang (BCP-47)</label><input type="text" id="c-lang" value="${escAttr(c.lang || '')}" placeholder="en-US"></div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Rate (0.1–10)</label><input type="number" id="c-rate"   min="0.1" max="10" step="0.1" value="${c.rate   || 1}"></div>
+        <div><label>Pitch (0–2)</label>  <input type="number" id="c-pitch"  min="0"   max="2"  step="0.1" value="${c.pitch  || 1}"></div>
+        <div><label>Volume (0–1)</label> <input type="number" id="c-volume" min="0"   max="1"  step="0.1" value="${c.volume || 1}"></div>
+      </div>
+      <div style="margin-top:6px">
+        <label>Display
+          <select id="c-display" style="margin-left:6px">
+            <option value="button"    ${ttsDisplayMode(c) === 'button'    ? 'selected' : ''}>Play button</option>
+            <option value="icon"      ${ttsDisplayMode(c) === 'icon'      ? 'selected' : ''}>Speech-bubble icon</option>
+            <option value="invisible" ${ttsDisplayMode(c) === 'invisible' ? 'selected' : ''}>Invisible</option>
+          </select>
+        </label>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-autoplay" ${c.autoplay ? 'checked' : ''}> Autoplay</label>
+        <label><input type="checkbox" id="c-loop"     ${c.loop     ? 'checked' : ''}> Loop</label>
+      </div>
+      <div id="c-autoplay-delay-row" style="margin-top:6px;${c.autoplay ? '' : 'display:none;'}">
+        <label>Autoplay delay (ms) <input type="number" id="c-autoplay-delay" min="0" step="50" value="${c.autoplayDelay != null ? c.autoplayDelay : 500}" style="width:80px"></label>
+      </div>
+      <div style="margin-top:6px">
+        <button type="button" id="c-tts-preview">▶ Preview</button>
+        <button type="button" id="c-tts-stop">■ Stop</button>
       </div>
     `;
     case 'shape': {
@@ -6494,6 +6651,33 @@ function wireElementInspector(el) {
     };
   }
 
+  // Click action: dropdown + (for "goto") a target-slide picker. Changing
+  // the kind rewrites el.clickAction wholesale so we never leave stale
+  // sub-fields (e.g. a slideId hanging around after switching to "next").
+  if ($('i-clickact-kind')) {
+    const kindSel   = $('i-clickact-kind');
+    const targetSel = $('i-clickact-target');
+    const gotoRow   = $('i-clickact-goto-row');
+    const writeClickAction = () => {
+      const kind = kindSel.value;
+      if (!kind) {
+        delete el.clickAction;
+      } else if (kind === 'goto') {
+        const slideId = targetSel ? (targetSel.value || '') : '';
+        const idx = slideId ? ((state.slideIDs || []).indexOf(slideId) + 1) : 0;
+        el.clickAction = { kind: 'goto', slideId, slideIndex: idx > 0 ? idx : 0 };
+      } else {
+        el.clickAction = { kind };
+      }
+      markDirty(); renderCanvas();
+    };
+    kindSel.onchange = () => {
+      if (gotoRow) gotoRow.style.display = (kindSel.value === 'goto') ? '' : 'none';
+      writeClickAction();
+    };
+    if (targetSel) targetSel.onchange = writeClickAction;
+  }
+
   $('i-front').onclick = () => changeOrder('front');
   $('i-fwd').onclick = () => changeOrder('fwd');
   $('i-back').onclick = () => changeOrder('backwd');
@@ -6580,7 +6764,20 @@ function wireElementInspector(el) {
       $('c-fit-contain').onclick = () => { el.content.fit = 'contain'; markDirty(); renderCanvas(); renderInspector(); };
       $('c-fit-cover').onclick = () => { el.content.fit = 'cover'; markDirty(); renderCanvas(); renderInspector(); };
       $('c-controls').onchange = () => { el.content.controls = $('c-controls').checked; markDirty(); };
-      $('c-autoplay').onchange = () => { el.content.autoplay = $('c-autoplay').checked; markDirty(); };
+      $('c-autoplay').onchange = () => {
+        el.content.autoplay = $('c-autoplay').checked;
+        // Seed autoplayDelay from the visible input on first enable so the
+        // default (500ms) is actually persisted rather than silently dropped.
+        if (el.content.autoplay && el.content.autoplayDelay == null) {
+          el.content.autoplayDelay = parseInt($('c-autoplay-delay').value, 10) || 0;
+        }
+        $('c-autoplay-delay-row').style.display = el.content.autoplay ? '' : 'none';
+        markDirty();
+      };
+      $('c-autoplay-delay').oninput = () => {
+        el.content.autoplayDelay = parseInt($('c-autoplay-delay').value, 10) || 0;
+        markDirty();
+      };
       $('c-loop').onchange     = () => { el.content.loop     = $('c-loop').checked;     markDirty(); };
       $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
       break;
@@ -6604,12 +6801,115 @@ function wireElementInspector(el) {
           commitDirty(); renderCanvas();
         }
       };
+      $('c-display').onchange = () => {
+        const m = $('c-display').value;
+        el.content.display = m;
+        // Drop legacy `hidden` so the new `display` field is authoritative.
+        delete el.content.hidden;
+        // Resize to a sensible default for the picked mode. Users can still
+        // resize after; this just gets them to a usable starting shape.
+        const sizes = { bar: [600, 80], button: [80, 80], icon: [60, 60], invisible: [60, 60] };
+        const sz = sizes[m] || sizes.bar;
+        el.size.w = sz[0];
+        el.size.h = sz[1];
+        $('c-controls-row').style.display = m === 'bar' ? '' : 'none';
+        markDirty(); renderCanvas(); renderInspector();
+      };
       $('c-controls').onchange = () => { el.content.controls = $('c-controls').checked; markDirty(); };
-      $('c-autoplay').onchange = () => { el.content.autoplay = $('c-autoplay').checked; markDirty(); };
+      $('c-autoplay').onchange = () => {
+        el.content.autoplay = $('c-autoplay').checked;
+        // Seed autoplayDelay from the visible input on first enable so the
+        // default (500ms) is actually persisted rather than silently dropped.
+        if (el.content.autoplay && el.content.autoplayDelay == null) {
+          el.content.autoplayDelay = parseInt($('c-autoplay-delay').value, 10) || 0;
+        }
+        $('c-autoplay-delay-row').style.display = el.content.autoplay ? '' : 'none';
+        markDirty();
+      };
+      $('c-autoplay-delay').oninput = () => {
+        el.content.autoplayDelay = parseInt($('c-autoplay-delay').value, 10) || 0;
+        markDirty();
+      };
       $('c-loop').onchange     = () => { el.content.loop     = $('c-loop').checked;     markDirty(); };
       $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
-      $('c-hidden').onchange   = () => { el.content.hidden   = $('c-hidden').checked;   markDirty(); renderCanvas(); };
       break;
+    case 'tts': {
+      // Populate voices on first paint and re-populate when the browser
+      // loads them async (Chrome fires voiceschanged shortly after start).
+      const sel = $('c-voice');
+      const populate = () => {
+        const voices = ('speechSynthesis' in window) ? (window.speechSynthesis.getVoices() || []) : [];
+        // Preserve current selection across repopulate.
+        const cur = el.content.voice || '';
+        sel.innerHTML = '<option value="">(default)</option>' +
+          voices.map(v => `<option value="${escAttr(v.name)}" ${v.name === cur ? 'selected' : ''}>${escAttr(v.name)} — ${escAttr(v.lang)}</option>`).join('');
+      };
+      populate();
+      if ('speechSynthesis' in window && !window._ttsVoicesBoundEditor) {
+        window._ttsVoicesBoundEditor = true;
+        window.speechSynthesis.addEventListener?.('voiceschanged', () => {
+          // Only repopulate if this inspector is still active.
+          if (document.getElementById('c-voice') === sel) populate();
+        });
+      }
+      $('c-text').oninput  = () => { el.content.text  = $('c-text').value;  markDirty(); };
+      $('c-voice').onchange = () => {
+        const v = $('c-voice').value;
+        if (v) el.content.voice = v; else delete el.content.voice;
+        markDirty();
+      };
+      $('c-lang').oninput   = () => {
+        const v = $('c-lang').value.trim();
+        if (v) el.content.lang = v; else delete el.content.lang;
+        markDirty();
+      };
+      $('c-rate').oninput   = () => { el.content.rate   = parseFloat($('c-rate').value)   || 1; markDirty(); };
+      $('c-pitch').oninput  = () => { el.content.pitch  = parseFloat($('c-pitch').value)  || 1; markDirty(); };
+      $('c-volume').oninput = () => { el.content.volume = parseFloat($('c-volume').value) || 1; markDirty(); };
+      $('c-display').onchange = () => {
+        const m = $('c-display').value;
+        el.content.display = m;
+        const sizes = { button: [80, 80], icon: [60, 60], invisible: [60, 60] };
+        const sz = sizes[m] || sizes.button;
+        el.size.w = sz[0];
+        el.size.h = sz[1];
+        markDirty(); renderCanvas(); renderInspector();
+      };
+      $('c-autoplay').onchange = () => {
+        el.content.autoplay = $('c-autoplay').checked;
+        if (el.content.autoplay && el.content.autoplayDelay == null) {
+          el.content.autoplayDelay = parseInt($('c-autoplay-delay').value, 10) || 0;
+        }
+        $('c-autoplay-delay-row').style.display = el.content.autoplay ? '' : 'none';
+        markDirty();
+      };
+      $('c-autoplay-delay').oninput = () => {
+        el.content.autoplayDelay = parseInt($('c-autoplay-delay').value, 10) || 0;
+        markDirty();
+      };
+      $('c-loop').onchange = () => { el.content.loop = $('c-loop').checked; markDirty(); };
+      $('c-tts-preview').onclick = () => {
+        if (!('speechSynthesis' in window)) return;
+        const text = (el.content.text || '').trim();
+        if (!text) return;
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        const voices = window.speechSynthesis.getVoices() || [];
+        if (el.content.voice) {
+          const v = voices.find(v => v.name === el.content.voice);
+          if (v) u.voice = v;
+        }
+        if (el.content.lang)   u.lang   = el.content.lang;
+        if (el.content.rate)   u.rate   = el.content.rate;
+        if (el.content.pitch)  u.pitch  = el.content.pitch;
+        if (el.content.volume) u.volume = el.content.volume;
+        window.speechSynthesis.speak(u);
+      };
+      $('c-tts-stop').onclick = () => {
+        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      };
+      break;
+    }
     case 'shape':
       $('c-shape-sel').onchange = () => { el.content.shape = $('c-shape-sel').value; markDirty(); renderCanvas(); renderInspector(); };
       wireColorPicker('c-fill', val => { el.content.fill = val; markDirty(); renderCanvas(); });
@@ -7221,6 +7521,7 @@ function addElement(type) {
   if (type === 'container') { w = 800; h = 600; }
   if (type === 'video' || type === 'gif') { w = 960; h = 540; } // 16:9
   if (type === 'audio') { w = 600; h = 80; }                    // skinny control bar
+  if (type === 'tts')   { w = 80;  h = 80; }                    // round play button
   if (type === 'chart')   { w = 900; h = 600; }                 // give axes room
   if (w > frameW) w = Math.max(40, Math.floor(frameW * 0.8));
   if (h > frameH) h = Math.max(40, Math.floor(frameH * 0.8));
@@ -7254,6 +7555,7 @@ function defaultContent(type) {
     case 'gif':   return { src: '', fit: 'contain' };
     case 'video': return { src: '', fit: 'contain', controls: true };
     case 'audio': return { src: '', controls: true };
+    case 'tts':   return { text: 'Hello from this slide.', rate: 1, pitch: 1, volume: 1 };
     case 'shape': return { shape: 'rect', fill: '#3366ff', radius: 16 };
     case 'code':  return { language: 'go', source: 'fmt.Println("hello")' };
     case 'embed': return { html: '<h1 style="font-family:sans-serif">Embed</h1>' };
@@ -7417,7 +7719,7 @@ async function saveNow() {
       if (res.conflicts) {
         mergeConflicts.push({ kind: 'slide', id, conflicts: res.conflicts });
       }
-      state.thumbHTML[id] = await api.render(id);
+      state.thumbHTML[id] = stripAutoplay(await api.render(id));
       state.slideTitles[id] = res.body.title || '';
       renderRail();
     })());

@@ -146,6 +146,10 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.AudioContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderAudio(b, el, style, c)
+	case "tts":
+		var c model.TTSContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderTTS(b, el, style, c)
 	case "shape":
 		var c model.ShapeContent
 		_ = json.Unmarshal(el.Content, &c)
@@ -195,8 +199,24 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 // data-slide-actions blob that the runtime parses once per slide. We still
 // emit data-el-id so the runtime (and other code: terminal, etc.) can find
 // the element to apply effects to.
+//
+// When the element has a per-click navigation action attached, we also emit
+// data-click-action (and data-click-slide-id / data-click-slide-index for
+// the "goto" kind). The viewer wires these into a click handler that calls
+// go() / openMenu(). The editor ignores them — selection on click is more
+// important during authoring.
 func animAttrs(el model.Element) string {
-	return ` data-el-id="` + html.EscapeString(el.ID) + `"`
+	out := ` data-el-id="` + html.EscapeString(el.ID) + `"`
+	if ca := el.ClickAction; ca != nil && ca.Kind != "" {
+		out += ` data-click-action="` + html.EscapeString(ca.Kind) + `"`
+		if ca.SlideID != "" {
+			out += ` data-click-slide-id="` + html.EscapeString(ca.SlideID) + `"`
+		}
+		if ca.SlideIndex > 0 {
+			out += fmt.Sprintf(` data-click-slide-index="%d"`, ca.SlideIndex)
+		}
+	}
+	return out
 }
 
 func elementStyle(el model.Element) string {
@@ -232,6 +252,11 @@ func elementStyle(el model.Element) string {
 	// padding shrinks the inner content area without growing the box.
 	if p := el.Padding; p != nil && (p.Top|p.Right|p.Bottom|p.Left) != 0 {
 		fmt.Fprintf(&s, "padding:%dpx %dpx %dpx %dpx;", p.Top, p.Right, p.Bottom, p.Left)
+	}
+	// Click-action elements get a pointer cursor so authors and viewers can
+	// see the affordance. Emitted before CustomCSS so authors can override.
+	if ca := el.ClickAction; ca != nil && ca.Kind != "" {
+		s.WriteString("cursor:pointer;")
 	}
 	if css := sanitizeCustomCSS(el.CustomCSS); css != "" {
 		s.WriteString(css)
@@ -340,14 +365,19 @@ func renderVideo(b *strings.Builder, el model.Element, style string, c model.Vid
 	if c.Controls {
 		attrs.WriteString(" controls")
 	}
-	if c.Autoplay {
+	// Delayed autoplay: omit the autoplay attribute and let the viewer's
+	// JS scheduler start playback after the delay. Without delay, emit the
+	// attribute so the browser handles it natively.
+	if c.Autoplay && c.AutoplayDelay <= 0 {
 		attrs.WriteString(" autoplay")
+	}
+	if c.Autoplay && c.AutoplayDelay > 0 {
+		fmt.Fprintf(&attrs, ` data-autoplay-delay="%d"`, c.AutoplayDelay)
 	}
 	if c.Loop {
 		attrs.WriteString(" loop")
 	}
-	// Browsers refuse to autoplay with sound; force muted on autoplay so it actually plays.
-	if c.Muted || c.Autoplay {
+	if c.Muted {
 		attrs.WriteString(" muted")
 	}
 	if c.Autoplay {
@@ -360,31 +390,119 @@ func renderVideo(b *strings.Builder, el model.Element, style string, c model.Vid
 		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), attrs.String(), html.EscapeString(fit))
 }
 
-func renderAudio(b *strings.Builder, el model.Element, style string, c model.AudioContent) {
-	var attrs strings.Builder
-	// Audio without controls and without autoplay would be invisible & silent;
-	// default the rendered tag to controls=on if neither is set.
-	// When Hidden is set, the author intends the audio to be driven by actions,
-	// so don't force controls on.
-	showControls := c.Controls || (!c.Autoplay && !c.Loop && !c.Hidden)
-	if showControls {
-		attrs.WriteString(" controls")
+// audioDisplay resolves the effective display mode for an audio element,
+// honoring the legacy Hidden flag for back-compat with older decks.
+func audioDisplay(c model.AudioContent) string {
+	if c.Hidden {
+		return "invisible"
 	}
-	if c.Autoplay {
+	switch c.Display {
+	case "button", "icon", "invisible":
+		return c.Display
+	default:
+		return "bar"
+	}
+}
+
+func renderAudio(b *strings.Builder, el model.Element, style string, c model.AudioContent) {
+	mode := audioDisplay(c)
+	var attrs strings.Builder
+	// Native control bar only for "bar" mode; button/icon use custom widgets
+	// and invisible has nothing to click on.
+	if mode == "bar" {
+		// Audio without controls and without autoplay would be invisible & silent;
+		// default the rendered tag to controls=on if neither is set.
+		showControls := c.Controls || (!c.Autoplay && !c.Loop)
+		if showControls {
+			attrs.WriteString(" controls")
+		}
+	}
+	// Delayed autoplay: see renderVideo for the rationale.
+	if c.Autoplay && c.AutoplayDelay <= 0 {
 		attrs.WriteString(" autoplay")
+	}
+	if c.Autoplay && c.AutoplayDelay > 0 {
+		fmt.Fprintf(&attrs, ` data-autoplay-delay="%d"`, c.AutoplayDelay)
 	}
 	if c.Loop {
 		attrs.WriteString(" loop")
 	}
-	if c.Muted || c.Autoplay {
+	if c.Muted {
 		attrs.WriteString(" muted")
 	}
+
 	wrapStyle := style
-	if c.Hidden {
+	if mode == "invisible" {
 		wrapStyle += "display:none;"
 	}
-	fmt.Fprintf(b, `<div class="el el-audio"%s style="%s"><audio src="%s"%s style="width:100%%;height:100%%;display:block"></audio></div>`,
-		animAttrs(el), wrapStyle, html.EscapeString(assetURL(c.Src)), attrs.String())
+	src := html.EscapeString(assetURL(c.Src))
+
+	switch mode {
+	case "button", "icon":
+		// Wrap a custom click target around an audio tag that has no native
+		// controls. Viewer JS toggles play/pause via the .audio-widget class.
+		// The audio element itself stays 0×0 but in the DOM so actions and
+		// the autoplay scheduler can still reach it.
+		fmt.Fprintf(b, `<div class="el el-audio"%s style="%s"><div class="audio-widget audio-widget-%s" data-state="paused"><audio src="%s"%s style="width:0;height:0;display:none"></audio></div></div>`,
+			animAttrs(el), wrapStyle, mode, src, attrs.String())
+	default: // "bar" and "invisible"
+		fmt.Fprintf(b, `<div class="el el-audio"%s style="%s"><audio src="%s"%s style="width:100%%;height:100%%;display:block"></audio></div>`,
+			animAttrs(el), wrapStyle, src, attrs.String())
+	}
+}
+
+// ttsDisplay resolves the effective display mode for a TTS element. Unlike
+// audio, there is no "bar" mode — SpeechSynthesis has no native UI.
+func ttsDisplay(c model.TTSContent) string {
+	switch c.Display {
+	case "icon", "invisible":
+		return c.Display
+	default:
+		return "button"
+	}
+}
+
+// renderTTS emits a wrapper that the viewer's wireTTSWidgets() picks up.
+// The text and all utterance params travel as data attributes; the viewer
+// constructs a SpeechSynthesisUtterance from them on play.
+func renderTTS(b *strings.Builder, el model.Element, style string, c model.TTSContent) {
+	mode := ttsDisplay(c)
+
+	var data strings.Builder
+	fmt.Fprintf(&data, ` data-tts-text="%s"`, html.EscapeString(c.Text))
+	if c.Voice != "" {
+		fmt.Fprintf(&data, ` data-tts-voice="%s"`, html.EscapeString(c.Voice))
+	}
+	if c.Lang != "" {
+		fmt.Fprintf(&data, ` data-tts-lang="%s"`, html.EscapeString(c.Lang))
+	}
+	if c.Rate > 0 {
+		fmt.Fprintf(&data, ` data-tts-rate="%g"`, c.Rate)
+	}
+	if c.Pitch > 0 {
+		fmt.Fprintf(&data, ` data-tts-pitch="%g"`, c.Pitch)
+	}
+	if c.Volume > 0 {
+		fmt.Fprintf(&data, ` data-tts-volume="%g"`, c.Volume)
+	}
+	if c.Autoplay {
+		if c.AutoplayDelay > 0 {
+			fmt.Fprintf(&data, ` data-tts-autoplay-delay="%d"`, c.AutoplayDelay)
+		} else {
+			data.WriteString(` data-tts-autoplay="1"`)
+		}
+	}
+	if c.Loop {
+		data.WriteString(` data-tts-loop="1"`)
+	}
+
+	wrapStyle := style
+	if mode == "invisible" {
+		wrapStyle += "display:none;"
+	}
+
+	fmt.Fprintf(b, `<div class="el el-tts"%s style="%s"><div class="tts-widget tts-widget-%s" data-state="paused"%s></div></div>`,
+		animAttrs(el), wrapStyle, mode, data.String())
 }
 
 // shapePolygons maps a shape name to a viewBox="0 0 100 100" polygon points string.

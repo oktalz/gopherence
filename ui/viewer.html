@@ -151,6 +151,40 @@
     user-select: none;
     pointer-events: none;
   }
+  /* Audio-consent banner. Shown once per session when the deck contains
+     autoplay audio/video, since browsers block unmuted autoplay without a
+     user gesture. Clicking either button grants the gesture. */
+  .audio-consent {
+    position: fixed;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: #1a1a1a;
+    color: #eee;
+    border: 1px solid #333;
+    border-radius: 6px;
+    padding: 12px 16px;
+    z-index: 400;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.5);
+  }
+  .audio-consent button {
+    background: #2a2a2a;
+    color: #eee;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 6px 12px;
+    font: inherit;
+    cursor: pointer;
+  }
+  .audio-consent[hidden] { display: none; }
+  .audio-consent button:hover { background: #333; }
+  .audio-consent button.primary { background: #2d6cdf; border-color: #2d6cdf; }
+  .audio-consent button.primary:hover { background: #3a7be8; }
 </style>
 </head>
 <body>
@@ -173,6 +207,11 @@
 </div>
 <div id="empty" class="empty" style="display: none;">No slides yet — POST /api/slide to create one.</div>
 <div class="blank-overlay" id="blank-overlay"></div>
+<div id="audio-consent" class="audio-consent" hidden>
+  <span>This deck plays audio. Enable sound?</span>
+  <button id="audio-consent-enable" class="primary" type="button">Enable audio</button>
+  <button id="audio-consent-mute" type="button">Keep muted</button>
+</div>
 
 <!-- Slide-picker menu. Hidden by default; toggled by the "menu" keybinding.
      Body filled by openMenu() — a thumbnail grid using server-rendered
@@ -358,14 +397,23 @@ function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
 
 // fetchVisibleSlideIDs filters out hidden slides for the viewer/print path.
 // Hidden slides remain in deck.slides for the editor; viewer skips them.
+// Also records, on `d`, whether any visible slide has autoplay media — the
+// banner code reads `d.__hasAutoplay` to decide whether to prompt.
 async function fetchVisibleSlideIDs(d) {
   const ids = d.slides || [];
   if (ids.length === 0) return [];
   try {
     const list = await fetch('/api/slides').then(r => r.json());
     const hidden = new Set();
-    for (const s of list) if (s && s.hidden) hidden.add(s.id);
-    return ids.filter(id => !hidden.has(id));
+    const autoplay = new Set();
+    for (const s of list) {
+      if (!s) continue;
+      if (s.hidden) hidden.add(s.id);
+      if (s.hasAutoplay) autoplay.add(s.id);
+    }
+    const visible = ids.filter(id => !hidden.has(id));
+    d.__hasAutoplay = visible.some(id => autoplay.has(id));
+    return visible;
   } catch {
     return ids;
   }
@@ -649,6 +697,185 @@ function contrastColor(bg) {
 
 // Editable code: <pre> is shown by default with full Prism highlighting. When
 // the user clicks the <pre>, we swap to a <textarea> so they can edit. On blur
+// wireClickActions attaches click handlers to elements that carry a
+// data-click-action attribute. The renderer emits this when an element has
+// a ClickAction set in its model. Supported kinds:
+//
+//   next | prev — same effect as the next/prev keybinding (plays click
+//                  cluster on the current slide first, then advances).
+//   menu        — opens the slide-picker overlay.
+//   goto        — jumps directly to a target slide identified by
+//                 data-click-slide-id (preferred) or data-click-slide-index
+//                 (1-based). Invalid targets are ignored.
+//
+// The handler is added with capture so it fires before any inner-element
+// behavior (e.g. a <video> control click) that would otherwise swallow it.
+// We do NOT preventDefault on the inner anchor of url-elements because the
+// click-action is mutually exclusive with the link in practice — authors
+// pick one or the other in the inspector. Inner controls inside media
+// elements still receive the click; the navigation is additive.
+function wireClickActions(root) {
+  if (!root) return;
+  root.querySelectorAll('[data-click-action]').forEach(el => {
+    if (el.dataset.clickActionWired) return;
+    el.dataset.clickActionWired = '1';
+    el.addEventListener('click', e => {
+      const kind = el.getAttribute('data-click-action') || '';
+      if (!kind) return;
+      e.preventDefault();
+      e.stopPropagation();
+      switch (kind) {
+        case 'next': go(1); break;
+        case 'prev': go(-1); break;
+        case 'menu':
+          if (menuIsOpen()) closeMenu(); else openMenu();
+          break;
+        case 'goto': {
+          const id = el.getAttribute('data-click-slide-id') || '';
+          let target = -1;
+          if (id) target = slideIDs.indexOf(id);
+          if (target < 0) {
+            const idx = parseInt(el.getAttribute('data-click-slide-index') || '0', 10);
+            if (idx > 0) target = idx - 1;
+          }
+          if (target < 0 || target >= slideIDs.length || target === cur) return;
+          cur = target;
+          showCurrent();
+          break;
+        }
+      }
+    });
+  });
+}
+
+// wireAudioWidgets wires the custom audio display modes (button, icon) so a
+// click toggles play/pause and the widget reflects state via data-state.
+// "bar" mode uses the browser's native control bar — nothing to wire.
+function wireAudioWidgets(root) {
+  root.querySelectorAll('.audio-widget').forEach(w => {
+    if (w.dataset.wired) return;
+    w.dataset.wired = '1';
+    const audio = w.querySelector('audio');
+    if (!audio) return;
+    w.addEventListener('click', () => {
+      if (audio.paused) {
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } else {
+        audio.pause();
+      }
+    });
+    audio.addEventListener('play',  () => w.dataset.state = 'playing');
+    audio.addEventListener('pause', () => w.dataset.state = 'paused');
+    audio.addEventListener('ended', () => w.dataset.state = 'paused');
+  });
+}
+
+// ─── TTS (Web Speech API) ─────────────────────────────────────────────────
+// SpeechSynthesis voices load asynchronously — getVoices() returns [] on the
+// first call in some browsers. We cache them and refresh on voiceschanged.
+let _ttsVoices = [];
+function ttsRefreshVoices() {
+  if (!('speechSynthesis' in window)) return;
+  _ttsVoices = window.speechSynthesis.getVoices() || [];
+}
+if ('speechSynthesis' in window) {
+  ttsRefreshVoices();
+  window.speechSynthesis.addEventListener?.('voiceschanged', ttsRefreshVoices);
+}
+
+// ttsPickVoice resolves a voice by display name, falling back to BCP-47 lang
+// match, then to the first voice. Returns null if SpeechSynthesis has no
+// voices yet (rare; the browser will pick a default).
+function ttsPickVoice(name, lang) {
+  if (!_ttsVoices.length) ttsRefreshVoices();
+  if (!_ttsVoices.length) return null;
+  if (name) {
+    const v = _ttsVoices.find(v => v.name === name);
+    if (v) return v;
+  }
+  if (lang) {
+    const v = _ttsVoices.find(v => v.lang === lang) ||
+              _ttsVoices.find(v => v.lang.startsWith(lang.split('-')[0]));
+    if (v) return v;
+  }
+  return null;
+}
+
+// ttsBuildUtterance constructs a SpeechSynthesisUtterance from a widget's
+// data-tts-* attributes. Returns null if there's no text to speak.
+function ttsBuildUtterance(widget) {
+  if (!('speechSynthesis' in window)) return null;
+  const text = widget.getAttribute('data-tts-text') || '';
+  if (!text.trim()) return null;
+  const u = new SpeechSynthesisUtterance(text);
+  const voice = widget.getAttribute('data-tts-voice') || '';
+  const lang  = widget.getAttribute('data-tts-lang')  || '';
+  const v = ttsPickVoice(voice, lang);
+  if (v) u.voice = v;
+  if (lang) u.lang = lang;
+  const rate   = parseFloat(widget.getAttribute('data-tts-rate'));
+  const pitch  = parseFloat(widget.getAttribute('data-tts-pitch'));
+  const volume = parseFloat(widget.getAttribute('data-tts-volume'));
+  if (!isNaN(rate)   && rate   > 0) u.rate   = rate;
+  if (!isNaN(pitch)  && pitch  > 0) u.pitch  = pitch;
+  if (!isNaN(volume) && volume > 0) u.volume = volume;
+  return u;
+}
+
+// ttsSpeak starts speech for a widget and tracks state. Each widget is at
+// most one active utterance at a time; replaying cancels the prior one.
+// Loop is honored by re-queueing onend. State mirrors audio widget:
+// data-state = 'playing' | 'paused'.
+function ttsSpeak(widget) {
+  if (!('speechSynthesis' in window)) return;
+  const u = ttsBuildUtterance(widget);
+  if (!u) return;
+  // Cancel any prior speech globally so we don't stack utterances when the
+  // user mashes play. SpeechSynthesis is single-channel anyway.
+  window.speechSynthesis.cancel();
+  const loop = widget.getAttribute('data-tts-loop') === '1';
+  u.onstart = () => widget.dataset.state = 'playing';
+  u.onend   = () => {
+    if (loop && widget.isConnected && widget.dataset.state === 'playing') {
+      // Re-speak with a fresh utterance (some browsers reject reusing one).
+      ttsSpeak(widget);
+      return;
+    }
+    widget.dataset.state = 'paused';
+  };
+  u.onerror = () => widget.dataset.state = 'paused';
+  window.speechSynthesis.speak(u);
+}
+
+// ttsStop cancels speech for a single widget by clearing global state. With
+// only one speech channel, "stopping this one" and "stopping all" are the
+// same operation.
+function ttsStop(widget) {
+  if (!('speechSynthesis' in window)) return;
+  window.speechSynthesis.cancel();
+  if (widget) widget.dataset.state = 'paused';
+}
+
+// ttsStopAll cancels any speech across the whole page. Called when leaving
+// a slide so the outgoing slide's TTS doesn't bleed into the next.
+function ttsStopAll() {
+  if (!('speechSynthesis' in window)) return;
+  window.speechSynthesis.cancel();
+}
+
+function wireTTSWidgets(root) {
+  if (!root) return;
+  root.querySelectorAll('.tts-widget').forEach(w => {
+    if (w.dataset.wired) return;
+    w.dataset.wired = '1';
+    w.addEventListener('click', () => {
+      if (w.dataset.state === 'playing') ttsStop(w);
+      else ttsSpeak(w);
+    });
+  });
+}
+
 // (or after a typing pause), we re-highlight from the textarea's value and
 // swap the <pre> back into view.
 function wireEditableCodes(root) {
@@ -1030,10 +1257,60 @@ async function playCluster(cluster) {
 }
 
 
+// Media playback positions, keyed by element data-el-id. Captured before the
+// outgoing slide is torn down and restored on the next visit so returning to
+// a slide picks up where the audio/video left off. Lives only in memory —
+// reload starts fresh.
+const mediaPositions = new Map();
+
+// captureMediaPositions walks the given root and records currentTime for
+// each audio/video element keyed by its wrapping element's data-el-id.
+function captureMediaPositions(root) {
+  if (!root) return;
+  root.querySelectorAll('.el-audio, .el-video').forEach(wrap => {
+    const id = wrap.getAttribute('data-el-id');
+    if (!id) return;
+    const m = wrap.querySelector('audio, video');
+    if (!m) return;
+    // currentTime can be 0 if the user never started it — still store it
+    // so a one-frame seek doesn't surprise on return.
+    mediaPositions.set(id, m.currentTime || 0);
+  });
+}
+
+// restoreMediaPositions seeks each media element on the new slide to its
+// saved position (if any) and suppresses any autoplay attributes/markers so
+// the element doesn't restart from 0 on return.
+function restoreMediaPositions(root) {
+  if (!root) return;
+  root.querySelectorAll('.el-audio, .el-video').forEach(wrap => {
+    const id = wrap.getAttribute('data-el-id');
+    if (!id) return;
+    if (!mediaPositions.has(id)) return;
+    const m = wrap.querySelector('audio, video');
+    if (!m) return;
+    // Suppress autoplay (native and delayed) so this visit doesn't restart
+    // from 0. The element stays paused; the user (or actions) can resume.
+    m.removeAttribute('autoplay');
+    m.removeAttribute('data-autoplay-delay');
+    m.autoplay = false;
+    const t = mediaPositions.get(id);
+    const seek = () => { try { m.currentTime = t; } catch {} };
+    // Seeking requires metadata; if it's not ready yet, defer.
+    if (m.readyState >= 1) seek();
+    else m.addEventListener('loadedmetadata', seek, { once: true });
+  });
+}
+
 // opts.instant   — skip transition animation (first load, remote deck reload)
 // opts.targetStep — reveal steps up to this index after the slide loads (remote sync)
 async function showCurrent(opts = {}) {
   if (slideIDs.length === 0) return;
+  // Snapshot positions on the outgoing slide before it's replaced.
+  captureMediaPositions(activeScaler);
+  // SpeechSynthesis is global — cancel anything still speaking so it doesn't
+  // bleed into the next slide.
+  ttsStopAll();
   const id = slideIDs[cur];
 
   // Fetch slide JSON (for transition config + notes) and rendered HTML in parallel.
@@ -1061,14 +1338,28 @@ async function showCurrent(opts = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'slide-wrap';
   wrap.innerHTML = html;
+  // Restore any saved playback positions and strip autoplay markers from
+  // media that already has a position. Runs before applyAudioPolicy and
+  // scheduleDelayedAutoplay so neither acts on suppressed elements.
+  restoreMediaPositions(wrap);
+  // Apply the audio policy on the wrap *before* it's in the DOM so a 'mute'
+  // choice catches the autoplay media before the browser starts it.
+  applyAudioPolicy(wrap);
   inactiveScaler.innerHTML = '';
   inactiveScaler.appendChild(wrap);
+  // Schedule delayed-autoplay media for the new slide. No-op if the user
+  // hasn't granted the gesture yet — the consent click re-runs it against
+  // activeScaler. Native-autoplay media is handled by the browser as usual.
+  scheduleDelayedAutoplay(wrap);
   if (window.Prism) Prism.highlightAllUnder(inactiveScaler);
   if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(inactiveScaler);
   wireEditableCodes(inactiveScaler);
   wireTerminals(inactiveScaler);
   wireMermaids(inactiveScaler);
   wireQRCodes(inactiveScaler);
+  wireAudioWidgets(inactiveScaler);
+  wireTTSWidgets(inactiveScaler);
+  wireClickActions(inactiveScaler);
   if (window.Slides && window.Slides.chart) {
     window.Slides.chart.renderChartsIn(inactiveScaler, deck && deck.theme);
   }
@@ -1259,6 +1550,10 @@ function runActiveMedia() {
     const p = m.play();
     if (p && typeof p.catch === 'function') p.catch(() => {});
   });
+  // TTS widgets: speak each one. ttsSpeak() cancels any in-flight utterance
+  // first, so multiple widgets on one slide end up speaking the last one —
+  // a SpeechSynthesis limitation, not something to paper over here.
+  root.querySelectorAll('.tts-widget').forEach(w => ttsSpeak(w));
 }
 
 // ─── Slide-picker menu ───────────────────────────────────────────────────
@@ -1460,7 +1755,129 @@ if (presenterLink) {
 }
 
 window.addEventListener('resize', fitScale);
-loadDeck();
+
+// ─── Audio consent banner ─────────────────────────────────────────────────
+//
+// Browsers block unmuted autoplay until the page has received a user gesture.
+// When the deck contains any autoplay audio/video, we surface a banner so
+// the click counts as that gesture.
+//   • 'enable' → play autoplay media unmuted.
+//   • 'mute'   → force `muted` on autoplay media so it still plays silently.
+// The choice lives only for the current page load — every refresh re-prompts.
+// Without a choice, autoplay falls back to whatever the browser allows
+// (typically: nothing, until the user presses a navigation key).
+
+let audioChoice = null;
+function getAudioChoice() { return audioChoice; }
+function setAudioChoice(v) { audioChoice = v; }
+
+// AUTOPLAY_SELECTOR matches both native-autoplay media and the delayed
+// variant (data-autoplay-delay) the renderer emits when AutoplayDelay > 0.
+const AUTOPLAY_SELECTOR = 'audio[autoplay], video[autoplay], audio[data-autoplay-delay], video[data-autoplay-delay]';
+
+// TTS_AUTOPLAY_SELECTOR matches TTS widgets that want to speak on slide
+// enter (immediate or delayed). The viewer treats these the same way as
+// autoplay <audio>/<video>: they're gated on the audio-consent gesture.
+const TTS_AUTOPLAY_SELECTOR = '.tts-widget[data-tts-autoplay], .tts-widget[data-tts-autoplay-delay]';
+
+// applyAudioPolicy runs against a freshly-rendered scaler. When the user
+// picked 'mute', any autoplay <audio>/<video> is muted before the browser
+// gets a chance to fire its autoplay logic. Delayed-autoplay elements are
+// included so the JS-driven .play() below also starts muted.
+function applyAudioPolicy(root) {
+  if (!root) return;
+  if (getAudioChoice() !== 'mute') return;
+  root.querySelectorAll(AUTOPLAY_SELECTOR).forEach(m => {
+    m.muted = true;
+    m.setAttribute('muted', '');
+  });
+}
+
+// scheduleDelayedAutoplay finds [data-autoplay-delay] media in root and
+// schedules .play() after each element's delay. Only fires when the user
+// has granted the gesture (enable or mute); otherwise the banner click
+// will re-run this against activeScaler. Once an element is scheduled it
+// gets a marker so we don't double-schedule on retry.
+function scheduleDelayedAutoplay(root) {
+  if (!root) return;
+  if (!getAudioChoice()) return;
+  root.querySelectorAll('audio[data-autoplay-delay], video[data-autoplay-delay]').forEach(m => {
+    if (m.dataset.autoplayScheduled === '1') return;
+    m.dataset.autoplayScheduled = '1';
+    const delay = parseInt(m.getAttribute('data-autoplay-delay'), 10) || 0;
+    setTimeout(() => {
+      // Slide may have changed by now — bail if the element is detached.
+      if (!m.isConnected) return;
+      const p = m.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }, delay);
+  });
+  // TTS: immediate-autoplay speaks now; delayed waits its configured ms.
+  // Both paths share the "scheduled" marker so a re-run can't double-fire.
+  root.querySelectorAll(TTS_AUTOPLAY_SELECTOR).forEach(w => {
+    if (w.dataset.autoplayScheduled === '1') return;
+    w.dataset.autoplayScheduled = '1';
+    const delay = parseInt(w.getAttribute('data-tts-autoplay-delay'), 10) || 0;
+    if (delay > 0) {
+      setTimeout(() => { if (w.isConnected) ttsSpeak(w); }, delay);
+    } else {
+      ttsSpeak(w);
+    }
+  });
+}
+
+// maybeShowAudioConsent surfaces the banner if the deck has autoplay media
+// and the user hasn't decided yet on this page load.
+function maybeShowAudioConsent() {
+  if (!deck || !deck.__hasAutoplay) return;
+  if (getAudioChoice()) return;
+  const el = document.getElementById('audio-consent');
+  if (el) el.hidden = false;
+}
+
+function hideAudioConsent() {
+  const el = document.getElementById('audio-consent');
+  if (el) el.hidden = true;
+}
+
+// retryAutoplay walks the active slide and asks any autoplay media to play
+// now. Called after the user grants the gesture so media that the browser
+// silently refused on first render starts playing. Native-autoplay media
+// gets an immediate .play(); delayed-autoplay media is handed off to the
+// scheduler so its configured delay still applies.
+function retryAutoplay() {
+  if (!activeScaler) return;
+  activeScaler.querySelectorAll('audio[autoplay], video[autoplay]').forEach(m => {
+    const p = m.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  });
+  // scheduleDelayedAutoplay handles both delayed audio/video and TTS
+  // (immediate + delayed) once the consent gesture has landed.
+  scheduleDelayedAutoplay(activeScaler);
+}
+
+// Any click anywhere on the page while the banner is open counts as the
+// user gesture. Clicking "Keep muted" records the mute choice; every other
+// click — including the "Enable audio" button or anywhere outside the
+// banner — is treated as Enable. Capture phase so we see the click before
+// any slide-content handler can stop it.
+document.addEventListener('click', e => {
+  const banner = document.getElementById('audio-consent');
+  if (!banner || banner.hidden) return;
+  const muteBtn = document.getElementById('audio-consent-mute');
+  if (muteBtn && muteBtn.contains(e.target)) {
+    setAudioChoice('mute');
+    hideAudioConsent();
+    applyAudioPolicy(activeScaler);
+    scheduleDelayedAutoplay(activeScaler);
+    return;
+  }
+  setAudioChoice('enable');
+  hideAudioConsent();
+  retryAutoplay();
+}, true);
+
+loadDeck().then(maybeShowAudioConsent);
 </script>
 </body>
 </html>

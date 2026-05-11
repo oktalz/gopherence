@@ -859,6 +859,10 @@ func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
 		ID     string `json:"id"`
 		Title  string `json:"title,omitempty"`
 		Hidden bool   `json:"hidden,omitempty"`
+		// HasAutoplay is true when the slide contains at least one audio or
+		// video element with autoplay enabled. The viewer uses it to decide
+		// whether to show the "enable audio" consent banner at startup.
+		HasAutoplay bool `json:"hasAutoplay,omitempty"`
 	}
 	out := make([]summary, 0, len(deck.Slides))
 	for _, id := range deck.Slides {
@@ -867,9 +871,27 @@ func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
 			out = append(out, summary{ID: id})
 			continue
 		}
-		out = append(out, summary{ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden})
+		out = append(out, summary{ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden, HasAutoplay: slideHasAutoplay(sl)})
 	}
 	writeJSON(w, out)
+}
+
+// slideHasAutoplay reports whether any audio, video, or TTS element on the
+// slide has autoplay enabled. Element.Content is json.RawMessage, so we
+// decode the minimal shape we need rather than the full type.
+func slideHasAutoplay(sl model.Slide) bool {
+	for _, el := range sl.Elements {
+		switch el.Type {
+		case "audio", "video", "tts":
+			var probe struct {
+				Autoplay bool `json:"autoplay"`
+			}
+			if err := json.Unmarshal(el.Content, &probe); err == nil && probe.Autoplay {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *deps) createSlide(w http.ResponseWriter, r *http.Request) {

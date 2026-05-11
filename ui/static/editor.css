@@ -1127,3 +1127,86 @@ html, body {
   font-size: 11px;
   padding: 4px 8px;
 }
+
+/* ─── Audio widgets (display modes other than "bar") ─────────────────────
+   Same shapes as the viewer; see viewer.css for the canonical version. */
+.audio-widget {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+.audio-widget-button {
+  background: #2d6cdf;
+  color: #fff;
+  border-radius: 9999px;
+  font-size: 0;
+}
+.audio-widget-button::before {
+  content: '';
+  display: block;
+  width: 40%;
+  height: 40%;
+  background: currentColor;
+  clip-path: polygon(20% 0, 100% 50%, 20% 100%);
+}
+.audio-widget-button[data-state="playing"]::before {
+  /* See viewer.css for the rationale: the polygon clip-path can't punch a
+     hole, so pause bars are painted with a linear-gradient instead. */
+  clip-path: none;
+  background: linear-gradient(to right,
+    currentColor 0%, currentColor 35%,
+    transparent  35%, transparent  65%,
+    currentColor 65%, currentColor 100%);
+}
+.audio-widget-icon {
+  color: #444;
+  font-size: 0;
+}
+.audio-widget-icon::before {
+  content: '';
+  display: block;
+  width: 70%;
+  height: 70%;
+  background: currentColor;
+  clip-path: polygon(0 35%, 30% 35%, 60% 10%, 60% 90%, 30% 65%, 0 65%);
+}
+
+/* ─── TTS widgets ──────────────────────────────────────────────────────── */
+/* Same shapes as viewer.css. */
+.tts-widget {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+.tts-widget-button {
+  background: #6c4adf;
+  color: #fff;
+  border-radius: 9999px;
+  font-size: 0;
+}
+.tts-widget-button::before {
+  content: '';
+  display: block;
+  width: 40%;
+  height: 40%;
+  background: currentColor;
+  clip-path: polygon(20% 0, 100% 50%, 20% 100%);
+}
+.tts-widget-icon {
+  color: #444;
+  font-size: 0;
+}
+.tts-widget-icon::before {
+  content: '';
+  display: block;
+  width: 70%;
+  height: 70%;
+  background: currentColor;
+  clip-path: polygon(10% 10%, 90% 10%, 90% 70%, 35% 70%, 20% 95%, 22% 70%, 10% 70%);
+}

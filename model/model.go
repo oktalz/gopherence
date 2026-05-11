@@ -130,7 +130,27 @@ type Element struct {
 	LockPosition bool            `json:"lockPosition,omitempty"` // when true, user drag/arrow-nudge can't move the element. Slide actions still write position freely.
 	Padding      *Padding        `json:"padding,omitempty"`      // inner padding on the element box; rendered with box-sizing:border-box so it eats into the visible content area without changing position/size
 	CustomCSS    string          `json:"customCSS,omitempty"`
+	ClickAction  *ClickAction    `json:"clickAction,omitempty"`  // viewer-side click handler; nil = no action
 	Content      json.RawMessage `json:"content"`
+}
+
+// ClickAction makes an element act as a navigation control in the viewer.
+// The editor never invokes it (selection-on-click still wins); only the
+// viewer wires it up. Kind is one of:
+//
+//   - "next":   advance one click-step / one slide (same as the next-slide key)
+//   - "prev":   go back one click-step / one slide
+//   - "menu":   open the slide-picker overlay
+//   - "goto":   jump to the slide whose ID is SlideID; falls back to the
+//               1-based index in SlideIndex when SlideID is empty.
+//
+// An unknown Kind renders as no-op (cursor still becomes pointer in the
+// editor preview but the viewer ignores the click). New kinds can be added
+// without a migration since this is a discriminated union by string.
+type ClickAction struct {
+	Kind       string `json:"kind"`
+	SlideID    string `json:"slideId,omitempty"`    // for kind="goto"
+	SlideIndex int    `json:"slideIndex,omitempty"` // 1-based fallback for kind="goto" when SlideID is empty
 }
 
 // Padding is the per-side inner padding (in canvas px) applied to an element's
@@ -209,20 +229,55 @@ type VideoContent struct {
 	Fit      string `json:"fit,omitempty"`      // contain | cover
 	Controls bool   `json:"controls,omitempty"` // show native controls
 	Autoplay bool   `json:"autoplay,omitempty"`
-	Loop     bool   `json:"loop,omitempty"`
-	Muted    bool   `json:"muted,omitempty"`
-	Poster   string `json:"poster,omitempty"`
+	// AutoplayDelay delays autoplay by this many milliseconds after the slide
+	// renders. Renderer emits data-autoplay-delay; the viewer schedules .play()
+	// instead of relying on the browser's autoplay attribute.
+	AutoplayDelay int    `json:"autoplayDelay,omitempty"`
+	Loop          bool   `json:"loop,omitempty"`
+	Muted         bool   `json:"muted,omitempty"`
+	Poster        string `json:"poster,omitempty"`
 }
 
 type AudioContent struct {
 	Src      string `json:"src"`
 	Controls bool   `json:"controls,omitempty"`
 	Autoplay bool   `json:"autoplay,omitempty"`
-	Loop     bool   `json:"loop,omitempty"`
-	Muted    bool   `json:"muted,omitempty"`
-	// Hidden keeps the element in the DOM (so slide actions can play/pause/seek it)
-	// but invisible in the viewer.
+	// AutoplayDelay — see VideoContent.AutoplayDelay.
+	AutoplayDelay int  `json:"autoplayDelay,omitempty"`
+	Loop          bool `json:"loop,omitempty"`
+	Muted         bool `json:"muted,omitempty"`
+	// Display selects the audio widget style:
+	//   "" / "bar"    — native browser control bar (default)
+	//   "button"      — a single round play/pause button
+	//   "icon"        — small speaker icon (click to play/pause)
+	//   "invisible"   — no visible UI; audio stays in DOM for actions
+	Display string `json:"display,omitempty"`
+	// Hidden is the legacy invisible flag; superseded by Display="invisible"
+	// but still honored when loading older decks.
 	Hidden bool `json:"hidden,omitempty"`
+}
+
+// TTSContent speaks Text via the browser's Web Speech API (SpeechSynthesis).
+// Shape mirrors AudioContent: same Display modes, Autoplay/AutoplayDelay/Loop
+// semantics, and the same "invisible in viewer but in DOM" trick so the
+// run-all-media action can reach it.
+//
+// Voice is matched by display name (e.g. "Google US English"); Lang is a
+// BCP-47 hint ("en-US") used when the named voice isn't available. Rate
+// (0.1–10), Pitch (0–2), Volume (0–1) match SpeechSynthesisUtterance.
+type TTSContent struct {
+	Text          string  `json:"text"`
+	Voice         string  `json:"voice,omitempty"`
+	Lang          string  `json:"lang,omitempty"`
+	Rate          float64 `json:"rate,omitempty"`
+	Pitch         float64 `json:"pitch,omitempty"`
+	Volume        float64 `json:"volume,omitempty"`
+	Autoplay      bool    `json:"autoplay,omitempty"`
+	AutoplayDelay int     `json:"autoplayDelay,omitempty"`
+	Loop          bool    `json:"loop,omitempty"`
+	// Display: "" / "button" (default) | "icon" | "invisible".
+	// No "bar" mode — SpeechSynthesis has no native UI to expose.
+	Display string `json:"display,omitempty"`
 }
 
 type ShapeContent struct {
