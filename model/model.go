@@ -21,6 +21,11 @@ type Deck struct {
 	// their own. Per-slide Transition still overrides it.
 	Transition *Transition `json:"transition,omitempty"`
 
+	// ViewerAuth gates the public viewer (/, /view, /print) behind a login
+	// when set. Zero value (nil or Mode=="" / "off") means no gate — the
+	// pre-feature behavior is preserved for every existing deck.
+	ViewerAuth *ViewerAuth `json:"viewerAuth,omitempty"`
+
 	// Version is bumped by the store on every write. Clients pass it back via
 	// If-Match on PUT to detect concurrent edits; older files default to 0.
 	Version int64 `json:"version,omitempty"`
@@ -33,6 +38,57 @@ type Deck struct {
 type Canvas struct {
 	Width  int `json:"width"`
 	Height int `json:"height"`
+}
+
+// ViewerAuth controls the public-viewer login gate.
+//
+//   - "off" (or zero value): no gate. Anyone with the URL can view.
+//   - "shared": one passcode for everyone. The user picks any username on
+//     login (used for presence/audit). Secret lives in .viewer-passcode.json.
+//   - "users": per-user accounts in .viewer-users.json. Each user has their
+//     own bcrypt-hashed password.
+//
+// The mode is on-disk in deck.json; secrets are sidecars so the manifest
+// stays safe to commit.
+//
+// Fields is the list of extra inputs the login page renders below the
+// passcode (e.g. phone, employee ID). Captured per session — values live
+// in the auth token and ride along on presence so /admin can see them.
+// They are NOT persisted past the session.
+type ViewerAuth struct {
+	Mode   string            `json:"mode"`
+	Fields []ViewerAuthField `json:"fields,omitempty"`
+}
+
+// ViewerAuthField defines one extra input on the viewer-login form.
+//
+//   - Name is the machine key used in the wire payload and in CSV
+//     headers; lowercase, no spaces.
+//   - Label is shown next to the input.
+//   - Type drives the HTML input type (text|email|tel|number); on phone
+//     keyboards "tel" and "number" pop the numeric pad.
+//   - Required, when true, rejects empty submissions on the server.
+//   - Placeholder is the grey hint text rendered inside the input.
+type ViewerAuthField struct {
+	Name        string `json:"name"`
+	Label       string `json:"label"`
+	Type        string `json:"type"`
+	Required    bool   `json:"required,omitempty"`
+	Placeholder string `json:"placeholder,omitempty"`
+}
+
+const (
+	ViewerAuthOff    = "off"
+	ViewerAuthShared = "shared"
+	ViewerAuthUsers  = "users"
+)
+
+// ViewerAuthMode returns the configured mode, treating nil/empty as "off".
+func (d Deck) ViewerAuthMode() string {
+	if d.ViewerAuth == nil || d.ViewerAuth.Mode == "" {
+		return ViewerAuthOff
+	}
+	return d.ViewerAuth.Mode
 }
 
 func DefaultCanvas() Canvas {

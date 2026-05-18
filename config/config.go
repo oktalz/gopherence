@@ -13,6 +13,18 @@ type Config struct {
 	Dir     string
 	Version bool
 	NoAdmin bool
+
+	// Reverse-HTTP tunnel (github.com/oktalz/reverse-http). Optional: when
+	// RhttpAddr is empty the tunnel is not started and the server only serves
+	// the local listener. When set, the same mux is exposed via mTLS to the
+	// configured proxy in addition to the local listener.
+	RhttpAddr       string // proxy host:port (also enables the feature)
+	RhttpSNI        string // TLS SNI sent to the proxy; defaults to host part of RhttpAddr
+	RhttpCert       string // path to client mTLS cert (PEM)
+	RhttpKey        string // path to client mTLS key  (PEM)
+	RhttpCA         string // path to CA bundle used to verify the proxy (PEM)
+	RhttpConns      int    // parallel connection slots; defaults to 1 when zero
+	RhttpMaxStreams int    // SETTINGS_MAX_CONCURRENT_STREAMS per tunnel; 0 uses rhttp's default (100)
 }
 
 func Get() Config {
@@ -23,10 +35,17 @@ func Get() Config {
 	// SLIDES_ADDRESS is the new env var; SLIDES_ADDR is kept for back-compat.
 	defaultAddr := envStr("SLIDES_ADDRESS", envStr("SLIDES_ADDR", "127.0.0.1"))
 	c := Config{
-		Addr:    defaultAddr,
-		Port:    envInt("SLIDES_PORT", 8080),
-		Dir:     envStr("SLIDES_DIR", ""),
-		NoAdmin: envBool("SLIDES_NO_ADMIN", false),
+		Addr:       defaultAddr,
+		Port:       envInt("SLIDES_PORT", 8080),
+		Dir:        envStr("SLIDES_DIR", ""),
+		NoAdmin:    envBool("SLIDES_NO_ADMIN", false),
+		RhttpAddr:       envStr("SLIDES_RHTTP_ADDR", ""),
+		RhttpSNI:        envStr("SLIDES_RHTTP_SNI", ""),
+		RhttpCert:       envStr("SLIDES_RHTTP_CERT", ""),
+		RhttpKey:        envStr("SLIDES_RHTTP_KEY", ""),
+		RhttpCA:         envStr("SLIDES_RHTTP_CA", ""),
+		RhttpConns:      envInt("SLIDES_RHTTP_CONNS", 1),
+		RhttpMaxStreams: envInt("SLIDES_RHTTP_MAX_STREAMS", 0),
 	}
 	flag.StringVar(&c.Addr, "address", c.Addr, "bind address (default 127.0.0.1; use 0.0.0.0 for all interfaces)")
 	flag.StringVar(&c.Addr, "addr", c.Addr, "alias for --address (deprecated)")
@@ -34,6 +53,13 @@ func Get() Config {
 	flag.StringVar(&c.Dir, "dir", c.Dir, "deck directory (default: cwd)")
 	flag.BoolVar(&c.Version, "version", false, "print version and exit")
 	flag.BoolVar(&c.NoAdmin, "no-admin", c.NoAdmin, "disable passcode auth (allow all edits)")
+	flag.StringVar(&c.RhttpAddr, "rhttp-addr", c.RhttpAddr, "reverse-http proxy host:port (enables the tunnel when non-empty)")
+	flag.StringVar(&c.RhttpSNI, "rhttp-sni", c.RhttpSNI, "TLS SNI for the reverse-http proxy (defaults to host of --rhttp-addr)")
+	flag.StringVar(&c.RhttpCert, "rhttp-cert", c.RhttpCert, "PEM client cert for reverse-http mTLS")
+	flag.StringVar(&c.RhttpKey, "rhttp-key", c.RhttpKey, "PEM client key for reverse-http mTLS")
+	flag.StringVar(&c.RhttpCA, "rhttp-ca", c.RhttpCA, "PEM CA bundle used to verify the reverse-http proxy (optional; empty = system root CAs)")
+	flag.IntVar(&c.RhttpConns, "rhttp-conns", c.RhttpConns, "number of parallel reverse-http connection slots")
+	flag.IntVar(&c.RhttpMaxStreams, "rhttp-max-streams", c.RhttpMaxStreams, "max concurrent streams per reverse-http tunnel (0 = library default, 100)")
 	flag.Parse()
 	return c
 }

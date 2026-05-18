@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>slides — editor</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/static/editor.css">
 <link rel="stylesheet" href="/static/animations.css">
 <link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
@@ -30,6 +31,7 @@
     <a href="/presenter" target="_blank">Presenter</a>
     <a href="/view" target="_blank">View</a>
     <a href="/print" target="_blank">Print</a>
+    <a href="/admin" target="_blank">Admin</a>
   </div>
 
   <div class="rail">
@@ -229,6 +231,40 @@
 <script src="/static/qrcode/qrcode.min.js"></script>
 <script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
+<script>
+  // Editor-side fetch shim: when a deck has viewer-auth on, the public
+  // read APIs (/api/deck, /api/slide…) require a bearer that the editor
+  // already has in sessionStorage. Plain fetch() call sites in editor.js
+  // would otherwise 401 here even though we're signed in. This shim
+  // attaches Authorization + X-CSRF-Token to every same-origin /api/
+  // request; with viewer-auth off it's harmless extra headers.
+  //
+  // Unlike the viewer shim we do NOT redirect to /login on 401 — the
+  // editor has its own SlidesAuth.authedFetch + modal flow for handling
+  // expired editor sessions, and a redirect here would skip that.
+  (function () {
+    const orig = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      init = init || {};
+      const url = (typeof input === 'string') ? input
+                : (input && input.url) ? input.url : '';
+      const sameOrigin = url.startsWith('/') || url.startsWith(location.origin);
+      if (!sameOrigin || url.indexOf('/api/') === -1) return orig(input, init);
+      const baseHeaders = init.headers || (typeof input !== 'string' ? input.headers : undefined);
+      const headers = new Headers(baseHeaders || {});
+      const tok = sessionStorage.getItem('slides:authToken');
+      if (tok && !headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + tok);
+      const method = (init.method
+                   || (typeof input !== 'string' ? input.method : 'GET')
+                   || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+        const csrf = sessionStorage.getItem('slides:authCsrf');
+        if (csrf && !headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', csrf);
+      }
+      return orig(input, { ...init, headers, credentials: init.credentials || 'omit' });
+    };
+  })();
+</script>
 <script src="/static/markdown.js"></script>
 <script src="/static/shared-sse.js"></script>
 <script src="/static/editor.js"></script>

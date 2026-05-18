@@ -16,13 +16,15 @@ import (
 )
 
 const (
-	deckFile     = "deck.json"
-	passcodeFile = ".passcode.json"
-	slidesDir    = "slides"
-	assetsDir    = "assets"
-	historyDir   = ".history" // sibling of slides/, holds versioned snapshots
-	deckPerm     = 0o644
-	deckDPerm    = 0o755
+	deckFile         = "deck.json"
+	passcodeFile     = ".passcode.json"
+	viewerPassFile   = ".viewer-passcode.json"
+	viewerUsersFile  = ".viewer-users.json"
+	slidesDir        = "slides"
+	assetsDir        = "assets"
+	historyDir       = ".history" // sibling of slides/, holds versioned snapshots
+	deckPerm         = 0o644
+	deckDPerm        = 0o755
 
 	// historyKeep is the number of past versions retained per entity (slide or
 	// deck). Older versions are pruned after each write. Slides are small JSON,
@@ -222,6 +224,96 @@ func (s *Store) WritePasscode(p Passcode) error {
 	// hashed credential never lands in source control by accident.
 	if err := s.ensureGitignore(passcodeFile); err != nil {
 		log.Printf("warn: passcode written but .gitignore update failed: %v", err)
+	}
+	return nil
+}
+
+// ViewerUser is one entry in .viewer-users.json. Same shape as Passcode but
+// the username is the lookup key, not just an audit string.
+type ViewerUser struct {
+	Username string `json:"username"`
+	Hash     string `json:"hash"` // bcrypt
+}
+
+// ViewerUsers is the on-disk shape of .viewer-users.json — a list of users
+// with bcrypt-hashed passwords. Order is the order the admin added them.
+type ViewerUsers struct {
+	Users []ViewerUser `json:"users"`
+}
+
+// ReadViewerPasscode returns the shared-mode viewer passcode sidecar.
+// (false, nil) means no file — the deck has not been configured for shared
+// viewer auth yet.
+func (s *Store) ReadViewerPasscode() (Passcode, bool, error) {
+	var p Passcode
+	b, err := os.ReadFile(filepath.Join(s.root, viewerPassFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return p, false, nil
+	}
+	if err != nil {
+		return p, false, err
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return p, false, fmt.Errorf("decode viewer passcode: %w", err)
+	}
+	return p, true, nil
+}
+
+func (s *Store) WriteViewerPasscode(p Passcode) error {
+	m := s.lockFor("@viewer-passcode")
+	m.Lock()
+	defer m.Unlock()
+	if err := writeJSONAtomic(filepath.Join(s.root, viewerPassFile), p); err != nil {
+		return err
+	}
+	if err := s.ensureGitignore(viewerPassFile); err != nil {
+		log.Printf("warn: viewer passcode written but .gitignore update failed: %v", err)
+	}
+	return nil
+}
+
+// DeleteViewerPasscode removes the shared-mode sidecar. Used when the admin
+// switches viewer-auth mode away from "shared". Missing file is not an error.
+func (s *Store) DeleteViewerPasscode() error {
+	m := s.lockFor("@viewer-passcode")
+	m.Lock()
+	defer m.Unlock()
+	err := os.Remove(filepath.Join(s.root, viewerPassFile))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// ReadViewerUsers returns the per-user list. Missing file → empty list, not
+// an error (a freshly configured deck just has no users yet).
+func (s *Store) ReadViewerUsers() (ViewerUsers, error) {
+	var u ViewerUsers
+	b, err := os.ReadFile(filepath.Join(s.root, viewerUsersFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return u, nil
+	}
+	if err != nil {
+		return u, err
+	}
+	if err := json.Unmarshal(b, &u); err != nil {
+		return u, fmt.Errorf("decode viewer users: %w", err)
+	}
+	return u, nil
+}
+
+func (s *Store) WriteViewerUsers(u ViewerUsers) error {
+	m := s.lockFor("@viewer-users")
+	m.Lock()
+	defer m.Unlock()
+	if u.Users == nil {
+		u.Users = []ViewerUser{}
+	}
+	if err := writeJSONAtomic(filepath.Join(s.root, viewerUsersFile), u); err != nil {
+		return err
+	}
+	if err := s.ensureGitignore(viewerUsersFile); err != nil {
+		log.Printf("warn: viewer users written but .gitignore update failed: %v", err)
 	}
 	return nil
 }

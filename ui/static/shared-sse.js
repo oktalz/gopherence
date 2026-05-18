@@ -34,10 +34,23 @@
   // Each channel = one server SSE endpoint. The URL builder runs on the
   // leader at the moment it opens the EventSource, so query params can be
   // dynamic (e.g. NoAdmin's ?username=).
+  // withAuth appends ?token=<bearer> to an SSE URL when one is in
+  // sessionStorage. EventSource has no header support, so the server
+  // accepts the bearer via query param as a fallback. With viewer-auth
+  // off (the default), there's no token and the URL is unchanged — the
+  // server's middleware is a pass-through too, so it all keeps working.
+  function withAuth(url) {
+    let tok = '';
+    try { tok = sessionStorage.getItem('slides:authToken') || ''; } catch {}
+    if (!tok) return url;
+    const sep = url.indexOf('?') === -1 ? '?' : '&';
+    return url + sep + 'token=' + encodeURIComponent(tok);
+  }
+
   const CHANNELS = {
-    slide:    { url: () => '/api/slide/events',    events: ['goto'] },
-    deck:     { url: () => '/api/deck/events',     events: ['deck'] },
-    terminal: { url: () => '/api/terminal/events', events: ['run'] },
+    slide:    { url: () => withAuth('/api/slide/events'),    events: ['goto'] },
+    deck:     { url: () => withAuth('/api/deck/events'),     events: ['deck'] },
+    terminal: { url: () => withAuth('/api/terminal/events'), events: ['begin', 'line', 'run'] },
     presence: {
       // The leader tab might be a viewer/presenter that never loaded the
       // NoAdmin module from editor.js. Read the persisted no-admin email
@@ -47,13 +60,17 @@
       url: () => {
         let email = '';
         try { email = (localStorage.getItem('slides.email') || '').trim().toLowerCase(); } catch {}
+        let base;
         if (!/^\S+@\S+\.\S+$/.test(email)) {
           if (window.NoAdmin && window.NoAdmin.urlWithName) {
-            return window.NoAdmin.urlWithName('/api/presence/events');
+            base = window.NoAdmin.urlWithName('/api/presence/events');
+          } else {
+            base = '/api/presence/events';
           }
-          return '/api/presence/events';
+        } else {
+          base = '/api/presence/events?username=' + encodeURIComponent(email);
         }
-        return '/api/presence/events?username=' + encodeURIComponent(email);
+        return withAuth(base);
       },
       events: ['presence'],
     },

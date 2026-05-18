@@ -145,6 +145,19 @@ func Start(cfg config.Config) error {
 
 	mux := http.NewServeMux()
 	shutdown := handlers.Register(mux, st, handlers.Options{NoAdmin: cfg.NoAdmin})
+	rootHandler := handlers.SecurityHeaders(mux)
+
+	rhttpOn, rhttpSNI, err := startReverseHTTP(cfg, rootHandler)
+	if err != nil {
+		return err
+	}
+	if rhttpOn {
+		conns := cfg.RhttpConns
+		if conns <= 0 {
+			conns = 1
+		}
+		log.Printf("slides: reverse-http tunnel enabled, dialing %s (SNI=%q, conns=%d)", cfg.RhttpAddr, rhttpSNI, conns)
+	}
 
 	if cfg.NoAdmin {
 		log.Printf("slides: --no-admin set, passcode checks DISABLED — anyone with network access can edit, write files, and run commands")
@@ -155,7 +168,7 @@ func Start(cfg config.Config) error {
 	addr := cfg.Addr + ":" + strconv.Itoa(cfg.Port)
 	srv := &http.Server{
 		Addr:    addr,
-		Handler: handlers.SecurityHeaders(mux),
+		Handler: rootHandler,
 
 		// ReadHeaderTimeout closes slowloris-style header floods quickly.
 		// ReadTimeout caps total request *body* read time — but not too

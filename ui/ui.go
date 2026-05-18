@@ -21,6 +21,9 @@ var Presenter []byte
 //go:embed login.html
 var Login []byte
 
+//go:embed static/favicon.svg
+var DefaultFavicon []byte
+
 //go:embed static
 var staticFS embed.FS
 

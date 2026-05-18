@@ -1,0 +1,850 @@
+package handlers
+
+import (
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/oktalz/slides/model"
+	"github.com/oktalz/slides/store"
+	"golang.org/x/crypto/bcrypt"
+)
+
+// serveAdmin renders the /admin page. Gated by pageGate, so it requires an
+// editor session — viewers and unauthenticated callers never see it.
+func (d *deps) serveAdmin(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(adminHTML)
+}
+
+// adminConnections returns the current presence snapshot, augmented with
+// each session's expiry (so the table can show "expires in 4h"). Editor-only.
+//
+// We compute everything under one set of locks to keep the view consistent;
+// stale entries already get expired by presenceJanitor on its own cadence,
+// so we don't try to filter here.
+func (d *deps) adminConnections(w http.ResponseWriter, _ *http.Request) {
+	d.presMu.Lock()
+	snapshot := make([]PresenceState, 0, len(d.presStates))
+	for _, st := range d.presStates {
+		snapshot = append(snapshot, st)
+	}
+	d.presMu.Unlock()
+	// Newest-active first; the admin glance is usually "who's here right now".
+	sort.Slice(snapshot, func(i, j int) bool {
+		return snapshot[i].LastSeen > snapshot[j].LastSeen
+	})
+	writeJSON(w, map[string]any{
+		"connections": snapshot,
+		"now":         time.Now().UnixMilli(),
+	})
+}
+
+// putViewerAuthMode sets the deck-level viewer-auth mode and extra-field
+// list. Body: {mode: "off"|"shared"|"users", fields: [{name,label,type,
+// required,placeholder}, ...]}. Either piece may be omitted to leave the
+// other untouched — that way the admin page can save the mode without
+// requiring the field list to be present in every request.
+//
+// Switching to "off" clears both the mode and the field list because
+// neither makes sense without a gate.
+func (d *deps) putViewerAuthMode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode   *string                 `json:"mode"`
+		Fields *[]model.ViewerAuthField `json:"fields"`
+	}
+	if !decodeJSON(w, r, maxBodySmall, &req) {
+		return
+	}
+	deck, err := d.st.ReadDeck()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	if req.Mode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.Mode))
+		switch mode {
+		case model.ViewerAuthOff, model.ViewerAuthShared, model.ViewerAuthUsers:
+		default:
+			http.Error(w, "invalid mode", http.StatusBadRequest)
+			return
+		}
+		if mode == model.ViewerAuthOff {
+			deck.ViewerAuth = nil
+		} else {
+			if deck.ViewerAuth == nil {
+				deck.ViewerAuth = &model.ViewerAuth{Mode: mode}
+			} else {
+				deck.ViewerAuth.Mode = mode
+			}
+		}
+	}
+	if req.Fields != nil && deck.ViewerAuth != nil {
+		fields := sanitizeAuthFields(*req.Fields)
+		deck.ViewerAuth.Fields = fields
+	}
+	written, err := d.st.WriteDeck(deck)
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	d.notifyDeck(r, "deck", "")
+	writeJSON(w, written)
+}
+
+// sanitizeAuthFields normalizes a user-supplied field list. Drops entries
+// with empty names, lower-cases keys, defaults the type to "text" for
+// anything we don't recognize, trims labels/placeholders. Returns a fresh
+// slice so the caller doesn't have to worry about aliasing.
+func sanitizeAuthFields(in []model.ViewerAuthField) []model.ViewerAuthField {
+	out := make([]model.ViewerAuthField, 0, len(in))
+	seen := map[string]bool{}
+	for _, f := range in {
+		name := strings.ToLower(strings.TrimSpace(f.Name))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		t := strings.ToLower(strings.TrimSpace(f.Type))
+		switch t {
+		case "text", "email", "tel", "number":
+		default:
+			t = "text"
+		}
+		label := strings.TrimSpace(f.Label)
+		if label == "" {
+			label = name
+		}
+		out = append(out, model.ViewerAuthField{
+			Name:        name,
+			Label:       label,
+			Type:        t,
+			Required:    f.Required,
+			Placeholder: strings.TrimSpace(f.Placeholder),
+		})
+	}
+	return out
+}
+
+// putViewerPasscode (re)sets the shared-mode viewer passcode. Body shape:
+// {passcode: "..."}. Bcrypt-hashed on the way in. Idempotent — calling
+// twice with the same input is fine.
+func (d *deps) putViewerPasscode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Passcode string `json:"passcode"`
+	}
+	if !decodeJSON(w, r, maxBodySmall, &req) {
+		return
+	}
+	if len(req.Passcode) < 6 {
+		http.Error(w, "passcode too short (min 6 chars)", http.StatusBadRequest)
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Passcode), 12)
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := d.st.WriteViewerPasscode(store.Passcode{Username: "", Hash: string(hash)}); err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// listViewerUsers returns the per-user list, hash-stripped. The hash is
+// never sent over the wire even to admins; rotating someone's password
+// means setting a new one, not reading the old.
+func (d *deps) listViewerUsers(w http.ResponseWriter, _ *http.Request) {
+	u, err := d.st.ReadViewerUsers()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	names := make([]string, 0, len(u.Users))
+	for _, vu := range u.Users {
+		names = append(names, vu.Username)
+	}
+	writeJSON(w, map[string]any{"users": names})
+}
+
+// addViewerUser creates or replaces a per-user entry. Idempotent —
+// re-POSTing with the same username rotates the password.
+func (d *deps) addViewerUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Passcode string `json:"passcode"`
+	}
+	if !decodeJSON(w, r, maxBodySmall, &req) {
+		return
+	}
+	username := strings.ToLower(strings.TrimSpace(req.Username))
+	if username == "" {
+		http.Error(w, "username required", http.StatusBadRequest)
+		return
+	}
+	if len(req.Passcode) < 6 {
+		http.Error(w, "passcode too short (min 6 chars)", http.StatusBadRequest)
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Passcode), 12)
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	u, err := d.st.ReadViewerUsers()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	updated := false
+	for i := range u.Users {
+		if strings.EqualFold(u.Users[i].Username, username) {
+			u.Users[i].Username = username
+			u.Users[i].Hash = string(hash)
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		u.Users = append(u.Users, store.ViewerUser{Username: username, Hash: string(hash)})
+	}
+	if err := d.st.WriteViewerUsers(u); err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deleteViewerUser removes one user by username. Body: {username: "..."}.
+// 404 when the user doesn't exist; 200/204 otherwise. Idempotent enough
+// for an admin retry to be safe.
+func (d *deps) deleteViewerUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+	}
+	if !decodeJSON(w, r, maxBodySmall, &req) {
+		return
+	}
+	username := strings.ToLower(strings.TrimSpace(req.Username))
+	if username == "" {
+		http.Error(w, "username required", http.StatusBadRequest)
+		return
+	}
+	u, err := d.st.ReadViewerUsers()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	found := -1
+	for i := range u.Users {
+		if strings.EqualFold(u.Users[i].Username, username) {
+			found = i
+			break
+		}
+	}
+	if found < 0 {
+		http.Error(w, "no such user", http.StatusNotFound)
+		return
+	}
+	u.Users = append(u.Users[:found], u.Users[found+1:]...)
+	if err := d.st.WriteViewerUsers(u); err != nil {
+		httpErr(w, err)
+		return
+	}
+	// Drop any active session for that user so removing access takes
+	// effect immediately — otherwise their token would remain valid up to
+	// the 12h expiry.
+	d.authMu.Lock()
+	for tok, entry := range d.tokens {
+		if entry.role == roleViewer && strings.EqualFold(entry.username, username) {
+			delete(d.tokens, tok)
+		}
+	}
+	d.authMu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// adminHTML is the embedded /admin page. Kept here (rather than in ui/)
+// because admin.go is the only place referring to it and bundling its own
+// .html through embed adds more ceremony than it saves.
+//
+// The page is the operator's single console for the deck:
+//   - "Connections" — live presence snapshot, refreshed every 3s.
+//   - "Viewer Access" — mode picker (off/shared/users) + the credential UI
+//     that matches the mode: a shared passcode field, or a user list.
+//
+// Style is intentionally plain — the same CSP that gates the rest of the
+// app accepts inline styles today, but if that tightens later this page
+// has no external CSS that needs migrating to nonces.
+var adminHTML = []byte(`<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>slides — admin</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+  body { margin:0; font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#181818; color:#ddd; }
+  header { padding:18px 24px; border-bottom:1px solid #2a2a2a; display:flex; align-items:center; gap:16px; }
+  header h1 { margin:0; font-size:18px; font-weight:600; }
+  header .links a { color:#7ab; margin-right:12px; text-decoration:none; }
+  main { padding:18px 24px; display:flex; flex-direction:column; gap:32px; }
+  section h2 { font-size:14px; text-transform:uppercase; letter-spacing:0.6px; color:#bbb; margin:0 0 12px; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { padding:8px 10px; border-bottom:1px solid #2a2a2a; text-align:left; font-size:13px; }
+  th { font-size:11px; text-transform:uppercase; color:#888; letter-spacing:0.5px; }
+  tr.role-editor td.role-cell { color:#9c9; }
+  tr.role-viewer td.role-cell { color:#9bf; }
+  .badge { display:inline-block; padding:2px 6px; border-radius:3px; background:#2a2a2a; color:#bbb; font-size:11px; }
+  .muted { color:#888; }
+  .row { display:flex; gap:8px; align-items:center; margin-bottom:8px; }
+  .row label { color:#aaa; font-size:12px; min-width:90px; }
+  input[type=text], input[type=email], input[type=password], select { background:#111; color:#eee; border:1px solid #444; border-radius:4px; padding:6px 8px; font:inherit; font-size:13px; min-width:200px; }
+  button { background:#2a2a2a; color:#eee; border:1px solid #444; border-radius:4px; padding:6px 12px; font:inherit; font-size:13px; cursor:pointer; }
+  button.primary { background:#007acc; border-color:#007acc; color:#fff; }
+  button.danger { background:#5a2222; border-color:#7a2a2a; color:#fff; }
+  button:hover { filter:brightness(1.1); }
+  #count { color:#888; font-size:13px; }
+  .err { color:#ff8080; margin-bottom:8px; min-height:18px; }
+  .ok  { color:#9c9; font-size:12px; margin-left:6px; }
+  .mode-help { color:#888; font-size:12px; margin:-4px 0 12px; }
+  /* Sortable headers: chevron after the active column indicates direction. */
+  th.sortable { cursor:pointer; user-select:none; }
+  th.sortable:hover { color:#ddd; }
+  th.sortable .arrow { color:#888; margin-left:4px; font-size:10px; }
+  /* Stale rows: heartbeat stopped; row stays visible but visually faded. */
+  tr.stale td { color:#666; }
+  tr.stale td .badge { opacity:0.5; }
+  .toolbar { display:flex; gap:14px; align-items:center; margin-bottom:8px; font-size:13px; }
+  .toolbar label { color:#aaa; cursor:pointer; }
+</style>
+</head><body>
+<header>
+  <h1>Admin</h1>
+  <span class="links" style="margin-left:auto;">
+    <a href="/editor">Editor</a>
+    <a href="/presenter">Presenter</a>
+    <a href="/view">Viewer</a>
+  </span>
+</header>
+<main>
+  <section>
+    <h2>Connections <span id="count"></span>
+      <button id="export-csv" style="float:right;margin-top:-4px;">Export CSV</button>
+    </h2>
+    <div id="conn-err" class="err"></div>
+    <div class="toolbar">
+      <label><input type="checkbox" id="keep-stale"> Keep entries after heartbeat stops</label>
+    </div>
+    <table>
+      <thead><tr id="conn-head"></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Viewer Access</h2>
+    <div id="va-err" class="err"></div>
+    <div class="row">
+      <label for="va-mode">Mode</label>
+      <select id="va-mode">
+        <option value="off">Off — anyone can view (default)</option>
+        <option value="shared">Shared passcode — one secret for all viewers</option>
+        <option value="users">Per-user accounts — each viewer logs in with their own username + password</option>
+      </select>
+      <span id="va-mode-saved" class="ok"></span>
+    </div>
+    <div class="mode-help" id="va-mode-help"></div>
+
+    <div id="va-shared" hidden>
+      <div class="row">
+        <label for="va-shared-pass">Passcode</label>
+        <input type="password" id="va-shared-pass" placeholder="(at least 6 chars)" autocomplete="new-password">
+        <button id="va-shared-save" class="primary">Save passcode</button>
+        <span id="va-shared-saved" class="ok"></span>
+      </div>
+    </div>
+
+    <div id="va-users" hidden>
+      <div class="row">
+        <label for="va-user-name">Username</label>
+        <input type="text" id="va-user-name" placeholder="alice@example.com">
+        <input type="password" id="va-user-pass" placeholder="password (min 6)" autocomplete="new-password">
+        <button id="va-user-add" class="primary">Add / update</button>
+        <span id="va-user-saved" class="ok"></span>
+      </div>
+      <table>
+        <thead><tr><th>Username</th><th></th></tr></thead>
+        <tbody id="va-user-rows"></tbody>
+      </table>
+    </div>
+
+    <div id="va-fields-section" hidden style="margin-top:18px;">
+      <h3 style="font-size:13px;color:#bbb;margin:0 0 6px;">Extra inputs on login</h3>
+      <div class="mode-help" style="margin:0 0 8px;">Collected per session and shown in the Connections table. Values are not persisted past the session.</div>
+      <table>
+        <thead><tr>
+          <th>Name</th><th>Label</th><th>Type</th><th>Required</th><th>Placeholder</th><th></th>
+        </tr></thead>
+        <tbody id="va-fields-rows"></tbody>
+      </table>
+      <div style="margin-top:8px;display:flex;gap:8px;align-items:center;">
+        <button id="va-fields-add">+ Add field</button>
+        <button id="va-fields-save" class="primary">Save fields</button>
+        <span id="va-fields-saved" class="ok"></span>
+      </div>
+    </div>
+  </section>
+</main>
+<script src="/static/auth.js"></script>
+<script>
+  const $ = id => document.getElementById(id);
+
+  // ---------- Connections ----------
+  // lastSnapshot is the freshest server response; CSV export reads from
+  // it so the file matches what's on screen right now.
+  let lastSnapshot = null;
+  // currentFields are the deck's configured login extras. Populated from
+  // /api/viewer/status on load (and after the admin saves new fields).
+  // Each entry adds a sortable column to the connections table.
+  let currentFields = [];
+
+  // FIXED_COLS are the always-present columns in the connections table.
+  // Field columns are appended dynamically per currentFields. Splitting
+  // them this way keeps sort keys, CSV export, and table headers
+  // generated from a single source of truth.
+  const FIXED_COLS = [
+    { key: 'username', label: 'User' },
+    { key: 'role',     label: 'Role' },
+    { key: 'device',   label: 'Device' },
+    { key: 'os',       label: 'OS' },
+    { key: 'browser',  label: 'Browser' },
+    { key: 'slideId',  label: 'Slide' },
+    { key: 'lastSeen', label: 'Last seen' },
+  ];
+
+  function allCols() {
+    return FIXED_COLS.concat(
+      currentFields.map(f => ({ key: 'field:' + f.name, label: f.label, fieldName: f.name }))
+    );
+  }
+
+  // renderConnHeader rebuilds the <thead> row. Called on init and after
+  // the field list changes; the click handlers attach to the freshly
+  // built elements so we don't have to manage them piecemeal.
+  function renderConnHeader() {
+    const head = $('conn-head');
+    head.innerHTML = '';
+    allCols().forEach(c => {
+      const th = document.createElement('th');
+      th.className = 'sortable';
+      th.dataset.key = c.key;
+      th.textContent = c.label + ' ';
+      const arrow = document.createElement('span');
+      arrow.className = 'arrow';
+      th.appendChild(arrow);
+      th.addEventListener('click', () => {
+        if (sortKey === c.key) {
+          sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+          sortKey = c.key;
+          sortDir = (c.key === 'lastSeen') ? 'desc' : 'asc';
+        }
+        renderConnections();
+      });
+      head.appendChild(th);
+    });
+    updateSortIndicators();
+  }
+  // history is the union of every session we've seen since page load,
+  // keyed by sessionId. Each entry carries a "live" flag (was in the
+  // last server snapshot) plus the last connection payload we saw, so
+  // "X ago" still renders accurately after a session expires server-
+  // side. Used to support "keep entries after heartbeat stops" — without
+  // it, the server's 10s TTL would silently drop rows.
+  const history = new Map();
+  // Sort state: column key + direction. Default mirrors what the server
+  // already sorts by (newest activity first) so the initial render
+  // matches operator expectations from before this change.
+  let sortKey = 'lastSeen';
+  let sortDir = 'desc';
+
+  function fmtAgo(ms, now) {
+    const d = Math.max(0, (now - ms) / 1000);
+    if (d < 5) return 'just now';
+    if (d < 60) return Math.floor(d) + 's ago';
+    if (d < 3600) return Math.floor(d/60) + 'm ago';
+    return Math.floor(d/3600) + 'h ago';
+  }
+
+  // sortValue extracts the comparable key for a connection row. Strings
+  // are lowered for case-insensitive sort; numbers stay numeric so
+  // "Last seen" orders correctly. Missing values land at the bottom on
+  // both directions so "?" rows don't bubble to the top of an asc sort.
+  // Keys of the form "field:<name>" select from the per-session fields
+  // map sent by the server.
+  function sortValue(c, key) {
+    if (key && key.indexOf('field:') === 0) {
+      const name = key.slice(6);
+      return ((c.fields && c.fields[name]) || '').toLowerCase();
+    }
+    const ua = c.ua || {};
+    switch (key) {
+      case 'username': return (c.username || '').toLowerCase();
+      case 'role':     return (c.role || '').toLowerCase();
+      case 'device':   return (ua.device || '').toLowerCase();
+      case 'os':       return (ua.os || '').toLowerCase();
+      case 'browser':  return (ua.browser || '').toLowerCase();
+      case 'slideId':  return (c.slideId || '').toLowerCase();
+      case 'lastSeen': return c.lastSeen || 0;
+    }
+    return '';
+  }
+
+  function cmp(a, b) {
+    if (a === b) return 0;
+    if (a === '' || a === null || a === undefined) return 1;
+    if (b === '' || b === null || b === undefined) return -1;
+    return a < b ? -1 : 1;
+  }
+
+  // updateSortIndicators paints the chevron on the active column header
+  // and clears the others. Cheap to call on every render.
+  function updateSortIndicators() {
+    document.querySelectorAll('th.sortable').forEach(th => {
+      const arrow = th.querySelector('.arrow');
+      if (!arrow) return;
+      arrow.textContent = th.dataset.key === sortKey
+        ? (sortDir === 'asc' ? '▲' : '▼') : '';
+    });
+  }
+
+  // renderConnections paints the table from the merged history map.
+  // Filtering by keep-stale, sorting, and "X ago" rendering all happen
+  // here — the fetch loop just feeds data in and asks for a redraw.
+  function renderConnections() {
+    const keepStale = $('keep-stale').checked;
+    const now = (lastSnapshot && lastSnapshot.now) || Date.now();
+    let entries = Array.from(history.values());
+    if (!keepStale) entries = entries.filter(e => e.live);
+    entries.sort((x, y) => {
+      const r = cmp(sortValue(x, sortKey), sortValue(y, sortKey));
+      return sortDir === 'asc' ? r : -r;
+    });
+
+    const rows = $('rows');
+    rows.innerHTML = '';
+    entries.forEach(c => {
+      const tr = document.createElement('tr');
+      tr.className = 'role-' + (c.role || 'unknown');
+      if (!c.live) tr.classList.add('stale');
+      const ua = c.ua || {};
+      const make = (text, html) => {
+        const td = document.createElement('td');
+        if (html) td.innerHTML = html; else td.textContent = text;
+        return td;
+      };
+      tr.appendChild(make(c.username || '(anon)'));
+      const roleTd = make(null, '<span class="badge">' + (c.role || '?') + '</span>');
+      roleTd.classList.add('role-cell');
+      tr.appendChild(roleTd);
+      tr.appendChild(make(ua.device || '?'));
+      tr.appendChild(make(ua.os || '?'));
+      tr.appendChild(make(ua.browser || '?'));
+      tr.appendChild(make(c.slideId || '—'));
+      const ago = fmtAgo(c.lastSeen, now);
+      tr.appendChild(make(c.live ? ago : ago + ' (stale)'));
+      // Dynamic field columns in the same order as the header.
+      currentFields.forEach(f => {
+        const v = (c.fields && c.fields[f.name]) || '';
+        tr.appendChild(make(v || '—'));
+      });
+      rows.appendChild(tr);
+    });
+
+    const liveCount = Array.from(history.values()).filter(e => e.live).length;
+    const total = entries.length;
+    $('count').textContent = '· ' + liveCount + ' connected'
+      + (keepStale && total > liveCount ? ' · ' + (total - liveCount) + ' stale' : '');
+    updateSortIndicators();
+  }
+
+  async function tickConnections() {
+    try {
+      const r = await SlidesAuth.authedFetch('/api/admin/connections');
+      if (!r.ok) { $('conn-err').textContent = 'fetch failed: ' + r.status; return; }
+      $('conn-err').textContent = '';
+      const j = await r.json();
+      lastSnapshot = j;
+      // Mark every history entry stale by default, then revive the ones
+      // that appear in the snapshot. Anything that stays stale either
+      // gets dropped on next render (keep-stale unchecked) or sticks
+      // around with a faded row.
+      history.forEach(e => { e.live = false; });
+      (j.connections || []).forEach(c => {
+        const copy = Object.assign({}, c, { live: true });
+        history.set(c.sessionId, copy);
+      });
+      renderConnections();
+    } catch (e) {
+      $('conn-err').textContent = 'network error: ' + e.message;
+    }
+  }
+
+  // Header click handlers are attached inside renderConnHeader since the
+  // <th> elements are built dynamically (fixed cols + per-field cols).
+
+  $('keep-stale').addEventListener('change', renderConnections);
+
+  renderConnHeader();
+  tickConnections();
+  setInterval(tickConnections, 3000);
+
+  // ---------- CSV export ----------
+  //
+  // The exported file mirrors the on-screen columns plus a couple of
+  // raw fields the operator may want offline (raw UA, ISO timestamp).
+  // RFC 4180 quoting: wrap a field in double quotes when it contains
+  // a comma, quote, newline, or CR, and escape interior quotes by
+  // doubling them. csvCell does that uniformly so every field is safe.
+  function csvCell(v) {
+    if (v === null || v === undefined) return '';
+    const s = String(v);
+    if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+  function buildCSV(snap) {
+    const fixedCols = ['username','role','device','os','browser','slideId','lastSeen','lastSeenISO','userAgent','sessionId'];
+    const extraCols = currentFields.map(f => f.name);
+    const lines = [fixedCols.concat(extraCols).join(',')];
+    (snap && snap.connections || []).forEach(c => {
+      const ua = c.ua || {};
+      const iso = c.lastSeen ? new Date(c.lastSeen).toISOString() : '';
+      const row = [
+        csvCell(c.username),
+        csvCell(c.role),
+        csvCell(ua.device),
+        csvCell(ua.os),
+        csvCell(ua.browser),
+        csvCell(c.slideId),
+        csvCell(c.lastSeen),
+        csvCell(iso),
+        csvCell(ua.raw),
+        csvCell(c.sessionId),
+      ];
+      currentFields.forEach(f => {
+        row.push(csvCell(c.fields && c.fields[f.name]));
+      });
+      lines.push(row.join(','));
+    });
+    return lines.join('\r\n') + '\r\n';
+  }
+  $('export-csv').onclick = () => {
+    if (!lastSnapshot) { $('conn-err').textContent = 'no snapshot yet — wait a moment'; return; }
+    const csv = buildCSV(lastSnapshot);
+    // BOM lets Excel auto-detect UTF-8 on open. Harmless for everything
+    // else (Numbers, LibreOffice, command-line parsers all strip it).
+    // Written as the \ufeff JS escape so this file stays plain ASCII —
+    // a literal U+FEFF embedded in a Go source breaks the compiler.
+    const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    a.download = 'slides-connections-' + stamp + '.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  // ---------- Viewer Access ----------
+  const MODE_HELP = {
+    off: 'Anyone with the deck URL can open the viewer. (Default.)',
+    shared: 'All viewers share one passcode. Each viewer also picks a display name on login (used for the audit list above).',
+    users: 'Provision each viewer below. Removing a user immediately ends their active sessions.',
+  };
+
+  function flash(elId, msg) {
+    const el = $(elId);
+    el.textContent = msg;
+    setTimeout(() => { el.textContent = ''; }, 1500);
+  }
+
+  function applyModeUI(mode) {
+    $('va-mode').value = mode;
+    $('va-mode-help').textContent = MODE_HELP[mode] || '';
+    $('va-shared').hidden = mode !== 'shared';
+    $('va-users').hidden  = mode !== 'users';
+    // Extra-input editor only makes sense when there's a gate at all,
+    // so it's visible for any non-off mode.
+    $('va-fields-section').hidden = mode === 'off';
+    if (mode === 'users') refreshUsers();
+  }
+
+  async function loadStatus() {
+    try {
+      const r = await fetch('/api/viewer/status');
+      if (!r.ok) return;
+      const j = await r.json();
+      applyModeUI(j.mode || 'off');
+      currentFields = (j.fields || []).map(f => Object.assign({}, f));
+      renderFieldEditor();
+      renderConnHeader();
+      renderConnections();
+    } catch {}
+  }
+
+  // ---------- Field editor ----------
+  //
+  // Local working copy: rows stay editable until the admin clicks "Save
+  // fields". On save we POST the cleaned list and re-render — both so
+  // the editor reflects server normalization (lower-cased names, trimmed
+  // strings) and so a stale row index doesn't survive a server-side
+  // dedupe.
+  function renderFieldEditor() {
+    const tbody = $('va-fields-rows');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+    currentFields.forEach((f, i) => {
+      const tr = document.createElement('tr');
+      tr.appendChild(td(inputEl('text', f.name, v => { currentFields[i].name = v; }, 'phone')));
+      tr.appendChild(td(inputEl('text', f.label, v => { currentFields[i].label = v; }, 'Phone number')));
+      tr.appendChild(td(selectEl(['text','email','tel','number'], f.type || 'text', v => { currentFields[i].type = v; })));
+      tr.appendChild(td(checkboxEl(!!f.required, v => { currentFields[i].required = v; })));
+      tr.appendChild(td(inputEl('text', f.placeholder || '', v => { currentFields[i].placeholder = v; }, 'optional hint')));
+      const rm = document.createElement('button');
+      rm.className = 'danger'; rm.textContent = 'Remove';
+      rm.onclick = () => { currentFields.splice(i, 1); renderFieldEditor(); };
+      tr.appendChild(td(rm));
+      tbody.appendChild(tr);
+    });
+  }
+  function td(child) { const e = document.createElement('td'); e.appendChild(child); return e; }
+  function inputEl(type, value, onChange, placeholder) {
+    const el = document.createElement('input');
+    el.type = type; el.value = value || ''; if (placeholder) el.placeholder = placeholder;
+    el.style.minWidth = '120px';
+    el.oninput = () => onChange(el.value);
+    return el;
+  }
+  function selectEl(opts, value, onChange) {
+    const el = document.createElement('select');
+    opts.forEach(o => {
+      const opt = document.createElement('option');
+      opt.value = o; opt.textContent = o;
+      if (o === value) opt.selected = true;
+      el.appendChild(opt);
+    });
+    el.onchange = () => onChange(el.value);
+    return el;
+  }
+  function checkboxEl(value, onChange) {
+    const el = document.createElement('input');
+    el.type = 'checkbox'; el.checked = !!value;
+    el.onchange = () => onChange(el.checked);
+    return el;
+  }
+
+  $('va-fields-add').onclick = () => {
+    currentFields.push({ name: '', label: '', type: 'text', required: false, placeholder: '' });
+    renderFieldEditor();
+  };
+
+  $('va-fields-save').onclick = async () => {
+    try {
+      const r = await SlidesAuth.authedFetch('/api/deck/viewer-auth', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: currentFields }),
+      });
+      if (!r.ok) { $('va-err').textContent = await r.text(); return; }
+      $('va-err').textContent = '';
+      // Pull fresh state so server-side normalization (lower-casing,
+      // dedupe, type fallback) is reflected back into the editor.
+      await loadStatus();
+      flash('va-fields-saved', 'saved');
+    } catch (e) { $('va-err').textContent = e.message; }
+  };
+
+  $('va-mode').onchange = async () => {
+    const mode = $('va-mode').value;
+    try {
+      const r = await SlidesAuth.authedFetch('/api/deck/viewer-auth', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      if (!r.ok) { $('va-err').textContent = await r.text(); return; }
+      $('va-err').textContent = '';
+      applyModeUI(mode);
+      flash('va-mode-saved', 'saved');
+    } catch (e) { $('va-err').textContent = e.message; }
+  };
+
+  $('va-shared-save').onclick = async () => {
+    const pass = $('va-shared-pass').value;
+    if (!pass || pass.length < 6) { $('va-err').textContent = 'Passcode too short.'; return; }
+    try {
+      const r = await SlidesAuth.authedFetch('/api/viewer/passcode', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: pass }),
+      });
+      if (!r.ok) { $('va-err').textContent = await r.text(); return; }
+      $('va-err').textContent = '';
+      $('va-shared-pass').value = '';
+      flash('va-shared-saved', 'saved');
+    } catch (e) { $('va-err').textContent = e.message; }
+  };
+
+  async function refreshUsers() {
+    try {
+      const r = await SlidesAuth.authedFetch('/api/viewer/users');
+      if (!r.ok) { $('va-err').textContent = 'load users: ' + r.status; return; }
+      const j = await r.json();
+      const tbody = $('va-user-rows');
+      tbody.innerHTML = '';
+      (j.users || []).forEach(name => {
+        const tr = document.createElement('tr');
+        const tdN = document.createElement('td'); tdN.textContent = name;
+        const tdA = document.createElement('td');
+        const btn = document.createElement('button');
+        btn.className = 'danger'; btn.textContent = 'Remove';
+        btn.onclick = async () => {
+          const ok = confirm('Remove viewer "' + name + '"? Their active session ends immediately.');
+          if (!ok) return;
+          const rr = await SlidesAuth.authedFetch('/api/viewer/users', {
+            method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: name }),
+          });
+          if (rr.ok) refreshUsers(); else $('va-err').textContent = await rr.text();
+        };
+        tdA.appendChild(btn);
+        tr.appendChild(tdN); tr.appendChild(tdA);
+        tbody.appendChild(tr);
+      });
+    } catch (e) { $('va-err').textContent = e.message; }
+  }
+
+  $('va-user-add').onclick = async () => {
+    const username = $('va-user-name').value.trim().toLowerCase();
+    const pass     = $('va-user-pass').value;
+    if (!username) { $('va-err').textContent = 'Username required.'; return; }
+    if (!pass || pass.length < 6) { $('va-err').textContent = 'Passcode too short.'; return; }
+    try {
+      const r = await SlidesAuth.authedFetch('/api/viewer/users', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, passcode: pass }),
+      });
+      if (!r.ok) { $('va-err').textContent = await r.text(); return; }
+      $('va-err').textContent = '';
+      $('va-user-name').value = '';
+      $('va-user-pass').value = '';
+      flash('va-user-saved', 'saved');
+      refreshUsers();
+    } catch (e) { $('va-err').textContent = e.message; }
+  };
+
+  loadStatus();
+</script>
+</body></html>`)
+

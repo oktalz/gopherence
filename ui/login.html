@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>slides — login</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   body {
     margin: 0;
@@ -24,7 +25,7 @@
     box-shadow: 0 10px 40px rgba(0,0,0,0.5);
   }
   h1 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
-  p { margin: 0 0 24px; font-size: 13px; color: #888; }
+  p  { margin: 0 0 24px; font-size: 13px; color: #888; }
   label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: #888; margin-bottom: 4px; }
   input {
     width: 100%;
@@ -56,14 +57,18 @@
 </head>
 <body>
 <div class="card">
-  <h1>Unlock Deck</h1>
-  <p>This deck requires a passcode to access the editor.</p>
+  <h1 id="title">Unlock</h1>
+  <p id="subtitle"></p>
 
-  <label for="user">Email</label>
-  <input type="email" id="user" autocomplete="email" placeholder="you@example.com">
+  <label for="user" id="user-label">Email</label>
+  <input type="text" id="user" autocomplete="username">
 
   <label for="pass">Passcode</label>
-  <input type="password" id="pass" placeholder="••••••••">
+  <input type="password" id="pass" placeholder="••••••••" autocomplete="current-password">
+
+  <!-- Deck-configured extra inputs (phone, ID, etc.) are injected here
+       at boot when /api/viewer/status returns a non-empty `fields`. -->
+  <div id="extra-fields"></div>
 
   <button id="btn">Sign In</button>
   <div id="err"></div>
@@ -78,60 +83,145 @@
   // The browser never sends the URL fragment to the server, so the original
   // `#…` from the protected page lands on /login itself; carry it forward
   // unless `next` already has its own fragment.
-  function nextTarget() {
+  function nextTarget(defaultPath) {
     const raw = new URLSearchParams(location.search).get('next') || '';
-    let path = '/editor';
+    let path = defaultPath || '/';
     if (raw.startsWith('/') && !raw.startsWith('//')) path = raw;
     if (!path.includes('#') && location.hash) path += location.hash;
     return path;
   }
 
+  // Pick the auth flow from the `next` path. Editor / Presenter / Admin all
+  // go through the existing /api/passcode/verify (full-power session);
+  // anything else (i.e. the public viewer pages) goes through the new
+  // /api/viewer/login. The default — no `next` at all — is the viewer flow,
+  // because /login is most commonly reached by an unauthenticated visitor.
+  function pickFlow() {
+    const raw = new URLSearchParams(location.search).get('next') || '/';
+    if (raw === '/editor' || raw.startsWith('/editor?') ||
+        raw === '/presenter' || raw.startsWith('/presenter?') ||
+        raw === '/admin' || raw.startsWith('/admin?')) {
+      return 'editor';
+    }
+    return 'viewer';
+  }
+
+  const FLOW = pickFlow();
+  let viewerStatus = null;  // populated for the viewer flow
+
   async function boot() {
-    const status = await fetch('/api/passcode/status').then(r => r.json());
-    if (status.noAdmin) {
-      location.href = nextTarget();
+    if (FLOW === 'editor') {
+      const status = await fetch('/api/passcode/status').then(r => r.json()).catch(() => ({}));
+      if (status.noAdmin) { location.href = nextTarget('/editor'); return; }
+      $('title').textContent = 'Unlock Deck';
+      $('subtitle').textContent = 'This deck requires a passcode to access the editor.';
+      $('user-label').textContent = 'Email';
+      $('user').setAttribute('type', 'email');
+      $('user').setAttribute('placeholder', 'you@example.com');
+      if (status.username) $('user').value = status.username;
+      $('user').focus();
       return;
     }
-    if (status.username) $('user').value = status.username;
+    // Viewer flow.
+    viewerStatus = await fetch('/api/viewer/status').then(r => r.json()).catch(() => ({ mode: 'off' }));
+    if (viewerStatus.noAdmin || viewerStatus.mode === 'off') {
+      // Auth not actually needed — bounce straight to the destination. This
+      // can happen when a user hits /login directly while the deck has no
+      // viewer-auth configured.
+      location.href = nextTarget('/');
+      return;
+    }
+    $('title').textContent = 'Viewer Access';
+    if (viewerStatus.mode === 'shared') {
+      $('subtitle').textContent = 'Enter the shared passcode and pick a display name.';
+      $('user-label').textContent = 'Display name';
+      $('user').setAttribute('type', 'text');
+      $('user').setAttribute('placeholder', 'e.g. you@example.com');
+    } else {
+      $('subtitle').textContent = 'Sign in with your viewer username and password.';
+      $('user-label').textContent = 'Username';
+      $('user').setAttribute('type', 'text');
+      $('user').setAttribute('placeholder', 'username');
+    }
+    renderExtraFields(viewerStatus.fields || []);
     $('user').focus();
   }
 
-  $('btn').onclick = async () => {
+  // renderExtraFields paints the deck-configured login extras directly
+  // above the Sign In button. Each field becomes a labeled input with
+  // its declared HTML type (text/email/tel/number) so phone keyboards
+  // pop the numeric pad on mobile etc. Required fields are flagged
+  // with a "*" suffix; validation runs at submit time, not blur, so
+  // the user can fill them in any order.
+  function renderExtraFields(fields) {
+    const wrap = $('extra-fields');
+    wrap.innerHTML = '';
+    fields.forEach(f => {
+      const id = 'xf-' + f.name;
+      const lab = document.createElement('label');
+      lab.setAttribute('for', id);
+      lab.textContent = f.label + (f.required ? ' *' : '');
+      wrap.appendChild(lab);
+      const inp = document.createElement('input');
+      inp.id = id;
+      inp.type = f.type || 'text';
+      inp.dataset.fieldName = f.name;
+      if (f.required) inp.dataset.required = '1';
+      if (f.placeholder) inp.placeholder = f.placeholder;
+      inp.addEventListener('keydown', e => {
+        if (e.key === 'Enter') submit();
+      });
+      wrap.appendChild(inp);
+    });
+  }
+
+  async function submit() {
     const username = $('user').value.trim().toLowerCase();
     const passcode = $('pass').value;
-    if (!username || !passcode) {
-      $('err').textContent = 'Email and passcode are required.';
-      return;
-    }
-    if (!/^\S+@\S+\.\S+$/.test(username)) {
-      $('err').textContent = 'Please enter a valid email address.';
-      return;
-    }
+    if (!username) { $('err').textContent = 'Username is required.'; return; }
+    if (!passcode) { $('err').textContent = 'Passcode is required.'; return; }
+
+    // Collect deck-configured extras. Required-but-empty fails fast so
+    // the user gets an actionable message rather than a server "missing
+    // required field: X" round trip.
+    const fields = {};
+    let missing = '';
+    document.querySelectorAll('#extra-fields input').forEach(inp => {
+      const v = inp.value.trim();
+      if (inp.dataset.required && !v && !missing) missing = inp.previousSibling.textContent.replace(/\s*\*\s*$/, '');
+      if (v) fields[inp.dataset.fieldName] = v;
+    });
+    if (missing) { $('err').textContent = 'Required: ' + missing; return; }
+
+    const endpoint = (FLOW === 'editor') ? '/api/passcode/verify' : '/api/viewer/login';
+    const body = (FLOW === 'editor')
+      ? { username, passcode }
+      : { username, passcode, fields };
     try {
-      const resp = await fetch('/api/passcode/verify', {
+      const resp = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, passcode }),
+        body: JSON.stringify(body),
       });
-      if (resp.ok) {
-        const j = await resp.json();
-        // Both the bearer and the CSRF token live in sessionStorage so each
-        // tab carries its own session — no cross-tab clobbering between an
-        // editor and a viewer (or two editors on different devices).
-        sessionStorage.setItem('slides:authToken', j.token);
-        sessionStorage.setItem('slides:authCsrf',  j.csrf);
-        sessionStorage.setItem('slides:authUser',  j.username);
-        location.href = nextTarget();
-      } else {
-        $('err').textContent = await resp.text() || 'Unauthorized';
-      }
+      if (!resp.ok) { $('err').textContent = (await resp.text()) || 'Unauthorized'; return; }
+      const j = await resp.json();
+      // Both the bearer and the CSRF token live in sessionStorage so each
+      // tab carries its own session — no cross-tab clobbering between an
+      // editor and a viewer (or two editors on different devices).
+      sessionStorage.setItem('slides:authToken', j.token);
+      sessionStorage.setItem('slides:authCsrf',  j.csrf);
+      sessionStorage.setItem('slides:authUser',  j.username || username);
+      if (j.role) sessionStorage.setItem('slides:authRole', j.role);
+      const def = (FLOW === 'editor') ? '/editor' : '/';
+      location.href = nextTarget(def);
     } catch (e) {
       $('err').textContent = 'Network error.';
     }
-  };
+  }
 
+  $('btn').onclick = submit;
   [$('user'), $('pass')].forEach(inp => {
-    inp.onkeydown = e => { if (e.key === 'Enter') $('btn').click(); };
+    inp.onkeydown = e => { if (e.key === 'Enter') submit(); };
   });
 
   boot();

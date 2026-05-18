@@ -810,9 +810,10 @@ async function ensurePresence() {
   });
 
   // Send an initial heartbeat so others see us right away, then keep
-  // re-sending every 5s as a keepalive (server TTL is 10s).
+  // re-sending every 30s as a keepalive (server TTL is 120s, so we get
+  // ~3 retries of slack before the server drops us on a flaky network).
   sendPresenceHeartbeat();
-  presence.hbInterval = setInterval(sendPresenceHeartbeat, 5000);
+  presence.hbInterval = setInterval(sendPresenceHeartbeat, 30000);
 
   // Best-effort tell-everyone-we-left on tab close. sendBeacon is fire-and-
   // forget and survives the page unload that breaks normal fetch.
@@ -5927,19 +5928,11 @@ function wireDeckPanelChrome() {
   panel.dataset.wired = '1';
 
   const saved = loadDeckPanelState() || {};
-  const w = clampInt(saved.w, 280, Math.max(280, window.innerWidth - 40), 380);
-  const h = clampInt(saved.h, 200, Math.max(200, window.innerHeight - 40), 520);
-  // Default position offsets from the actions panel so they don't overlap
-  // when both are first opened on a fresh editor.
-  const defX = Math.max(16, window.innerWidth - w - 16);
-  const defY = 120;
-  const x = clampInt(saved.x, 0, Math.max(0, window.innerWidth - 60), defX);
-  const y = clampInt(saved.y, 0, Math.max(0, window.innerHeight - 60), defY);
-  Object.assign(panel.style, {
-    left: x + 'px', top: y + 'px',
-    right: 'auto', bottom: 'auto',
-    width: w + 'px', height: h + 'px',
-  });
+  // Deck settings opens fullscreen — the form has enough fields (theme,
+  // canvas, transitions, viewer-auth references, custom CSS textareas)
+  // that the old 380×520 default was cramped. Drag/resize still work
+  // during the session, but every open re-snaps to the viewport.
+  fitDeckPanelToViewport(panel);
   if (saved.open) panel.hidden = false;
 
   function persist() {
@@ -6002,10 +5995,44 @@ function wireDeckPanelChrome() {
   if (toggle) {
     toggle.onclick = () => {
       panel.hidden = !panel.hidden;
-      if (!panel.hidden) renderDeckPanel();
+      if (!panel.hidden) {
+        fitDeckPanelToViewport(panel);
+        renderDeckPanel();
+      }
       persist();
     };
   }
+
+  // Keep the panel filling the viewport when the window resizes while it's
+  // open. We only adjust if the user hasn't dragged/resized away (i.e. the
+  // panel still looks fullscreen) — otherwise we'd undo their manual sizing.
+  window.addEventListener('resize', () => {
+    if (panel.hidden) return;
+    if (deckPanelIsFullscreen(panel)) fitDeckPanelToViewport(panel);
+  });
+}
+
+// fitDeckPanelToViewport snaps the deck panel to (0, 0, innerWidth,
+// innerHeight). Used on open and when the window resizes while the panel
+// is still in its default fullscreen position.
+function fitDeckPanelToViewport(panel) {
+  Object.assign(panel.style, {
+    left: '0px', top: '0px',
+    right: 'auto', bottom: 'auto',
+    width:  window.innerWidth  + 'px',
+    height: window.innerHeight + 'px',
+  });
+}
+
+// deckPanelIsFullscreen reports whether the panel still occupies the whole
+// viewport. The user dragging or resizing breaks this, and that's the
+// signal we use to stop auto-resizing on window resize.
+function deckPanelIsFullscreen(panel) {
+  const r = panel.getBoundingClientRect();
+  // Allow a few pixels of slack to absorb sub-pixel rounding from CSS.
+  return r.left <= 1 && r.top <= 1 &&
+         Math.abs(r.width  - window.innerWidth)  <= 2 &&
+         Math.abs(r.height - window.innerHeight) <= 2;
 }
 
 // Re-render the panel body for the current deck. Safe to call when the deck

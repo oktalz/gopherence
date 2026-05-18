@@ -8,9 +8,11 @@ import (
 )
 
 // presenceTTL is how long a user is considered "present" after their last
-// heartbeat. Editor heartbeats every ~2-3s while active so 10s gives plenty
-// of slack across network blips without making stale entries linger.
-const presenceTTL = 10 * time.Second
+// heartbeat. Editor heartbeats every 30s, viewer every 60s, so 120s gives
+// each side ~2 missed beats of slack before we drop them. Tuned for a low-
+// chatter audience workflow — the heartbeats are deliberately coarse so a
+// long-running deck doesn't generate constant background traffic.
+const presenceTTL = 120 * time.Second
 
 // presenceJanitor sweeps expired entries this often. Doesn't need to be
 // tight — the read path filters by expiration anyway.
@@ -36,6 +38,17 @@ type PresenceState struct {
 	// in unix milliseconds. Subscribers don't strictly need it (the server
 	// drops expired entries) but it's useful for debugging.
 	LastSeen int64 `json:"lastSeen"`
+	// Role is "editor" | "viewer" | "noadmin" — recorded server-side from
+	// the session token's role so a heartbeat can't claim a role it doesn't
+	// hold. Drives the admin connections list.
+	Role string `json:"role,omitempty"`
+	// UA is the best-effort parsed User-Agent (device / OS / browser). Set
+	// server-side from the request header so clients can't spoof it.
+	UA UAInfo `json:"ua,omitempty"`
+	// Fields holds the extra inputs (phone, ID, etc.) the viewer entered
+	// at login. Pulled from the auth token server-side so a heartbeat
+	// can't add or change them — they're sealed at login time.
+	Fields map[string]string `json:"fields,omitempty"`
 }
 
 // PresenceEvent wraps a state change for SSE delivery. Kind is "update"
@@ -100,7 +113,7 @@ func (d *deps) broadcastPresence(ev PresenceEvent) {
 // from the authenticated session, never from the body — preserves the audit
 // guarantee that you can't spoof someone else's name in presence either.
 func (d *deps) presenceHeartbeat(w http.ResponseWriter, r *http.Request) {
-	username, ok := d.usernameFromRequest(r)
+	username, role, ok := d.identityFromRequest(r)
 	if !ok {
 		http.Error(w, "unauthenticated", http.StatusUnauthorized)
 		return
@@ -125,6 +138,9 @@ func (d *deps) presenceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		SlideID:   req.SlideID,
 		Selection: req.Selection,
 		LastSeen:  time.Now().UnixMilli(),
+		Role:      role,
+		UA:        ParseUA(r.Header.Get("User-Agent")),
+		Fields:    d.fieldsFromRequest(r),
 	}
 	d.presMu.Lock()
 	d.presStates[req.SessionID] = st
@@ -175,7 +191,6 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	ch := make(chan PresenceEvent, 64)

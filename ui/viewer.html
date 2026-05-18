@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>slides</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/static/viewer.css">
 <link rel="stylesheet" href="/static/animations.css">
 <link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
@@ -16,6 +17,67 @@
 <script src="/static/qrcode/qrcode.min.js"></script>
 <script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
+<script>
+  // Viewer-auth shim: when the deck has viewer-auth enabled, attach the
+  // session token to every same-origin /api/ fetch and redirect to /login
+  // on 401. With viewer-auth off this is a no-op pass-through, so the
+  // pre-feature behavior (anonymous viewer) is preserved.
+  //
+  // Why monkey-patch fetch instead of editing every call site: viewer.html
+  // has dozens of plain fetch() calls scattered across slide/asset/event
+  // flows. Wrapping at the window.fetch boundary attaches auth uniformly
+  // and survives any future call sites without remembering to swap them.
+  //
+  // Why not SlidesAuth.authedFetch directly: that path pops the editor
+  // passcode modal on 401, which is wrong for an audience viewer — a 401
+  // here means "the deck operator wants you to log in" and a full page
+  // bounce to /login is the right UX, not an inline modal.
+  (function () {
+    const orig = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      init = init || {};
+      const url = (typeof input === 'string') ? input
+                : (input && input.url) ? input.url : '';
+      const sameOrigin = url.startsWith('/') || url.startsWith(location.origin);
+      if (!sameOrigin || url.indexOf('/api/') === -1) return orig(input, init);
+      const baseHeaders = init.headers || (typeof input !== 'string' ? input.headers : undefined);
+      const headers = new Headers(baseHeaders || {});
+      const tok = sessionStorage.getItem('slides:authToken');
+      if (tok && !headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + tok);
+      const method = (init.method
+                   || (typeof input !== 'string' ? input.method : 'GET')
+                   || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+        const csrf = sessionStorage.getItem('slides:authCsrf');
+        if (csrf && !headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', csrf);
+      }
+      init = { ...init, headers, credentials: init.credentials || 'omit' };
+      return orig(input, init).then(resp => {
+        // 401 handling has two cases we must keep separate:
+        //
+        //   - Essential endpoints (e.g. /api/deck, /api/slide*): the viewer
+        //     can't function without these. A 401 here means the page is
+        //     stuck and we should redirect to /login.
+        //   - Optional endpoints (/api/presence/*): these can fail silently
+        //     when the visitor is anonymous on a viewer-auth-off deck.
+        //     Redirecting on those would create a /login ↔ /view bounce
+        //     loop, because /login sees viewer-auth=off and bounces back.
+        //
+        // Path-based classification keeps the rule local to the client.
+        // The server already enforces the actual policy; this is just a
+        // UX choice about which failures should kick the user back to
+        // the login page versus stay quiet.
+        if (resp.status === 401 && url.indexOf('/api/presence/') === -1) {
+          sessionStorage.removeItem('slides:authToken');
+          sessionStorage.removeItem('slides:authCsrf');
+          location.href = '/login?next=' + encodeURIComponent(
+            location.pathname + location.search + location.hash);
+        }
+        return resp;
+      });
+    };
+  })();
+</script>
 <script src="/static/shared-sse.js"></script>
 <script src="/static/action-runtime.js"></script>
 <script src="/static/keybindings.js"></script>
@@ -503,7 +565,9 @@ function paintTerminalOutput(box, saved, opts) {
 }
 
 // Fetch the latest run from the server (source of truth) and render it into
-// the box. Falls back to localStorage on miss.
+// the box. The endpoint returns 200 with the run JSON when there's a cached
+// run, or 200 with `null` for "nothing has executed yet" — we fall back to
+// localStorage in both the null case and any HTTP/network error.
 async function replayTerminalOutput(box, opts) {
   const slideID = box.closest('.slide-canvas')?.dataset.slideId || '';
   const elID = box.dataset.elId || '';
@@ -514,13 +578,16 @@ async function replayTerminalOutput(box, opts) {
       '&el=' + encodeURIComponent(elID));
     if (resp.ok) {
       const run = await resp.json();
-      paintTerminalOutput(box, run, opts);
-      // Cache locally too so print works offline / in another tab.
-      termSaveOutput(slideID, elID, run.lines || [], run.exit);
-      return;
+      if (run) {
+        paintTerminalOutput(box, run, opts);
+        // Cache locally too so print works offline / in another tab.
+        termSaveOutput(slideID, elID, run.lines || [], run.exit);
+        return;
+      }
     }
   } catch {}
-  // Fallback: localStorage (e.g. server cache wiped on restart).
+  // Fallback: localStorage (e.g. server cache wiped on restart, or no run
+  // recorded on the server yet).
   const saved = termLoadOutput(slideID, elID);
   if (saved) paintTerminalOutput(box, saved, opts);
 }
@@ -655,19 +722,56 @@ async function broadcastGoto(index, step) {
   } catch {}
 }
 
-// Subscribe once to the server's terminal-event SSE stream. On each event,
-// find any matching terminal currently on screen and refresh its output.
+// Subscribe once to the server's terminal-event SSE stream. Three kinds of
+// frames arrive:
+//   begin — another tab started a run; wipe the matching box so old output
+//           doesn't sit under the new stream.
+//   line  — one stdout/stderr line; append it live.
+//   run   — the run finished; refetch the cached full output to reconcile any
+//           lines we may have missed (e.g. dropped on a slow consumer or
+//           emitted before the viewer mounted the box).
+function findTerminalBoxes(slideID, elID) {
+  if (!slideID || !elID) return [];
+  const sel = '.slide-canvas[data-slide-id="' + CSS.escape(slideID) +
+              '"] .el-terminal-box[data-el-id="' + CSS.escape(elID) + '"]';
+  return Array.from(activeScaler.querySelectorAll(sel));
+}
+function appendTerminalLine(box, stream, text) {
+  const out = box.querySelector('.el-terminal-out');
+  if (!out) return;
+  const d = document.createElement('div');
+  if (stream === 'stderr') d.style.color = '#ff8888';
+  if (stream === 'status') { d.style.color = '#bbb'; d.style.opacity = '.85'; }
+  d.textContent = text || '';
+  out.appendChild(d);
+  box.scrollTop = box.scrollHeight;
+}
 let terminalSubscribed = false;
 function ensureTerminalEvents() {
   if (terminalSubscribed) return;
   terminalSubscribed = true;
+  SharedSSE.subscribe('terminal', 'begin', e => {
+    let payload = null;
+    try { payload = JSON.parse(e.data); } catch { return; }
+    if (!payload) return;
+    findTerminalBoxes(payload.slideId, payload.elId).forEach(box => {
+      const out = box.querySelector('.el-terminal-out');
+      if (out) out.textContent = '';
+    });
+  });
+  SharedSSE.subscribe('terminal', 'line', e => {
+    let payload = null;
+    try { payload = JSON.parse(e.data); } catch { return; }
+    if (!payload) return;
+    findTerminalBoxes(payload.slideId, payload.elId).forEach(box => {
+      appendTerminalLine(box, payload.stream || 'stdout', payload.text || '');
+    });
+  });
   SharedSSE.subscribe('terminal', 'run', e => {
     let payload = null;
     try { payload = JSON.parse(e.data); } catch { return; }
     if (!payload || !payload.slideId || !payload.elId) return;
-    const sel = '.slide-canvas[data-slide-id="' + CSS.escape(payload.slideId) +
-                '"] .el-terminal-box[data-el-id="' + CSS.escape(payload.elId) + '"]';
-    activeScaler.querySelectorAll(sel).forEach(box => {
+    findTerminalBoxes(payload.slideId, payload.elId).forEach(box => {
       const showExit = box.dataset.showExit === '1';
       replayTerminalOutput(box, { showExit });
     });
@@ -1022,6 +1126,21 @@ function wireTerminals(root) {
   // Lazy: only open /api/terminal/events if this slide actually has a
   // terminal. Avoids burning an SSE slot on every deck that doesn't use them.
   if (boxes.length > 0) ensureTerminalEvents();
+  // Viewer-role sessions are read-only: they get to watch terminal
+  // output streamed by editors/presenters but cannot launch runs
+  // themselves. Suppress the Run button and the autorun side-effect
+  // for those sessions. Editor logins (role=editor) and no-login decks
+  // (no value stored) keep the button.
+  const isViewerRole = (function () {
+    try { return sessionStorage.getItem('slides:authRole') === 'viewer'; }
+    catch { return false; }
+  })();
+  // Collect freshly-wired boxes so we can serialise their replay fetches:
+  // when several terminals share a slide, firing all replayTerminalOutput
+  // calls in parallel during a slide change overwhelms HAProxy's backend
+  // idle pool and produces 503s on the trailing ones. Sequential awaits
+  // keep the burst at one request at a time.
+  const toReplay = [];
   boxes.forEach(box => {
     if (box.dataset.wired) return;
     box.dataset.wired = '1';
@@ -1035,10 +1154,15 @@ function wireTerminals(root) {
     const elID = box.dataset.elId || '';
     const out = box.querySelector('.el-terminal-out');
 
-    // Replay any previously-saved output as soon as the slide is shown so the
-    // user (and the print path) sees the last recorded run instead of an empty
-    // box. The user can press Run to overwrite it.
-    replayTerminalOutput(box, { showExit });
+    // Queue the replay so the loop below runs them one at a time. The UI is
+    // already wired synchronously below; only the network call defers.
+    toReplay.push([box, { showExit }]);
+
+    // Read-only viewers see the output box but no Run button. They also
+    // skip the autorun side-effect at the end of this block — the server
+    // would reject the POST with 403 and the visible "[error] HTTP 403"
+    // line in the output is uglier than just doing nothing.
+    if (isViewerRole) return;
 
     const runH = box.dataset.runH || 'right';
     const btn = document.createElement('button');
@@ -1186,6 +1310,14 @@ function wireTerminals(root) {
     btn.onclick = run;
     if (box.dataset.autorun === '1') run();
   });
+  // Drive the queued replays sequentially. Errors inside a single replay
+  // already fall back to localStorage; we just need to await between them
+  // so we never hand HAProxy a burst of N concurrent requests.
+  (async () => {
+    for (const [box, opts] of toReplay) {
+      await replayTerminalOutput(box, opts);
+    }
+  })();
 }
 
 function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
@@ -1877,7 +2009,71 @@ document.addEventListener('click', e => {
   retryAutoplay();
 }, true);
 
-loadDeck().then(maybeShowAudioConsent);
+loadDeck().then(maybeShowAudioConsent).then(startViewerPresence);
+
+// startViewerPresence makes the public viewer appear in /admin's
+// connections table. The editor heartbeats from its own loop; the public
+// viewer never did, so authenticated viewers (and named no-admin
+// visitors) were invisible to the operator.
+//
+// Identity precedence:
+//   1. sessionStorage.slides:authUser  — set by /login on a real session
+//   2. localStorage.slides.email        — the no-admin display name
+//   3. abort: anonymous viewer with admin auth on, nothing to heartbeat.
+//
+// The server's presence handler reads role + UA from the session token,
+// so we don't (and shouldn't) try to spoof either here. In no-admin
+// mode we set X-Slides-Username explicitly — that's how the handler
+// gets a usable identity when there's no token.
+function startViewerPresence() {
+  let username = '';
+  try { username = sessionStorage.getItem('slides:authUser') || ''; } catch {}
+  let noAdmin = false;
+  if (!username) {
+    try { username = (localStorage.getItem('slides.email') || '').trim().toLowerCase(); } catch {}
+    if (username) noAdmin = true;
+  }
+  if (!username) return; // truly anonymous — nothing to publish
+
+  const sessionId = 'v-' + Math.random().toString(36).slice(2, 10) +
+                          '-' + Date.now().toString(36);
+  // Deterministic per-user pastel color so the same viewer shows up the
+  // same way across reconnects. Mirrors the editor's hashing scheme.
+  function colorFor(name) {
+    let h = 0;
+    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+    return '#' + ((h & 0xffffff) | 0x404040).toString(16).padStart(6, '0');
+  }
+  const color = colorFor(username);
+
+  function send() {
+    const body = JSON.stringify({
+      sessionId,
+      color,
+      slideId: slideIDs[cur] || '',
+      selection: [],
+    });
+    const init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    };
+    if (noAdmin) init.headers['X-Slides-Username'] = username;
+    // window.fetch is the auth-shim wrapper installed near the top of
+    // this file, so Bearer + CSRF ride along when present. We swallow
+    // errors — presence is best-effort and a 401/403 here just means
+    // the operator hasn't given us standing to appear in the list.
+    fetch('/api/presence/heartbeat', init).catch(() => {});
+  }
+  send();
+  setInterval(send, 60000);
+
+  // No explicit pagehide → /api/presence/leave: sendBeacon can't carry
+  // our sessionStorage bearer, so an authed leave would 401. The server
+  // expires the session ~120s after the last heartbeat; closer to
+  // real-time visibility isn't worth the extra background traffic for
+  // a passive audience tab.
+}
 </script>
 </body>
 </html>

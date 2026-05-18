@@ -106,6 +106,12 @@ type deps struct {
 	// only "this browser knows the passcode", not a session identifier.
 	pageGateMu sync.RWMutex
 	pageGateOK map[string]struct{}
+
+	// viewerGateOK is the same idea as pageGateOK but for the public viewer
+	// pages (/, /view, /print). Issued by /api/viewer/login (and as a side
+	// effect of /api/passcode/verify, so an editor can read the deck too).
+	viewerGateMu sync.RWMutex
+	viewerGateOK map[string]struct{}
 }
 
 type authToken struct {
@@ -118,7 +124,23 @@ type authToken struct {
 	// the CSRF token is the second line of defence (e.g. against a same-site
 	// embedded subdomain or a misconfigured proxy that strips SameSite).
 	csrf string
+	// role gates which endpoints the session can reach.
+	//   - roleEditor: full access (created by /api/passcode/verify)
+	//   - roleViewer: read-only — viewer pages, public GET APIs (created by
+	//     /api/viewer/login)
+	// Mutating endpoints reject roleViewer; viewerGate accepts both.
+	role string
+
+	// fields captures the extra inputs (phone, ID, etc.) the viewer
+	// submitted at login. Plumbed through presence so /admin sees them.
+	// Empty / nil for editor sessions.
+	fields map[string]string
 }
+
+const (
+	roleEditor = "editor"
+	roleViewer = "viewer"
+)
 
 type TerminalLine struct {
 	Stream string `json:"stream"` // stdout | stderr | status
@@ -134,10 +156,21 @@ type TerminalRun struct {
 	Ts      int64          `json:"ts"`
 }
 
+// TerminalEvent carries one frame on the /api/terminal/events SSE bus. Kind
+// selects the wire event name and which fields are meaningful:
+//   - "begin": a new run started — viewers should clear their box. SlideID,
+//     ElID, Ts are set.
+//   - "line":  one stdout/stderr/status line streamed mid-run. SlideID, ElID,
+//     Stream, Text are set; Ts is omitted from the payload.
+//   - "run":   a run finished. SlideID, ElID, Ts are set; viewers fetch the
+//     full output from /api/terminal/output to reconcile.
 type TerminalEvent struct {
+	Kind    string `json:"-"`
 	SlideID string `json:"slideId"`
 	ElID    string `json:"elId"`
-	Ts      int64  `json:"ts"`
+	Stream  string `json:"stream,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Ts      int64  `json:"ts,omitempty"`
 }
 
 type SlideEvent struct {
@@ -215,6 +248,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		deckSubs:       map[chan DeckEvent]struct{}{},
 		verifyRL:       newRateLimiter(),
 		pageGateOK:     map[string]struct{}{},
+		viewerGateOK:   map[string]struct{}{},
 	}
 	d.initPresence()
 
@@ -223,10 +257,11 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		_, _ = io.WriteString(w, "ok")
 	})
 
-	mux.HandleFunc("GET /{$}", d.serveViewer)
-	mux.HandleFunc("GET /view", d.serveViewer)
-	mux.HandleFunc("GET /print", d.servePrint)
+	mux.HandleFunc("GET /{$}", d.viewerPageGate(d.serveViewer))
+	mux.HandleFunc("GET /view", d.viewerPageGate(d.serveViewer))
+	mux.HandleFunc("GET /print", d.viewerPageGate(d.servePrint))
 	mux.HandleFunc("GET /presenter", d.pageGate(d.servePresenter))
+	mux.HandleFunc("GET /admin", d.pageGate(d.serveAdmin))
 	mux.HandleFunc("GET /login", d.serveLogin)
 	// /editor is gated via a "page-load" cookie (slides_page_ok) issued by
 	// /api/passcode/verify. The cookie is intentionally not used as a session
@@ -238,30 +273,45 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 
 	mux.HandleFunc("GET /assets/", d.serveAsset)
 	mux.HandleFunc("GET /static/", ui.ServeStatic)
+	mux.HandleFunc("GET /favicon.ico", d.serveFavicon)
+	mux.HandleFunc("GET /favicon.svg", d.serveFavicon)
+	mux.HandleFunc("GET /favicon.png", d.serveFavicon)
 
 	// Auth surface (unauthenticated by design)
 	mux.HandleFunc("GET /api/passcode/status", d.passcodeStatus)
 	mux.HandleFunc("POST /api/passcode/verify", d.passcodeVerify)
 	mux.HandleFunc("GET /api/me", d.me)
+	mux.HandleFunc("GET /api/viewer/status", d.viewerStatus)
+	mux.HandleFunc("POST /api/viewer/login", d.viewerLogin)
 
-	// Read-only / public endpoints. Everything in this block is GET (or SSE
-	// stream) because viewers must reach it without a session. Anything that
-	// changes server state lives below in the gated block.
-	mux.HandleFunc("GET /api/deck", d.getDeck)
-	mux.HandleFunc("GET /api/slides", d.listSlides)
-	mux.HandleFunc("GET /api/slide", d.getSlide)
-	mux.HandleFunc("GET /api/slide/render", d.renderSlide)
-	mux.HandleFunc("GET /api/assets", d.listAssets)
-	mux.HandleFunc("GET /api/asset/refs", d.countAssetRefs)
-	mux.HandleFunc("GET /api/file", d.readFile)
-	mux.HandleFunc("GET /api/terminal/output", d.getTerminalOutput)
-	mux.HandleFunc("GET /api/terminal/events", d.terminalEvents)
-	mux.HandleFunc("GET /api/slide/events", d.slideEvents)
-	mux.HandleFunc("GET /api/slide/current", d.slideCurrentState)
-	mux.HandleFunc("GET /api/deck/events", d.deckEvents)
+	// Read-only endpoints. When the deck has viewer-auth off (the default),
+	// d.viewerAPI is a pass-through so these stay publicly readable. When
+	// the deck opts in, the same wrapper enforces a session.
+	mux.HandleFunc("GET /api/deck", d.viewerAPI(d.getDeck))
+	mux.HandleFunc("GET /api/slides", d.viewerAPI(d.listSlides))
+	mux.HandleFunc("GET /api/slide", d.viewerAPI(d.getSlide))
+	mux.HandleFunc("GET /api/slide/render", d.viewerAPI(d.renderSlide))
+	mux.HandleFunc("GET /api/assets", d.viewerAPI(d.listAssets))
+	mux.HandleFunc("GET /api/asset/refs", d.viewerAPI(d.countAssetRefs))
+	mux.HandleFunc("GET /api/file", d.viewerAPI(d.readFile))
+	mux.HandleFunc("GET /api/terminal/output", d.viewerAPI(d.getTerminalOutput))
+	mux.HandleFunc("GET /api/terminal/events", d.viewerAPI(d.terminalEvents))
+	mux.HandleFunc("GET /api/slide/events", d.viewerAPI(d.slideEvents))
+	mux.HandleFunc("GET /api/slide/current", d.viewerAPI(d.slideCurrentState))
+	mux.HandleFunc("GET /api/deck/events", d.viewerAPI(d.deckEvents))
 	mux.HandleFunc("GET /api/presence/events", d.presenceEvents)
-	mux.HandleFunc("POST /api/presence/heartbeat", d.auth(d.presenceHeartbeat))
-	mux.HandleFunc("POST /api/presence/leave", d.auth(d.presenceLeave))
+	mux.HandleFunc("POST /api/presence/heartbeat", d.authAny(d.presenceHeartbeat))
+	mux.HandleFunc("POST /api/presence/leave", d.authAny(d.presenceLeave))
+
+	// Admin: list connected sessions. Editor-only.
+	mux.HandleFunc("GET /api/admin/connections", d.auth(d.adminConnections))
+
+	// Viewer-auth administration (editor-only).
+	mux.HandleFunc("PUT /api/deck/viewer-auth", d.auth(d.putViewerAuthMode))
+	mux.HandleFunc("POST /api/viewer/passcode", d.auth(d.putViewerPasscode))
+	mux.HandleFunc("GET /api/viewer/users", d.auth(d.listViewerUsers))
+	mux.HandleFunc("POST /api/viewer/users", d.auth(d.addViewerUser))
+	mux.HandleFunc("DELETE /api/viewer/users", d.auth(d.deleteViewerUser))
 
 	// Gated endpoints — anything that writes to disk, runs code, or executes
 	// shell commands. Wrapped in d.auth which checks Authorization: Bearer.
@@ -357,11 +407,18 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 				delete(d.tokens, token)
 				d.authMu.Unlock()
 			}
-			if r.URL.Path == "/editor" || r.URL.Path == "/presenter" {
+			if r.URL.Path == "/editor" || r.URL.Path == "/presenter" || r.URL.Path == "/admin" {
 				redirectToLogin(w, r)
 				return
 			}
 			http.Error(w, "invalid or expired token", http.StatusUnauthorized)
+			return
+		}
+		// Editor-gated endpoint with a viewer-role token: 403, not 401, so
+		// the client doesn't drop the session and retry — they have a valid
+		// session, just for the wrong surface.
+		if entry.role == roleViewer {
+			http.Error(w, "editor session required", http.StatusForbidden)
 			return
 		}
 		// CSRF double-submit check for mutating methods. GETs (HTML pages and
@@ -388,6 +445,59 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 			if supplied == "" || supplied != entry.csrf {
 				log.Printf("auth: CSRF reject method=%s path=%s bearer_prefix=%q have_header=%v header_prefix=%q cookie_prefix=%q expected_prefix=%q — evicting session, returning 401",
 					r.Method, r.URL.Path, csrfPrefix(token), supplied != "", csrfPrefix(supplied), csrfPrefix(cookieCSRF), csrfPrefix(entry.csrf))
+				d.authMu.Lock()
+				delete(d.tokens, token)
+				d.authMu.Unlock()
+				http.Error(w, "csrf token mismatch — please sign in again", http.StatusUnauthorized)
+				return
+			}
+		}
+		h.ServeHTTP(w, r)
+	}
+}
+
+// authAny is like d.auth but accepts both editor and viewer sessions. It
+// keeps the same CSRF double-submit check d.auth enforces, so endpoints
+// wrapped here (e.g. presence heartbeat) stay safe against forged POSTs.
+// Use this for endpoints viewers legitimately need (presence) — not for
+// anything that writes deck state or runs code.
+//
+// --no-admin short-circuits like d.auth; with viewer-auth off and no
+// admin gate, the handler runs unconditionally (matches pre-change behavior
+// for these endpoints).
+func (d *deps) authAny(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if d.noAdmin {
+			h.ServeHTTP(w, r)
+			return
+		}
+		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if token == "" {
+			// Fall back to ?token= for the few non-fetch entry points (none
+			// today, but the policy mirrors tokenFromRequest so it stays
+			// internally consistent).
+			token = r.URL.Query().Get("token")
+		}
+		if token == "" {
+			http.Error(w, "missing or invalid token", http.StatusUnauthorized)
+			return
+		}
+		d.authMu.RLock()
+		entry, ok := d.tokens[token]
+		d.authMu.RUnlock()
+		stale := !ok || time.Now().After(entry.expires) || entry.csrf == ""
+		if stale {
+			if ok {
+				d.authMu.Lock()
+				delete(d.tokens, token)
+				d.authMu.Unlock()
+			}
+			http.Error(w, "invalid or expired token", http.StatusUnauthorized)
+			return
+		}
+		if csrfRequiredFor(r.Method) {
+			supplied := r.Header.Get("X-CSRF-Token")
+			if supplied == "" || supplied != entry.csrf {
 				d.authMu.Lock()
 				delete(d.tokens, token)
 				d.authMu.Unlock()
@@ -572,6 +682,10 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	// in d.tokens here, keyed by the bearer above. The cookie just proves
 	// "this browser knows the passcode".
 	d.issuePageGate(w)
+	// Drop the viewer page-gate cookie too — an authenticated editor is by
+	// definition trusted enough to view the deck, so make /view, /print, /
+	// reachable from the same tab without forcing a second login.
+	d.issueViewerPageGate(w)
 	// Evict any leftover legacy cookies (slides_token / slides_csrf) from
 	// older versions where the session itself was stored in cookies.
 	setAuthCookies(w, tok, csrf)
@@ -595,28 +709,41 @@ func tokenFromRequest(r *http.Request) string {
 // When --no-admin is on there's no real session, so we return ("anonymous",
 // true) and let the caller decide whether that's good enough.
 func (d *deps) usernameFromRequest(r *http.Request) (string, bool) {
+	name, _, ok := d.identityFromRequest(r)
+	return name, ok
+}
+
+// identityFromRequest is the role-aware variant. Returns (username, role, ok)
+// where role is roleEditor / roleViewer / "noadmin". Use this when a handler
+// needs to discriminate between editor and viewer sessions (e.g. presence,
+// which records role so the admin connections list can label them).
+func (d *deps) identityFromRequest(r *http.Request) (string, string, bool) {
 	if d.noAdmin {
-		// Allow the client to provide a self-declared name via header so
-		// presence avatars are still meaningful in trusted-network mode.
 		if name := strings.TrimSpace(r.Header.Get("X-Slides-Username")); name != "" {
-			return name, true
+			return name, "noadmin", true
 		}
 		if name := strings.TrimSpace(r.URL.Query().Get("username")); name != "" {
-			return name, true
+			return name, "noadmin", true
 		}
-		return "anonymous", true
+		return "anonymous", "noadmin", true
 	}
 	tok := tokenFromRequest(r)
 	if tok == "" {
-		return "", false
+		return "", "", false
 	}
 	d.authMu.RLock()
 	entry, ok := d.tokens[tok]
 	d.authMu.RUnlock()
 	if !ok || time.Now().After(entry.expires) {
-		return "", false
+		return "", "", false
 	}
-	return entry.username, true
+	role := entry.role
+	if role == "" {
+		// Pre-role-field tokens (from before this change took effect): treat
+		// as editor — that was the only kind that existed.
+		role = roleEditor
+	}
+	return entry.username, role, true
 }
 
 // me returns the authenticated user's identity. Used by the editor to
@@ -631,6 +758,20 @@ func (d *deps) me(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) issueToken(username string) (token, csrf string) {
+	return d.issueRoleToken(username, roleEditor)
+}
+
+// issueRoleToken mints a session token with the given role. Editors and
+// viewers share the token table and lifecycle; the role field is what
+// distinguishes them at gate time.
+func (d *deps) issueRoleToken(username, role string) (token, csrf string) {
+	return d.issueRoleTokenFields(username, role, nil)
+}
+
+// issueRoleTokenFields is the variant that also stashes the per-session
+// extra-field map (phone, ID, etc.) captured at viewer login. The fields
+// ride along on every presence heartbeat so /admin can render them.
+func (d *deps) issueRoleTokenFields(username, role string, fields map[string]string) (token, csrf string) {
 	var tb [24]byte
 	_, _ = rand.Read(tb[:])
 	token = hex.EncodeToString(tb[:])
@@ -642,9 +783,28 @@ func (d *deps) issueToken(username string) (token, csrf string) {
 		username: username,
 		expires:  time.Now().Add(12 * time.Hour),
 		csrf:     csrf,
+		role:     role,
+		fields:   fields,
 	}
 	d.authMu.Unlock()
 	return token, csrf
+}
+
+// fieldsFromRequest returns the extra fields attached to the request's
+// session token, if any. Used by presence to label /admin connections.
+// Returns nil for unauthenticated requests or sessions without fields.
+func (d *deps) fieldsFromRequest(r *http.Request) map[string]string {
+	tok := tokenFromRequest(r)
+	if tok == "" {
+		return nil
+	}
+	d.authMu.RLock()
+	entry, ok := d.tokens[tok]
+	d.authMu.RUnlock()
+	if !ok {
+		return nil
+	}
+	return entry.fields
 }
 
 // setAuthCookies used to write a `slides_token` + `slides_csrf` cookie pair,
@@ -782,6 +942,24 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	page = strings.ReplaceAll(page, "<!--OUTSIDE_CUSTOM_CSS-->", htmlEscape(outsideCSS))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = io.WriteString(w, page)
+}
+
+// serveFavicon serves /favicon.{svg,ico,png}. It first looks for a deck-provided
+// override at <deck>/assets/favicon.{svg,ico,png}; if none is present it falls
+// back to the embedded default SVG. We always have *something* to return so
+// browsers stop hammering the server with 404s on every page load.
+func (d *deps) serveFavicon(w http.ResponseWriter, r *http.Request) {
+	root := d.st.AssetsRoot().FS()
+	for _, name := range []string{"favicon.svg", "favicon.ico", "favicon.png"} {
+		if f, err := root.Open(name); err == nil {
+			_ = f.Close()
+			http.ServeFileFS(w, r, root, name)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(ui.DefaultFavicon)
 }
 
 func (d *deps) serveAsset(w http.ResponseWriter, r *http.Request) {
@@ -1710,7 +1888,6 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	// Confine the shell's filesystem view to <deck>/assets via os.Root. The
@@ -1741,13 +1918,33 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Capture every emitted line so we can persist the run and broadcast it
-	// to other connected viewers when the command finishes.
+	// to other connected viewers when the command finishes. We also fan out
+	// each line live on the terminal SSE bus so other tabs see in-progress
+	// output, not just the final reconciliation.
 	var capMu sync.Mutex
 	captured := make([]TerminalLine, 0, 64)
+	live := req.SlideID != "" && req.ElID != ""
 	capture := func(stream, line string) {
 		capMu.Lock()
 		captured = append(captured, TerminalLine{Stream: stream, Text: line})
 		capMu.Unlock()
+		if live {
+			d.broadcast(TerminalEvent{
+				Kind:    "line",
+				SlideID: req.SlideID,
+				ElID:    req.ElID,
+				Stream:  stream,
+				Text:    line,
+			})
+		}
+	}
+	if live {
+		d.broadcast(TerminalEvent{
+			Kind:    "begin",
+			SlideID: req.SlideID,
+			ElID:    req.ElID,
+			Ts:      time.Now().UnixMilli(),
+		})
 	}
 
 	prog, err := syntax.NewParser().Parse(strings.NewReader(req.Command), "")
@@ -1824,7 +2021,7 @@ func (d *deps) persistRun(slideID, elID string, lines []TerminalLine, exit int) 
 	d.runMu.Lock()
 	d.runs[key] = run
 	d.runMu.Unlock()
-	d.broadcast(TerminalEvent{SlideID: slideID, ElID: elID, Ts: run.Ts})
+	d.broadcast(TerminalEvent{Kind: "run", SlideID: slideID, ElID: elID, Ts: run.Ts})
 }
 
 func (d *deps) broadcast(ev TerminalEvent) {
@@ -1840,9 +2037,15 @@ func (d *deps) broadcast(ev TerminalEvent) {
 	}
 }
 
-// getTerminalOutput returns the most recent cached run for one terminal.
-// Public read endpoint; viewers call this both on slide entry and after an
-// SSE event to materialize the latest output.
+// getTerminalOutput returns the most recent cached run for one terminal,
+// or JSON null if nothing is cached. Public read endpoint; viewers call this
+// both on slide entry and after an SSE event to materialize the latest output.
+//
+// A cache miss is not "not found" — the endpoint exists and the answer is
+// well-defined ("nothing has run yet"). Returning 200 null avoids intermediate
+// proxies that rewrite 4xx into custom error pages (e.g. an HAProxy
+// `http-response return status 503 if status 404` policy) from masking the
+// legitimate empty state.
 func (d *deps) getTerminalOutput(w http.ResponseWriter, r *http.Request) {
 	slideID := r.URL.Query().Get("slide")
 	elID := r.URL.Query().Get("el")
@@ -1854,7 +2057,7 @@ func (d *deps) getTerminalOutput(w http.ResponseWriter, r *http.Request) {
 	run, ok := d.runs[slideID+":"+elID]
 	d.runMu.RUnlock()
 	if !ok {
-		http.Error(w, "no run", http.StatusNotFound)
+		writeJSON(w, nil)
 		return
 	}
 	writeJSON(w, run)
@@ -1871,7 +2074,6 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	ch := make(chan TerminalEvent, 16)
@@ -1904,8 +2106,12 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			kind := ev.Kind
+			if kind == "" {
+				kind = "run"
+			}
 			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "event: run\ndata: %s\n\n", b)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, b)
 			flusher.Flush()
 		}
 	}
@@ -1978,7 +2184,6 @@ func (d *deps) slideEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	ch := make(chan SlideEvent, 16)
@@ -2050,7 +2255,6 @@ func (d *deps) deckEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	ch := make(chan DeckEvent, 32)
