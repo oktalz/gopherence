@@ -207,8 +207,13 @@ type DeckEvent struct {
 //     audio assets keep working. data: and blob: cover canvas/image exports.
 //   - frame-ancestors 'self' replaces X-Frame-Options for clickjacking
 //     defense; X-Frame-Options is still emitted as a fallback for old UAs.
-//   - object-src 'none' kills <object>/<embed> entirely (the slide "embed"
-//     element uses an <iframe srcdoc> which CSP scopes via frame-src).
+//   - frame-src https: 'self' lets the new "iframe" element render
+//     author-provided external URLs (YouTube, Google Docs, deployed
+//     demos). http: is excluded so mixed-content protection still
+//     applies. data:/blob: are excluded because the iframe element
+//     accepts URLs, not data URIs.
+//   - object-src 'self' https: tracks frame-src so the iframe element's
+//     "render as object/embed" mode can load the same external URLs.
 const cspPolicy = "default-src 'self'; " +
 	"script-src 'self' 'unsafe-inline'; " +
 	"style-src 'self' 'unsafe-inline'; " +
@@ -216,8 +221,8 @@ const cspPolicy = "default-src 'self'; " +
 	"font-src 'self' data:; " +
 	"media-src 'self' https:; " +
 	"connect-src 'self'; " +
-	"frame-src 'self'; " +
-	"object-src 'none'; " +
+	"frame-src 'self' https:; " +
+	"object-src 'self' https:; " +
 	"base-uri 'self'; " +
 	"form-action 'self'; " +
 	"frame-ancestors 'self'"

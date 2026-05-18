@@ -368,6 +368,32 @@ type EmbedContent struct {
 	HTML string `json:"html"`
 }
 
+// IframeContent points at an external URL and renders it as one of the
+// three browser frame-style tags. The three only differ in fine print
+// (sandbox support, fallback content, plugin handling), so we expose
+// them as a single element with a "render-as" picker rather than three
+// separate types — the author's mental model is "drop a URL on a slide."
+//
+//   - RenderAs: "iframe" (default), "object", or "embed". iframe is the
+//     most flexible and the only one that supports sandbox.
+//   - Sandbox: passed verbatim as the iframe sandbox attribute when
+//     RenderAs="iframe" and non-empty (e.g. "allow-scripts
+//     allow-same-origin"). Empty disables the sandbox entirely.
+//   - Type: MIME type hint for <object>/<embed>, e.g. "application/pdf".
+//     Ignored for iframe.
+//   - AllowFullscreen: emits the allowfullscreen attribute on iframe so
+//     embedded YouTube/Vimeo can go fullscreen. Ignored on object/embed.
+//   - ReferrerPolicy: per-element referrerpolicy on iframe (e.g.
+//     "no-referrer", "origin"). Empty falls back to browser default.
+type IframeContent struct {
+	URL             string `json:"url"`
+	RenderAs        string `json:"renderAs,omitempty"`
+	Sandbox         string `json:"sandbox,omitempty"`
+	Type            string `json:"type,omitempty"`
+	AllowFullscreen bool   `json:"allowFullscreen,omitempty"`
+	ReferrerPolicy  string `json:"referrerPolicy,omitempty"`
+}
+
 // TableContent is a data-table grid of cells. v1 cells hold markdown only;
 // the cell shape is reserved (TableCell.Elements is unused in v1) so a
 // future "layout grid" feature can put arbitrary elements in a cell without

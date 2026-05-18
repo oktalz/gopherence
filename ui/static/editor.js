@@ -1526,6 +1526,7 @@ function buildElementNode(el) {
     case 'shape':  fillShape(node, el);  break;
     case 'code':   fillCode(node, el);   break;
     case 'embed':  fillEmbed(node, el);  break;
+    case 'iframe': fillIframe(node, el); break;
     case 'url':    fillURL(node, el);    break;
     case 'terminal': fillTerminal(node, el); break;
     case 'mermaid': fillMermaid(node, el); break;
@@ -2261,6 +2262,42 @@ function fillEmbed(node, el) {
   const f = document.createElement('iframe');
   f.setAttribute('sandbox', '');
   f.setAttribute('srcdoc', c.html || '');
+  f.style.width = '100%';
+  f.style.height = '100%';
+  f.style.border = '0';
+  f.style.pointerEvents = 'none';
+  node.appendChild(f);
+}
+
+// fillIframe paints the editor-canvas preview of the new iframe/object/
+// embed element. Mirrors render/render.go but disables pointer events
+// so dragging the element on the canvas doesn't get hijacked by the
+// embedded page. The full URL is loaded — the editor canvas is the
+// authentic preview.
+function fillIframe(node, el) {
+  const c = el.content || {};
+  const url = (c.url || '').trim();
+  if (!url) {
+    const ph = document.createElement('div');
+    ph.style.cssText = 'width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#888;background:#1a1a1a;font:14px system-ui;';
+    ph.textContent = 'No URL set';
+    node.appendChild(ph);
+    return;
+  }
+  const tag = (c.renderAs === 'object' || c.renderAs === 'embed') ? c.renderAs : 'iframe';
+  const f = document.createElement(tag);
+  if (tag === 'iframe') {
+    f.setAttribute('src', url);
+    if (c.sandbox) f.setAttribute('sandbox', c.sandbox);
+    if (c.allowFullscreen) f.setAttribute('allowfullscreen', '');
+    if (c.referrerPolicy) f.setAttribute('referrerpolicy', c.referrerPolicy);
+  } else if (tag === 'object') {
+    f.setAttribute('data', url);
+    if (c.type) f.setAttribute('type', c.type);
+  } else { // embed
+    f.setAttribute('src', url);
+    if (c.type) f.setAttribute('type', c.type);
+  }
   f.style.width = '100%';
   f.style.height = '100%';
   f.style.border = '0';
@@ -5094,6 +5131,42 @@ function contentEditorHTML(el) {
       <label>HTML (sandboxed)</label>
       <textarea id="c-html" style="min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.html || '')}</textarea>
     `;
+    case 'iframe': return `
+      <label>URL</label>
+      <input type="text" id="c-url" value="${escAttr(c.url || '')}" placeholder="https://www.example.com/">
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Render as</label>
+          <select id="c-renderas">
+            <option value="iframe" ${(!c.renderAs || c.renderAs === 'iframe') ? 'selected' : ''}>&lt;iframe&gt;</option>
+            <option value="object" ${c.renderAs === 'object' ? 'selected' : ''}>&lt;object&gt;</option>
+            <option value="embed"  ${c.renderAs === 'embed'  ? 'selected' : ''}>&lt;embed&gt;</option>
+          </select>
+        </div>
+        <div>
+          <label>MIME type (object/embed)</label>
+          <input type="text" id="c-iframetype" value="${escAttr(c.type || '')}" placeholder="application/pdf">
+        </div>
+      </div>
+      <label style="margin-top:6px">Sandbox (iframe only, blank = no sandbox)</label>
+      <input type="text" id="c-sandbox" value="${escAttr(c.sandbox || '')}" placeholder="allow-scripts allow-same-origin">
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label><input type="checkbox" id="c-allowfs" ${c.allowFullscreen ? 'checked' : ''}> Allow fullscreen</label>
+        </div>
+        <div>
+          <label>Referrer policy</label>
+          <select id="c-refpol">
+            <option value=""               ${!c.referrerPolicy ? 'selected' : ''}>(browser default)</option>
+            <option value="no-referrer"    ${c.referrerPolicy === 'no-referrer' ? 'selected' : ''}>no-referrer</option>
+            <option value="origin"         ${c.referrerPolicy === 'origin' ? 'selected' : ''}>origin</option>
+            <option value="same-origin"    ${c.referrerPolicy === 'same-origin' ? 'selected' : ''}>same-origin</option>
+            <option value="strict-origin"  ${c.referrerPolicy === 'strict-origin' ? 'selected' : ''}>strict-origin</option>
+          </select>
+        </div>
+      </div>
+      <div class="empty-msg">URL is loaded directly from the deck. External http: URLs are blocked by CSP; use https.</div>
+    `;
     case 'qrcode': return `
       <label>Text / URL to encode</label>
       <textarea id="c-text" style="min-height:80px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.text || '')}</textarea>
@@ -7038,6 +7111,14 @@ function wireElementInspector(el) {
     case 'embed':
       $('c-html').oninput = () => { el.content.html = $('c-html').value; markDirty(); renderCanvas(); };
       break;
+    case 'iframe':
+      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvas(); };
+      $('c-renderas').onchange = () => { el.content.renderAs = $('c-renderas').value; markDirty(); renderCanvas(); };
+      $('c-iframetype').oninput = () => { el.content.type = $('c-iframetype').value; markDirty(); renderCanvas(); };
+      $('c-sandbox').oninput = () => { el.content.sandbox = $('c-sandbox').value; markDirty(); renderCanvas(); };
+      $('c-allowfs').onchange = () => { el.content.allowFullscreen = $('c-allowfs').checked; markDirty(); renderCanvas(); };
+      $('c-refpol').onchange = () => { el.content.referrerPolicy = $('c-refpol').value; markDirty(); renderCanvas(); };
+      break;
     case 'mermaid':
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
       $('c-theme').onchange = () => { el.content.theme = $('c-theme').value; markDirty(); renderCanvas(); };
@@ -7586,6 +7667,7 @@ function defaultContent(type) {
     case 'shape': return { shape: 'rect', fill: '#3366ff', radius: 16 };
     case 'code':  return { language: 'go', source: 'fmt.Println("hello")' };
     case 'embed': return { html: '<h1 style="font-family:sans-serif">Embed</h1>' };
+    case 'iframe': return { url: '', renderAs: 'iframe', allowFullscreen: true };
     case 'url':   return { url: 'https://', text: 'Click here', color: '#0066cc' };
     case 'terminal': return {
       command: 'echo hello && date',

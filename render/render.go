@@ -162,6 +162,10 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.EmbedContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderEmbed(b, el, style, c)
+	case "iframe":
+		var c model.IframeContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderIframe(b, el, style, c)
 	case "url":
 		var c model.URLContent
 		_ = json.Unmarshal(el.Content, &c)
@@ -939,6 +943,56 @@ func renderChart(b *strings.Builder, el model.Element, style string) {
 			`<div class="el-chart-render" style="width:100%%;height:100%%;display:block;overflow:hidden;pointer-events:none;"></div>`+
 			`</div>`,
 		animAttrs(el), html.EscapeString(string(raw)), style)
+}
+
+// renderIframe writes the new external-URL frame. The three RenderAs
+// variants (iframe / object / embed) only differ in tag and which
+// attributes apply, so we pick the right shape here. Empty URL emits a
+// placeholder div so the editor still shows a visible block while the
+// author is mid-edit.
+func renderIframe(b *strings.Builder, el model.Element, style string, c model.IframeContent) {
+	fmt.Fprintf(b, `<div class="el el-iframe"%s style="%sposition:relative;">`, animAttrs(el), style)
+	if strings.TrimSpace(c.URL) == "" {
+		b.WriteString(`<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#888;background:#1a1a1a;font:14px system-ui;">No URL set</div></div>`)
+		return
+	}
+	innerStyle := `width:100%;height:100%;border:0;`
+	switch strings.ToLower(strings.TrimSpace(c.RenderAs)) {
+	case "object":
+		// <object> emits fallback content inside the tag when the URL
+		// fails to load. We use a thin error label.
+		fmt.Fprintf(b, `<object data="%s"`, html.EscapeString(c.URL))
+		if t := strings.TrimSpace(c.Type); t != "" {
+			fmt.Fprintf(b, ` type="%s"`, html.EscapeString(t))
+		}
+		fmt.Fprintf(b, ` style="%s">`, innerStyle)
+		fmt.Fprintf(b, `<div style="padding:12px;color:#aaa;">Could not display <a href="%s" style="color:#7ab;">this content</a></div>`,
+			html.EscapeString(c.URL))
+		b.WriteString(`</object>`)
+	case "embed":
+		fmt.Fprintf(b, `<embed src="%s"`, html.EscapeString(c.URL))
+		if t := strings.TrimSpace(c.Type); t != "" {
+			fmt.Fprintf(b, ` type="%s"`, html.EscapeString(t))
+		}
+		fmt.Fprintf(b, ` style="%s">`, innerStyle)
+	default:
+		// iframe — most flexible, supports sandbox + allowfullscreen +
+		// referrerpolicy. Sandbox is intentionally not emitted by
+		// default; an empty value disables sandboxing and lets common
+		// embeds (YouTube, Google Docs) work without per-author fuss.
+		fmt.Fprintf(b, `<iframe src="%s"`, html.EscapeString(c.URL))
+		if sb := strings.TrimSpace(c.Sandbox); sb != "" {
+			fmt.Fprintf(b, ` sandbox="%s"`, html.EscapeString(sb))
+		}
+		if c.AllowFullscreen {
+			b.WriteString(` allowfullscreen`)
+		}
+		if rp := strings.TrimSpace(c.ReferrerPolicy); rp != "" {
+			fmt.Fprintf(b, ` referrerpolicy="%s"`, html.EscapeString(rp))
+		}
+		fmt.Fprintf(b, ` style="%s"></iframe>`, innerStyle)
+	}
+	b.WriteString(`</div>`)
 }
 
 func renderEmbed(b *strings.Builder, el model.Element, style string, c model.EmbedContent) {
