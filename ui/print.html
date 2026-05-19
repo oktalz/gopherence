@@ -12,6 +12,9 @@
 <script src="/static/prism/scoped-loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
+<link rel="stylesheet" href="/static/katex/katex.min.css">
+<script src="/static/katex/katex.min.js"></script>
+<script src="/static/katex/macros.js"></script>
 <script src="/static/qrcode/qrcode.min.js"></script>
 <script src="/static/chart.js"></script>
 <style>
@@ -204,6 +207,36 @@ if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(documen
     } catch (err) {
       host.textContent = 'Mermaid error: ' + (err && err.message || err);
     }
+  });
+})();
+
+// Render KaTeX math for print. Synchronous — KaTeX has no async path,
+// which is convenient here: by the time this function returns the
+// formulas are fully laid out and the printer dialog can fire.
+//
+// Handles both the standalone .el-math element and the .el-math-inline
+// spans emitted by the markdown renderer for inline $..$ / $$..$$.
+(function renderMaths() {
+  if (!window.katex) return;
+  const renderOne = (host, tex, displayMode) => {
+    try {
+      katex.render(tex, host, {
+        displayMode, throwOnError: false, output: 'html',
+        macros: window.KATEX_MACROS || {},
+      });
+    } catch (err) {
+      host.textContent = 'Math error: ' + (err && err.message || err);
+      host.style.color = '#c00';
+    }
+  };
+  document.querySelectorAll('.el-math').forEach(node => {
+    const src = node.querySelector('.el-math-source');
+    const host = node.querySelector('.el-math-render');
+    if (!src || !host) return;
+    renderOne(host, src.textContent || '', node.dataset.displayMode === '1');
+  });
+  document.querySelectorAll('.el-math-inline').forEach(node => {
+    renderOne(node, node.textContent || '', node.dataset.displayMode === '1');
   });
 })();
 

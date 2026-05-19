@@ -1265,6 +1265,11 @@ function renderRail() {
     if (window.Prism) Prism.highlightAllUnder(frame);
     renderMermaidsIn(frame);
     renderQRCodesIn(frame);
+    // Walk server-rendered math placeholders. The thumb HTML has both
+    // .el-math (standalone math elements) and .el-math-inline (inline
+    // math inside text) — render both so thumbs match what the viewer
+    // shows.
+    renderMathsIn(frame);
     if (window.Slides && window.Slides.chart) {
       window.Slides.chart.renderChartsIn(frame, state.deck && state.deck.theme);
     }
@@ -1328,10 +1333,12 @@ function wireRailDrag(el) {
     e.dataTransfer.setData('text/plain', el.dataset.id);
     e.dataTransfer.effectAllowed = 'move';
     el.classList.add('dragging');
+    startRailAutoScroll();
   });
   el.addEventListener('dragend', () => {
     el.classList.remove('dragging');
     document.querySelectorAll('.thumb').forEach(x => x.classList.remove('drop-above', 'drop-below'));
+    stopRailAutoScroll();
   });
   el.addEventListener('dragover', e => {
     e.preventDefault();
@@ -1343,6 +1350,7 @@ function wireRailDrag(el) {
   el.addEventListener('dragleave', () => el.classList.remove('drop-above', 'drop-below'));
   el.addEventListener('drop', async e => {
     e.preventDefault();
+    stopRailAutoScroll();
     const draggedID = e.dataTransfer.getData('text/plain');
     const targetID = el.dataset.id;
     if (draggedID === targetID) return;
@@ -1357,6 +1365,44 @@ function wireRailDrag(el) {
     state.slideIDs = updated.slides;
     renderRail();
   });
+}
+
+// Native HTML5 drag-and-drop doesn't auto-scroll inner overflow containers
+// (only the viewport), so the rail won't follow the cursor past its visible
+// edges. We track pointer Y during drag and scroll the .rail container when
+// the cursor is inside an edge band.
+let railAutoScrollRAF = 0;
+let railAutoScrollY = 0;
+let railAutoScrollActive = false;
+function onRailDragOverWindow(e) { railAutoScrollY = e.clientY; }
+function startRailAutoScroll() {
+  if (railAutoScrollActive) return;
+  railAutoScrollActive = true;
+  window.addEventListener('dragover', onRailDragOverWindow);
+  const scroller = document.querySelector('.rail');
+  if (!scroller) return;
+  const EDGE = 60;       // px from edge that triggers scroll
+  const MAX_SPEED = 18;  // px per frame at the very edge
+  const tick = () => {
+    if (!railAutoScrollActive) return;
+    const r = scroller.getBoundingClientRect();
+    const y = railAutoScrollY;
+    let dy = 0;
+    if (y > 0 && y < r.top + EDGE) {
+      dy = -MAX_SPEED * (1 - Math.max(0, (y - r.top)) / EDGE);
+    } else if (y > r.bottom - EDGE && y < r.bottom) {
+      dy = MAX_SPEED * (1 - Math.max(0, (r.bottom - y)) / EDGE);
+    }
+    if (dy !== 0) scroller.scrollTop += dy;
+    railAutoScrollRAF = requestAnimationFrame(tick);
+  };
+  railAutoScrollRAF = requestAnimationFrame(tick);
+}
+function stopRailAutoScroll() {
+  railAutoScrollActive = false;
+  if (railAutoScrollRAF) cancelAnimationFrame(railAutoScrollRAF);
+  railAutoScrollRAF = 0;
+  window.removeEventListener('dragover', onRailDragOverWindow);
 }
 
 // ---------- Slide selection / canvas ----------
@@ -1530,6 +1576,7 @@ function buildElementNode(el) {
     case 'url':    fillURL(node, el);    break;
     case 'terminal': fillTerminal(node, el); break;
     case 'mermaid': fillMermaid(node, el); break;
+    case 'math':    fillMath(node, el);    break;
     case 'qrcode': fillQRCode(node, el); break;
     case 'chart':  fillChart(node, el);   break;
     case 'container': fillContainer(node, el); break;
@@ -1954,9 +2001,59 @@ function fillText(node, el) {
     inner.innerHTML = escHTML(c.markdown || '').replace(/\n/g, '<br>');
   } else {
     inner.innerHTML = inlineMd(c.markdown || '');
+    // Walk the freshly-set markdown output for inline math spans and
+    // hand each to KaTeX. Matches what the viewer and print pages do
+    // so the canvas preview renders the same way users will see it.
+    renderInlineMathsIn(inner);
   }
 
   node.appendChild(inner);
+}
+
+// renderInlineMathsIn finds every .el-math-inline span under `root` and
+// renders it via KaTeX. Shared by fillText (text element) and any other
+// editor surface that paints inlineMd() output. Errors are surfaced
+// in the span itself, never thrown.
+function renderInlineMathsIn(root) {
+  if (!root || !window.katex) return;
+  root.querySelectorAll('.el-math-inline').forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    renderKatexInto(node, node.textContent || '', node.dataset.displayMode === '1');
+  });
+}
+
+// renderMathsIn handles BOTH standalone .el-math (placeholder + hidden
+// source + render host) and inline .el-math-inline spans under `root`.
+// Used by rail thumbnails, which embed full server-rendered HTML.
+function renderMathsIn(root) {
+  if (!root || !window.katex) return;
+  root.querySelectorAll('.el-math').forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    const src = node.querySelector('.el-math-source');
+    const host = node.querySelector('.el-math-render');
+    if (!src || !host) return;
+    renderKatexInto(host, src.textContent || '', node.dataset.displayMode === '1');
+  });
+  renderInlineMathsIn(root);
+}
+
+// renderKatexInto is the single KaTeX call site for the editor. Inline
+// vs block-math callers feed it different hosts and flags; everything
+// else (throwOnError, macros, output mode) lives here.
+function renderKatexInto(host, tex, displayMode) {
+  try {
+    katex.render(tex, host, {
+      displayMode,
+      throwOnError: false,
+      output: 'html',
+      macros: window.KATEX_MACROS || {},
+    });
+  } catch (err) {
+    host.textContent = 'Math error: ' + (err && err.message || err);
+    host.style.color = '#c00';
+  }
 }
 
 function fillImage(node, el) {
@@ -2362,6 +2459,65 @@ function fillMermaid(node, el) {
   host.style.pointerEvents = 'none';
   node.appendChild(host);
   renderMermaidInto(host, c.source, c.theme);
+}
+
+// mathEffectiveColor / mathEffectiveBackground return what an unset
+// math color / background actually resolves to at render time, so the
+// inspector swatch matches what the user sees on the canvas. The color
+// cascade is: deck.theme.color > '#222' (matches the text-element
+// default). Background falls through to the slide's own background,
+// then to the deck theme background, then white.
+function mathEffectiveColor() {
+  const t = (state.deck && state.deck.theme) || {};
+  return /^#[0-9a-fA-F]{3,6}$/.test(t.color || '') ? t.color : '#222222';
+}
+function mathEffectiveBackground() {
+  const sl = state.currentSlide;
+  const slBg = (sl && sl.background && sl.background.color) || '';
+  if (/^#[0-9a-fA-F]{3,6}$/.test(slBg)) return slBg;
+  const t = (state.deck && state.deck.theme) || {};
+  return /^#[0-9a-fA-F]{3,6}$/.test(t.background || '') ? t.background : '#ffffff';
+}
+
+// fillMath paints the editor-canvas live preview of a math element via
+// KaTeX. Synchronous (no Promise) so subsequent canvas measurement
+// (drag handles, bounding boxes) sees the rendered output immediately
+// — unlike the mermaid path which has to await mermaid.render().
+//
+// Honors the same content-level styling the renderer applies in
+// render.go (FontSize / Color / Background) so the canvas matches
+// the viewer output exactly. Vertical alignment uses justify-content
+// on the wrapping node (element.align.v); horizontal alignment is
+// already applied as text-align on the wrapper.
+function fillMath(node, el) {
+  const c = el.content || {};
+  // Element-local > deck theme > built-in 64px default. Matches the
+  // server-side cascade in render/render.go renderMath().
+  const deckFS = (state.deck && state.deck.theme && state.deck.theme.fontSize) || '';
+  node.style.fontSize = c.fontSize || deckFS || '64px';
+  if (c.color)      node.style.color      = c.color;
+  if (c.background) node.style.background = c.background;
+  const v = (el.align && el.align.v) || '';
+  node.style.justifyContent =
+    v === 'middle' ? 'center' :
+    v === 'bottom' ? 'flex-end' : 'flex-start';
+
+  const host = document.createElement('div');
+  host.className = 'el-math-render';
+  host.style.cssText = 'width:100%;overflow:hidden;pointer-events:none;';
+  node.appendChild(host);
+  if (!window.katex) { host.textContent = '[katex not loaded]'; host.style.color = '#888'; return; }
+  try {
+    katex.render(c.latex || '', host, {
+      displayMode: !!c.displayMode,
+      throwOnError: false,
+      output: 'html',
+      macros: window.KATEX_MACROS || {},
+    });
+  } catch (err) {
+    host.textContent = 'Math error: ' + (err && err.message || err);
+    host.style.color = '#c00';
+  }
 }
 
 function renderQRCodeInto(host, text, opts) {
@@ -5187,6 +5343,24 @@ function contentEditorHTML(el) {
         <div><label>Foreground</label>${colorPickerHTML('c-fg', c.foreground || '#000000')}</div>
       </div>
     `;
+    case 'math': return `
+      <label>LaTeX</label>
+      <textarea id="c-latex" style="min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.latex || '')}</textarea>
+      <label style="margin-top:6px"><input type="checkbox" id="c-display" ${c.displayMode ? 'checked' : ''}> Display mode (block style)</label>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="(default 64px)"></div>
+        <div><label>Color</label>${colorPickerHTML('c-col', c.color || '', '(inherits)', '', mathEffectiveColor())}</div>
+      </div>
+      <div style="margin-top:6px">
+        <label>Background</label>${colorPickerHTML('c-bg', c.background || '', 'transparent', '', mathEffectiveBackground())}
+      </div>
+      <div style="margin-top:6px;font-size:12px;color:#888">
+        Font family / bold / italic come from LaTeX (e.g. <code>\\mathbf{x}</code>) so KaTeX glyphs stay correct. Alignment lives in the Align panel below.
+      </div>
+      <div style="margin-top:6px;font-size:12px;color:#888">
+        Examples: <code>E = mc^2</code>, <code>\\sum_{i=1}^{n} i</code>, <code>\\frac{a}{b}</code>, <code>\\int_0^\\pi \\sin x \\, dx</code>.
+      </div>
+    `;
     case 'mermaid': return `
       <label>Mermaid source</label>
       <textarea id="c-src" style="min-height:200px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.source || '')}</textarea>
@@ -7119,6 +7293,13 @@ function wireElementInspector(el) {
       $('c-allowfs').onchange = () => { el.content.allowFullscreen = $('c-allowfs').checked; markDirty(); renderCanvas(); };
       $('c-refpol').onchange = () => { el.content.referrerPolicy = $('c-refpol').value; markDirty(); renderCanvas(); };
       break;
+    case 'math':
+      $('c-latex').oninput = () => { el.content.latex = $('c-latex').value; markDirty(); renderCanvas(); };
+      $('c-display').onchange = () => { el.content.displayMode = $('c-display').checked; markDirty(); renderCanvas(); };
+      wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
+      wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
+      wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
+      break;
     case 'mermaid':
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
       $('c-theme').onchange = () => { el.content.theme = $('c-theme').value; markDirty(); renderCanvas(); };
@@ -7668,6 +7849,7 @@ function defaultContent(type) {
     case 'code':  return { language: 'go', source: 'fmt.Println("hello")' };
     case 'embed': return { html: '<h1 style="font-family:sans-serif">Embed</h1>' };
     case 'iframe': return { url: '', renderAs: 'iframe', allowFullscreen: true };
+    case 'math':  return { latex: 'E = mc^2' };
     case 'url':   return { url: 'https://', text: 'Click here', color: '#0066cc' };
     case 'terminal': return {
       command: 'echo hello && date',
@@ -8870,8 +9052,13 @@ function wireFontFamilyPicker(id, onChange) {
   };
 }
 
-function colorPickerHTML(id, value, placeholder = '', listID = '') {
-  let hexValue = '#ffffff';
+function colorPickerHTML(id, value, placeholder = '', listID = '', emptyHex = '#ffffff') {
+  // emptyHex controls the swatch shown when `value` is empty. Default is
+  // white, which matches the rest of the editor. Callers that want the
+  // swatch to reflect an inherited / effective color (e.g. math falls
+  // through to the deck theme color when unset) can pass it explicitly
+  // so the swatch matches what the user actually sees on screen.
+  let hexValue = (emptyHex && /^#[0-9a-fA-F]{6}$/.test(emptyHex)) ? emptyHex.toLowerCase() : '#ffffff';
   if (value && /^#[0-9a-fA-F]{6}$/.test(value)) {
     hexValue = value.toLowerCase();
   } else if (value && /^#[0-9a-fA-F]{3}$/.test(value)) {

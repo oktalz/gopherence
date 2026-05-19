@@ -14,6 +14,9 @@
 <script src="/static/prism/scoped-loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
+<link rel="stylesheet" href="/static/katex/katex.min.css">
+<script src="/static/katex/katex.min.js"></script>
+<script src="/static/katex/macros.js"></script>
 <script src="/static/qrcode/qrcode.min.js"></script>
 <script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
@@ -304,6 +307,10 @@ scalerA.classList.add('scaler-active');
 // with --no-admin), every navigation here is broadcast so other connected
 // viewers follow along. Read-only viewers stay silent and just listen.
 let canPresent = false;
+// True iff the server was started with --no-admin (auth fully disabled).
+// In that mode there's no editor/viewer distinction; the UI treats every
+// visitor as fully privileged for terminal runs, presenting, etc.
+let serverNoAdmin = false;
 // Set while applying a remote navigation, so showCurrent doesn't echo it back.
 let applyingRemoteGoto = false;
 let lastRemoteTs = 0;
@@ -390,7 +397,8 @@ async function loadDeck() {
   // report it via /api/passcode/status and let everybody present.
   try {
     const status = await fetch('/api/passcode/status').then(r => r.json());
-    canPresent = !!status.noAdmin || !!SlidesAuth.getToken();
+    serverNoAdmin = !!status.noAdmin;
+    canPresent = serverNoAdmin || !!SlidesAuth.getToken();
   } catch {
     canPresent = !!SlidesAuth.getToken();
   }
@@ -1088,6 +1096,50 @@ function wireMermaids(root) {
   });
 }
 
+// wireMaths renders KaTeX into every math placeholder under `root`.
+// Two flavors are handled:
+//   - .el-math (the standalone Math element) — source lives in a hidden
+//     .el-math-source child, output goes into .el-math-render.
+//   - .el-math-inline (inline math inside text/table cells, emitted by
+//     the markdown renderer) — source is the span's own textContent;
+//     KaTeX replaces the span's children with the rendered output.
+//
+// Errors are surfaced inline rather than thrown — a typo in the LaTeX
+// shouldn't break the rest of the slide.
+function wireMaths(root) {
+  if (!window.katex) return;
+  root.querySelectorAll('.el-math').forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    const src = node.querySelector('.el-math-source');
+    const host = node.querySelector('.el-math-render');
+    if (!src || !host) return;
+    renderMathInto(host, src.textContent || '', node.dataset.displayMode === '1');
+  });
+  root.querySelectorAll('.el-math-inline').forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    renderMathInto(node, node.textContent || '', node.dataset.displayMode === '1');
+  });
+}
+
+// renderMathInto is the shared KaTeX call. Centralized so the macros
+// object, throwOnError flag, and error-surface behavior live in one
+// place across both math-element and inline-math contexts.
+function renderMathInto(host, tex, displayMode) {
+  try {
+    katex.render(tex, host, {
+      displayMode,
+      throwOnError: false,
+      output: 'html',
+      macros: window.KATEX_MACROS || {},
+    });
+  } catch (err) {
+    host.textContent = 'Math error: ' + (err && err.message || err);
+    host.style.color = '#c00';
+  }
+}
+
 function wireQRCodes(root) {
   if (typeof qrcode !== 'function') return;
   const nodes = root.querySelectorAll('.el-qrcode');
@@ -1126,15 +1178,25 @@ function wireTerminals(root) {
   // Lazy: only open /api/terminal/events if this slide actually has a
   // terminal. Avoids burning an SSE slot on every deck that doesn't use them.
   if (boxes.length > 0) ensureTerminalEvents();
-  // Viewer-role sessions are read-only: they get to watch terminal
-  // output streamed by editors/presenters but cannot launch runs
-  // themselves. Suppress the Run button and the autorun side-effect
-  // for those sessions. Editor logins (role=editor) and no-login decks
-  // (no value stored) keep the button.
-  const isViewerRole = (function () {
-    try { return sessionStorage.getItem('slides:authRole') === 'viewer'; }
-    catch { return false; }
+  // Only editor sessions are allowed to launch terminal runs — the server
+  // rejects /api/terminal/run for everyone else (viewer role: 403; no
+  // session: 401). Mirror that policy in the UI so anonymous public viewers
+  // and viewer-role logins see the output streamed by editors but no Run
+  // button. --no-admin servers have no auth at all, so every visitor is
+  // treated as an editor there.
+  //
+  // Detection: "has a bearer AND not flagged as viewer". Editor logins set
+  // role=editor (server returns it from /api/passcode/verify); viewer logins
+  // set role=viewer; legacy editor sessions from before the server change
+  // have no role at all. The negative check (`role !== 'viewer'`) keeps the
+  // button for legacy editor sessions without requiring a re-login.
+  const isEditorSession = (function () {
+    try {
+      if (!sessionStorage.getItem('slides:authToken')) return false;
+      return sessionStorage.getItem('slides:authRole') !== 'viewer';
+    } catch { return false; }
   })();
+  const canRunTerminal = serverNoAdmin || isEditorSession;
   // Collect freshly-wired boxes so we can serialise their replay fetches:
   // when several terminals share a slide, firing all replayTerminalOutput
   // calls in parallel during a slide change overwhelms HAProxy's backend
@@ -1158,11 +1220,11 @@ function wireTerminals(root) {
     // already wired synchronously below; only the network call defers.
     toReplay.push([box, { showExit }]);
 
-    // Read-only viewers see the output box but no Run button. They also
+    // Non-editor viewers see the output box but no Run button. They also
     // skip the autorun side-effect at the end of this block — the server
-    // would reject the POST with 403 and the visible "[error] HTTP 403"
+    // would reject the POST with 401/403 and the visible "[error] HTTP …"
     // line in the output is uglier than just doing nothing.
-    if (isViewerRole) return;
+    if (!canRunTerminal) return;
 
     const runH = box.dataset.runH || 'right';
     const btn = document.createElement('button');
@@ -1488,6 +1550,7 @@ async function showCurrent(opts = {}) {
   wireEditableCodes(inactiveScaler);
   wireTerminals(inactiveScaler);
   wireMermaids(inactiveScaler);
+  wireMaths(inactiveScaler);
   wireQRCodes(inactiveScaler);
   wireAudioWidgets(inactiveScaler);
   wireTTSWidgets(inactiveScaler);

@@ -368,6 +368,34 @@ type EmbedContent struct {
 	HTML string `json:"html"`
 }
 
+// MathContent is a LaTeX equation rendered with KaTeX on the client.
+// Sources live as plain TeX in the slide JSON; the client wires KaTeX
+// to render into the placeholder div on every page load.
+//
+//   - LaTeX is the source string (e.g. "E = mc^2").
+//   - DisplayMode true renders as a block (\displaystyle); false
+//     renders inline-style, smaller, less vertical room. Both still
+//     occupy the full element box — DisplayMode only changes how
+//     KaTeX renders fractions, sums, big operators etc.
+//   - FontSize controls the rendered size by CSS-cascading to the
+//     KaTeX output (KaTeX inherits font-size from its container).
+//     Empty falls back to the deck/theme cascade.
+//   - Color likewise cascades; KaTeX renders glyphs in currentColor.
+//   - Background is painted on the element wrapper for emphasis
+//     (e.g. a highlight box around a key equation).
+//
+// FontFamily is deliberately omitted: KaTeX ships its own math fonts
+// and overriding font-family on the wrapper breaks math glyph
+// substitution. Authors who want bold or italic math should use
+// \mathbf{...} / \mathit{...} in the LaTeX itself.
+type MathContent struct {
+	LaTeX       string `json:"latex"`
+	DisplayMode bool   `json:"displayMode,omitempty"`
+	FontSize    string `json:"fontSize,omitempty"`
+	Color       string `json:"color,omitempty"`
+	Background  string `json:"background,omitempty"`
+}
+
 // IframeContent points at an external URL and renders it as one of the
 // three browser frame-style tags. The three only differ in fine print
 // (sandbox support, fallback content, plugin handling), so we expose

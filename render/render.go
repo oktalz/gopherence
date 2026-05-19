@@ -166,6 +166,10 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 		var c model.IframeContent
 		_ = json.Unmarshal(el.Content, &c)
 		renderIframe(b, el, style, c)
+	case "math":
+		var c model.MathContent
+		_ = json.Unmarshal(el.Content, &c)
+		renderMath(b, d, el, style, c)
 	case "url":
 		var c model.URLContent
 		_ = json.Unmarshal(el.Content, &c)
@@ -993,6 +997,44 @@ func renderIframe(b *strings.Builder, el model.Element, style string, c model.If
 		fmt.Fprintf(b, ` style="%s"></iframe>`, innerStyle)
 	}
 	b.WriteString(`</div>`)
+}
+
+// renderMath emits a placeholder div the client populates with KaTeX.
+// The TeX source lives in a hidden inner div so it survives a copy/
+// paste of the rendered output and is reachable by the client renderer
+// without an extra dataset attribute (matches the mermaid pattern). The
+// data-display-mode flag tells the client whether to call katex.render
+// with displayMode:true (block) or false (inline).
+//
+// Honors the element-level Align.H (via text-align inherited from the
+// wrapper) and Align.V (via justify-content on the column flex), so
+// the math sits where the author placed it. FontSize / Color / Background
+// from MathContent cascade through CSS — KaTeX's own glyphs pick up
+// font-size and color from their container.
+func renderMath(b *strings.Builder, d model.Deck, el model.Element, style string, c model.MathContent) {
+	disp := "0"
+	if c.DisplayMode {
+		disp = "1"
+	}
+	// Cascade matches text: element-local > deck theme > built-in 64px.
+	// KaTeX inherits font-size from this wrapper, so a single declaration
+	// sizes the whole equation including big operators / fractions.
+	fs := model.ThemeFontSize(d, c.FontSize)
+	extra := strings.Builder{}
+	fmt.Fprintf(&extra, "font-size:%s;", html.EscapeString(fs))
+	if c.Color != "" {
+		fmt.Fprintf(&extra, "color:%s;", html.EscapeString(c.Color))
+	}
+	if c.Background != "" {
+		fmt.Fprintf(&extra, "background:%s;", html.EscapeString(c.Background))
+	}
+	fmt.Fprintf(b,
+		`<div class="el el-math"%s data-display-mode="%s" style="%s%sjustify-content:%s;">`+
+			`<div class="el-math-source" style="display:none">%s</div>`+
+			`<div class="el-math-render" style="width:100%%;overflow:hidden;"></div>`+
+			`</div>`,
+		animAttrs(el), disp, style, extra.String(), vJustify(el.Align.V),
+		html.EscapeString(c.LaTeX))
 }
 
 func renderEmbed(b *strings.Builder, el model.Element, style string, c model.EmbedContent) {

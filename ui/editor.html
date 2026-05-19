@@ -59,6 +59,7 @@
           <button data-add="url">URL</button>
           <button data-add="terminal">Terminal</button>
           <button data-add="mermaid">Mermaid</button>
+          <button data-add="math">Math</button>
           <button data-add="qrcode">QR Code</button>
           <button data-add="container">Container</button>
           <button data-add="table">Table</button>
@@ -229,6 +230,9 @@
 
 <script src="/static/mermaid/mermaid.min.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
+<link rel="stylesheet" href="/static/katex/katex.min.css">
+<script src="/static/katex/katex.min.js"></script>
+<script src="/static/katex/macros.js"></script>
 <script src="/static/qrcode/qrcode.min.js"></script>
 <script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
@@ -264,6 +268,41 @@
       }
       return orig(input, { ...init, headers, credentials: init.credentials || 'omit' });
     };
+  })();
+
+  // If this tab has a bearer but no recorded role, backfill it as editor.
+  // /editor is page-gated to editor logins, so by definition any session
+  // active here is an editor. Older editor logins (before /api/passcode/verify
+  // returned role) left this key unset; the viewer page now decides whether
+  // to show the Run button by reading it, so an unset role would suppress
+  // the button for legitimate editors.
+  try {
+    if (sessionStorage.getItem('slides:authToken') &&
+        !sessionStorage.getItem('slides:authRole')) {
+      sessionStorage.setItem('slides:authRole', 'editor');
+    }
+  } catch {}
+
+  // Toolbar links open child tabs (target=_blank) which would otherwise
+  // start with empty sessionStorage and 401 on any authed API call
+  // (e.g. /view trying to run terminal). Rewrite the href on click so
+  // the child page can consume a one-shot session handoff from the
+  // URL fragment. Mousedown + click both fire (auxclick too for
+  // middle-click) so context-menu "open in new tab" picks up the
+  // freshly-attached href as well.
+  (function () {
+    const toolbarLinks = document.querySelectorAll('.toolbar a[target="_blank"]');
+    const attach = (a) => {
+      const base = a.dataset.baseHref || (a.dataset.baseHref = a.getAttribute('href'));
+      if (window.SlidesAuth && typeof SlidesAuth.withSessionHandoff === 'function') {
+        a.setAttribute('href', SlidesAuth.withSessionHandoff(base));
+      }
+    };
+    toolbarLinks.forEach(a => {
+      ['mousedown', 'click', 'auxclick', 'contextmenu', 'focus'].forEach(ev => {
+        a.addEventListener(ev, () => attach(a));
+      });
+    });
   })();
 </script>
 <script src="/static/markdown.js"></script>

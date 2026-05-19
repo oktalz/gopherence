@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"html"
 	"regexp"
 	"strings"
@@ -179,25 +180,81 @@ func renderMarkdown(s string) string {
 	return htmlOut.String()
 }
 
+// mathSegment holds one TeX snippet pulled out of the markdown source.
+// displayMode mirrors KaTeX's option: true renders \displaystyle (block-ish
+// fractions/sums); false renders inline-style. The client KaTeX wiring
+// honors data-display-mode to pick the right call.
+type mathSegment struct {
+	tex         string
+	displayMode bool
+}
+
+func (m mathSegment) toHTML() string {
+	disp := "0"
+	if m.displayMode {
+		disp = "1"
+	}
+	return fmt.Sprintf(`<span class="el-math-inline" data-display-mode="%s">%s</span>`,
+		disp, html.EscapeString(m.tex))
+}
+
+// Inline-math delimiters. Display first ($$...$$) so the inline regex
+// doesn't grab the outer $s. Pandoc rule: $...$ requires non-whitespace
+// immediately adjacent to both delimiters; that keeps "Cost is $5 each"
+// from being parsed as math. Multi-line math is not supported in
+// inline markdown — use the standalone Math element for that.
+var (
+	reMathDisplay = regexp.MustCompile(`\$\$([^\n]+?)\$\$`)
+	reMathInline  = regexp.MustCompile(`\$([^\s$\n][^$\n]*?[^\s$\n]|[^\s$\n])\$`)
+)
+
 func renderInlineMarkdown(s string) string {
-	// First handle escaping
-	// Replace escapes with temporary placeholders to avoid messing with formatting
-	reEscape := regexp.MustCompile(`\\([\\` + "`" + `*_{}\[\]()#+\-.!|~])`)
+	// Order of operations matters: each pass opacifies certain content
+	// (escapes, code spans, math) into a placeholder so later passes
+	// don't touch it. Math has to be pulled before html-escape because
+	// KaTeX expects raw TeX (a `<` in `a < b` is a real less-than, not
+	// `&lt;`); code spans have to be pulled before math because `$..$`
+	// inside backticks should stay literal.
 	escapedTokens := make(map[string]string)
+	codeTokens := make(map[string]string)
+	mathTokens := make(map[string]mathSegment)
 	counter := 0
-	s = reEscape.ReplaceAllStringFunc(s, func(m string) string {
+	nextKey := func(prefix string) string {
 		counter++
-		key := "@@ESC" + string(rune('0'+counter)) + "@@"
-		escapedTokens[key] = string(m[1])
-		return key
+		return fmt.Sprintf("@@%s%d@@", prefix, counter)
+	}
+
+	// Backslash escapes. \$ is included so authors can write a literal
+	// dollar in prose ("\$5") without triggering math extraction.
+	reEscape := regexp.MustCompile(`\\([\\` + "`" + `*_{}\[\]()#+\-.!|~$])`)
+	s = reEscape.ReplaceAllStringFunc(s, func(m string) string {
+		k := nextKey("ESC")
+		escapedTokens[k] = string(m[1])
+		return k
 	})
 
-	// HTML Escape remaining to be safe, except our placeholders
-	s = html.EscapeString(s)
-
-	// Code
+	// Code spans next so $..$ inside backticks stays literal.
 	reCode := regexp.MustCompile("`(.*?)`")
-	s = reCode.ReplaceAllString(s, "<code>$1</code>")
+	s = reCode.ReplaceAllStringFunc(s, func(m string) string {
+		k := nextKey("CODE")
+		codeTokens[k] = m[1 : len(m)-1]
+		return k
+	})
+
+	// Display math first, then inline.
+	s = reMathDisplay.ReplaceAllStringFunc(s, func(m string) string {
+		k := nextKey("MATH")
+		mathTokens[k] = mathSegment{tex: m[2 : len(m)-2], displayMode: true}
+		return k
+	})
+	s = reMathInline.ReplaceAllStringFunc(s, func(m string) string {
+		k := nextKey("MATH")
+		mathTokens[k] = mathSegment{tex: m[1 : len(m)-1], displayMode: false}
+		return k
+	})
+
+	// HTML-escape the residue — placeholders survive intact (no & < > ").
+	s = html.EscapeString(s)
 
 	// Images
 	reImg := regexp.MustCompile(`!\[(.*?)\]\((.*?)\)`)
@@ -235,10 +292,17 @@ func renderInlineMarkdown(s string) string {
 	reStrike := regexp.MustCompile(`~~(.*?)~~`)
 	s = reStrike.ReplaceAllString(s, `<del>$1</del>`)
 
-	// Restore escaped chars
+	// Restore in the order they were extracted (reverse of opacification).
+	// Each restore uses HTML-safe substitution because we already escaped.
 	for k, v := range escapedTokens {
 		s = strings.ReplaceAll(s, html.EscapeString(k), html.EscapeString(v))
 		s = strings.ReplaceAll(s, k, html.EscapeString(v))
+	}
+	for k, v := range codeTokens {
+		s = strings.ReplaceAll(s, k, "<code>"+html.EscapeString(v)+"</code>")
+	}
+	for k, m := range mathTokens {
+		s = strings.ReplaceAll(s, k, m.toHTML())
 	}
 
 	return s

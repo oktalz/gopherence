@@ -694,7 +694,7 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	// Evict any leftover legacy cookies (slides_token / slides_csrf) from
 	// older versions where the session itself was stored in cookies.
 	setAuthCookies(w, tok, csrf)
-	writeJSON(w, map[string]string{"token": tok, "csrf": csrf, "username": username})
+	writeJSON(w, map[string]string{"token": tok, "csrf": csrf, "username": username, "role": roleEditor})
 }
 
 // tokenFromRequest extracts the bearer token from either the Authorization

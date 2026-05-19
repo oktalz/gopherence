@@ -12,6 +12,67 @@
   const TOKEN_KEY = 'slides:authToken';
   const CSRF_KEY  = 'slides:authCsrf';
   const USER_KEY  = 'slides:authUser';
+  const ROLE_KEY  = 'slides:authRole';
+
+  // Cross-tab handoff via URL fragment. The editor tab embeds its session
+  // in links like `/view#slides-auth=<token>:<csrf>:<role>:<user>` so a
+  // newly opened child tab can inherit the session at open time without
+  // promoting auth state to localStorage (which would clobber across tabs).
+  // The fragment never reaches the server; we strip it immediately after
+  // consuming so it doesn't linger in history or get copied accidentally.
+  //
+  // Runs at script-load so any inline shim (e.g. viewer.html's monkey-patched
+  // fetch) that reads sessionStorage later sees the handoff already applied.
+  function consumeHandoff() {
+    const h = global.location && global.location.hash;
+    if (!h || h.indexOf('slides-auth=') === -1) return;
+    // The handoff may sit alongside another fragment (e.g. an existing
+    // anchor target). Parse the hash as a query string after the leading '#'.
+    const params = new URLSearchParams(h.slice(1));
+    const raw = params.get('slides-auth');
+    if (!raw) return;
+    params.delete('slides-auth');
+    const parts = raw.split(':');
+    const tok = parts[0] || '';
+    const csrf = parts[1] || '';
+    const role = parts[2] || '';
+    const user = parts[3] ? decodeURIComponent(parts[3]) : '';
+    if (tok) sessionStorage.setItem(TOKEN_KEY, tok);
+    if (csrf) sessionStorage.setItem(CSRF_KEY, csrf);
+    if (role) sessionStorage.setItem(ROLE_KEY, role);
+    if (user) sessionStorage.setItem(USER_KEY, user);
+    // Reconstruct the URL without the handoff param. history.replaceState so
+    // the fragment doesn't sit in the address bar or browser history.
+    const rest = params.toString();
+    const newHash = rest ? '#' + rest : '';
+    try {
+      global.history.replaceState(null, '',
+        global.location.pathname + global.location.search + newHash);
+    } catch {}
+  }
+  consumeHandoff();
+
+  // Build an href that carries the current tab's session in its fragment.
+  // Used by the editor for its View/Presenter/Print/Admin links so the new
+  // tab inherits the session without prompting. Caller-side guard: only
+  // emit the handoff for same-origin paths and only when we actually have
+  // a session to share — otherwise return the input unchanged.
+  function withSessionHandoff(href) {
+    if (typeof href !== 'string' || !href.startsWith('/')) return href;
+    const tok = sessionStorage.getItem(TOKEN_KEY) || '';
+    const csrf = sessionStorage.getItem(CSRF_KEY) || '';
+    if (!tok || !csrf) return href;
+    const role = sessionStorage.getItem(ROLE_KEY) || '';
+    const user = sessionStorage.getItem(USER_KEY) || '';
+    const payload = [tok, csrf, role, encodeURIComponent(user)].join(':');
+    // Preserve any existing fragment by merging into the same #query block.
+    const hashIdx = href.indexOf('#');
+    if (hashIdx === -1) return href + '#slides-auth=' + payload;
+    const base = href.slice(0, hashIdx);
+    const existing = href.slice(hashIdx + 1);
+    const sep = existing ? '&' : '';
+    return base + '#slides-auth=' + payload + sep + existing;
+  }
 
   // sessionStorage is per-tab. That's the whole point of storing both the
   // bearer and the CSRF token there: a presenter can have an editor tab and
@@ -186,5 +247,6 @@
     authedFetch,
     showModal,
     hideModal,
+    withSessionHandoff,
   };
 })(window);

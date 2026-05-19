@@ -125,19 +125,54 @@
     return htmlOut;
   }
 
+  // escHtml: tiny &/</>/"-only HTML escaper. Shared by the inline parser
+  // and the math-segment serializer so the same byte sequence ends up in
+  // every text-encoded slot.
+  function escHtml(s) {
+    return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  }
+
   function renderInlineJS(s) {
+    // Mirror render/markdown.go: order is escape → code → math → html-
+    // escape → other markdown → restore. Each pass opacifies content so
+    // the next pass can't touch it.
     let counter = 0;
     const escapedTokens = {};
-    s = s.replace(/\\([\\`*_{}\[\]()#+\-.!|~])/g, (_, p1) => {
-      counter++;
-      const key = `@@ESC${counter}@@`;
-      escapedTokens[key] = p1;
-      return key;
+    const codeTokens = {};
+    const mathTokens = {};
+    const nextKey = (p) => `@@${p}${++counter}@@`;
+
+    // Backslash escapes (now includes \$ so authors can write a literal
+    // dollar without triggering math extraction).
+    s = s.replace(/\\([\\`*_{}\[\]()#+\-.!|~$])/g, (_, p1) => {
+      const k = nextKey('ESC');
+      escapedTokens[k] = p1;
+      return k;
     });
 
-    s = String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    // Code spans next so $..$ inside backticks stays literal.
+    s = s.replace(/`(.*?)`/g, (_, p1) => {
+      const k = nextKey('CODE');
+      codeTokens[k] = p1;
+      return k;
+    });
 
-    s = s.replace(/`(.*?)`/g, '<code>$1</code>');
+    // Math: display first ($$...$$), then inline ($...$). Inline rule
+    // matches Pandoc — non-whitespace adjacent to both delimiters so
+    // "Cost is $5 each" doesn't get parsed as math.
+    s = s.replace(/\$\$([^\n]+?)\$\$/g, (_, p1) => {
+      const k = nextKey('MATH');
+      mathTokens[k] = { tex: p1, displayMode: true };
+      return k;
+    });
+    s = s.replace(/\$([^\s$\n][^$\n]*?[^\s$\n]|[^\s$\n])\$/g, (_, p1) => {
+      const k = nextKey('MATH');
+      mathTokens[k] = { tex: p1, displayMode: false };
+      return k;
+    });
+
+    s = escHtml(s);
+
     s = s.replace(/!\[(.*?)\]\((.*?)\)/g, '<img alt="$1" src="$2" />');
     s = s.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
     s = s.replace(/<(https?:\/\/.*?)>/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
@@ -150,11 +185,19 @@
     s = s.replace(/_(.*?)_/g, '<em>$1</em>');
     s = s.replace(/~~(.*?)~~/g, '<del>$1</del>');
 
+    // Restore: escapes → literal char, code → <code>, math → <span class="el-math-inline">
     for (const [k, v] of Object.entries(escapedTokens)) {
-      const escK = String(k).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-      const escV = String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      const escK = escHtml(k);
+      const escV = escHtml(v);
       s = s.split(escK).join(escV);
       s = s.split(k).join(escV);
+    }
+    for (const [k, v] of Object.entries(codeTokens)) {
+      s = s.split(k).join('<code>' + escHtml(v) + '</code>');
+    }
+    for (const [k, m] of Object.entries(mathTokens)) {
+      const disp = m.displayMode ? '1' : '0';
+      s = s.split(k).join(`<span class="el-math-inline" data-display-mode="${disp}">${escHtml(m.tex)}</span>`);
     }
     return s;
   }
