@@ -38,6 +38,36 @@ const state = {
   actionsFocusIdx: 0,
 };
 
+// editorCurrentVisibleIndex returns the 1-based index of the currently-
+// selected slide among VISIBLE slides (hidden slides skipped), matching
+// what the viewer's #N fragment expects. When the current slide is hidden,
+// falls back to the nearest visible slide BEFORE it; if none precedes,
+// the nearest visible slide AFTER it. Returns 0 only when there is no
+// current slide or no visible slides at all. Used by the toolbar's View
+// link to deep-link into the slide the author is editing.
+window.editorCurrentVisibleIndex = function () {
+  const id = state.currentID;
+  if (!id || !Array.isArray(state.slideIDs)) return 0;
+  const hidden = state.slideHidden || {};
+  let n = 0;            // visible slides counted so far
+  let lastVisible = 0;  // most recent visible index we passed
+  let seenCurrent = false;
+  for (const sid of state.slideIDs) {
+    if (sid === id) {
+      if (!hidden[sid]) { n++; return n; }
+      // Current slide is hidden — prefer the previous visible slide.
+      if (lastVisible > 0) return lastVisible;
+      seenCurrent = true; // fall through to pick the next visible one
+      continue;
+    }
+    if (hidden[sid]) continue;
+    n++;
+    lastVisible = n;
+    if (seenCurrent) return n; // first visible slide after a hidden current
+  }
+  return lastVisible; // 0 if the deck has no visible slides
+};
+
 // ---------- Font-size helpers ----------
 
 // DEFAULT_THEME_FONT_SIZE mirrors model.DefaultThemeFontSize. Used as the

@@ -427,11 +427,14 @@ async function loadDeck() {
   } else {
     document.getElementById('controls').style.display = 'none';
   }
-  // An explicit `#N` in the URL means the user (or a deep link) is asking for
-  // a specific slide — honor it instead of snapping to the presenter's
-  // position on refresh. Without this check, refreshing /view#24 would jump
-  // back to slide 1 whenever the presenter hadn't moved off it.
-  const hadExplicitHash = /^#\d+$/.test(location.hash);
+  // An explicit `#N` (or `#slide=N`) in the URL means the user (or a deep
+  // link from the editor) is asking for a specific slide — honor it instead
+  // of snapping to the presenter's position on refresh. Without this check,
+  // refreshing /view#24 would jump back to slide 1 whenever the presenter
+  // hadn't moved off it.
+  const hadExplicitHash =
+    /^#\d+$/.test(location.hash) ||
+    /(^|[#&])slide=\d+/.test(location.hash);
   cur = clamp(parseHashIndex(), 0, slideIDs.length - 1);
   fitScale();
   await showCurrent({ instant: true });
@@ -459,8 +462,22 @@ async function loadDeck() {
 }
 
 function parseHashIndex() {
-  const m = /^#(\d+)$/.exec(location.hash);
-  return m ? parseInt(m[1], 10) - 1 : 0;
+  const h = location.hash || '';
+  // Plain `#N` deep links (manually typed or copy/pasted).
+  const m = /^#(\d+)$/.exec(h);
+  if (m) return parseInt(m[1], 10) - 1;
+  // Query-style hash, e.g. `#slide=3`. This form survives the auth-handoff
+  // stripper in auth.js, which parses the fragment as URLSearchParams and
+  // removes only the `slides-auth` key — so an editor-emitted link like
+  // `/view#slides-auth=…&slide=3` arrives here as `#slide=3`.
+  if (h.length > 1) {
+    try {
+      const params = new URLSearchParams(h.slice(1));
+      const n = parseInt(params.get('slide') || '', 10);
+      if (Number.isFinite(n) && n >= 1) return n - 1;
+    } catch {}
+  }
+  return 0;
 }
 
 function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }

@@ -293,9 +293,20 @@
   (function () {
     const toolbarLinks = document.querySelectorAll('.toolbar a[target="_blank"]');
     const attach = (a) => {
-      const base = a.dataset.baseHref || (a.dataset.baseHref = a.getAttribute('href'));
+      let base = a.dataset.baseHref || (a.dataset.baseHref = a.getAttribute('href'));
+      // For View, append the currently-selected slide's visible index so
+      // the viewer tab opens on the slide the author is editing (instead
+      // of slide 1). Hidden slides are filtered out client-side by the
+      // viewer, so the index must be over visible slides only.
+      if (base === '/view' &&
+          typeof window.editorCurrentVisibleIndex === 'function') {
+        const n = window.editorCurrentVisibleIndex();
+        if (n > 0) base = base + '#slide=' + n;
+      }
       if (window.SlidesAuth && typeof SlidesAuth.withSessionHandoff === 'function') {
         a.setAttribute('href', SlidesAuth.withSessionHandoff(base));
+      } else {
+        a.setAttribute('href', base);
       }
     };
     toolbarLinks.forEach(a => {
