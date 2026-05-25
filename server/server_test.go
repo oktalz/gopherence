@@ -30,7 +30,7 @@ func TestEnsurePasscode_GeneratesOnFirstRun(t *testing.T) {
 	if p.Hash == "" {
 		t.Fatal("hash empty")
 	}
-	// Hash must be a real bcrypt blob (decodable).
+	// Verify hash is a valid bcrypt blob.
 	if _, err := bcrypt.Cost([]byte(p.Hash)); err != nil {
 		t.Fatalf("hash is not a valid bcrypt: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestEnsurePasscode_NoOpWhenAlreadySet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Pre-seed.
+	// Pre-seed an existing passcode.
 	hash, _ := bcrypt.GenerateFromPassword([]byte("known"), 4)
 	if err := st.WritePasscode(store.Passcode{Username: "preset", Hash: string(hash)}); err != nil {
 		t.Fatal(err)
@@ -82,8 +82,7 @@ func TestDefaultUsername_NotEmpty(t *testing.T) {
 	if got == "" {
 		t.Fatal("defaultUsername returned empty string")
 	}
-	// Must not contain a backslash or forward slash (Windows DOMAIN\user
-	// case should be stripped to just "user").
+	// Windows DOMAIN\user prefix must be stripped.
 	if strings.ContainsAny(got, `\/`) {
 		t.Fatalf("defaultUsername returned a domain-prefixed value: %q", got)
 	}

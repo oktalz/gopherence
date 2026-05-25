@@ -26,17 +26,15 @@ func ParseUA(ua string) UAInfo {
 	}
 	l := strings.ToLower(ua)
 
-	// Order matters: ipad reports both iphone-like and mac-like strings in
-	// some configurations, so check tablet markers before phone markers, and
-	// platform-specific markers before generic ones.
+	// Order matters: ipad UAs can look mac-like, so check tablets and
+	// platform markers before phone/generic ones.
 	switch {
 	case strings.Contains(l, "ipad"):
 		info.Device, info.OS = "tablet", "ios"
 	case strings.Contains(l, "iphone") || strings.Contains(l, "ipod"):
 		info.Device, info.OS = "mobile", "ios"
 	case strings.Contains(l, "android"):
-		// Android tablets typically omit "Mobile" from the UA string —
-		// that's the convention Google documents.
+		// Android tablets omit "Mobile" per Google's convention.
 		if strings.Contains(l, "mobile") {
 			info.Device = "mobile"
 		} else {
@@ -53,9 +51,7 @@ func ParseUA(ua string) UAInfo {
 		info.OS = "linux"
 	}
 
-	// Browser detection. Edge and Opera embed "Chrome" in their UA so they
-	// must be checked first; Safari embeds "Version" so it has to come
-	// after the Chrome-family checks too.
+	// Edge/Opera embed "Chrome"; Safari embeds Chrome markers. Order matters.
 	switch {
 	case strings.Contains(l, "edg/") || strings.Contains(l, "edge/"):
 		info.Browser = "edge"

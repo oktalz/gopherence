@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -30,6 +31,12 @@ const (
 	// deck). Older versions are pruned after each write. Slides are small JSON,
 	// so 20 is cheap and gives merge a useful base window.
 	historyKeep = 20
+
+	// slideCacheCapacity bounds the in-memory cache of parsed slides — large
+	// enough that a typical deck (tens to a couple hundred slides) fits
+	// entirely, small enough that a thousand-slide deck doesn't pin every
+	// slide in RAM.
+	slideCacheCapacity = 256
 )
 
 // Passcode is the on-disk shape of .passcode.json, a sidecar to deck.json that
@@ -49,34 +56,70 @@ var (
 // readSlideVersion returns the on-disk Version field for id, or 0 if the file
 // is missing or unparseable. Used by If-Match checks where we only need the
 // version, not the whole slide. Caller must hold the per-id lock.
+//
+// Streams the file through json.Decoder.Token() so the read stops as soon
+// as it finds the version. Slide.Version is declared as the first JSON
+// field, so on freshly-written files the probe reads ~30 bytes; older
+// files (with version near the end) parse correctly too, they just don't
+// get the early-exit benefit until they're re-saved.
 func (s *Store) readSlideVersion(id string) int64 {
-	b, err := s.slidesRoot.ReadFile(id + ".json")
+	f, err := s.slidesRoot.Open(id + ".json")
 	if err != nil {
 		return 0
 	}
-	var probe struct {
-		Version int64 `json:"version"`
-	}
-	if err := json.Unmarshal(b, &probe); err != nil {
-		return 0
-	}
-	return probe.Version
+	defer f.Close()
+	return decodeVersionFromObject(f)
 }
 
-// readDeckVersion returns the on-disk Version field of deck.json, or 0 if the
-// file is missing or unparseable. Caller must hold the @deck lock.
+// readDeckVersion is the deck-file analogue of readSlideVersion. Caller
+// must hold the @deck lock.
 func (s *Store) readDeckVersion() int64 {
-	b, err := os.ReadFile(filepath.Join(s.root, deckFile))
+	f, err := os.Open(filepath.Join(s.root, deckFile))
 	if err != nil {
 		return 0
 	}
-	var probe struct {
-		Version int64 `json:"version"`
-	}
-	if err := json.Unmarshal(b, &probe); err != nil {
+	defer f.Close()
+	return decodeVersionFromObject(f)
+}
+
+// decodeVersionFromObject walks a JSON object's tokens looking for a
+// top-level "version" field and returns its integer value. Returns 0 if
+// the stream isn't a JSON object, the field is absent, or the value
+// isn't an integer. Stops reading as soon as version is consumed —
+// when "version" is the first field, that means the rest of the file
+// isn't touched at all.
+func decodeVersionFromObject(r io.Reader) int64 {
+	dec := json.NewDecoder(r)
+	tok, err := dec.Token()
+	if err != nil {
 		return 0
 	}
-	return probe.Version
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return 0
+	}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return 0
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return 0
+		}
+		if key == "version" {
+			var v int64
+			if err := dec.Decode(&v); err != nil {
+				return 0
+			}
+			return v
+		}
+		// Skip this field's value (may be nested).
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return 0
+		}
+	}
+	return 0
 }
 
 type Store struct {
@@ -107,9 +150,15 @@ type Store struct {
 	// per-id locks above continue to protect any one entity from itself.
 	// Structural ops take Lock — exclusive — so they get an atomic view
 	// of the slide set with no other writer interleaving partial state.
-	// Readers are unsynchronized; atomic file writes give them either-or
-	// semantics.
+	// Readers are unsynchronized in the historical sense (no globalMu);
+	// they take the per-id lock briefly when populating slideCache on a
+	// miss so they can't publish a value that races with an invalidate.
 	globalMu sync.RWMutex
+
+	// slideCache memoizes ReadSlide results so /print and the slide-list
+	// summary endpoint don't re-read every slide from disk on every
+	// request. See slide_cache.go for the coherence contract.
+	slideCache *slideCache
 }
 
 func Open(root string) (*Store, error) {
@@ -129,7 +178,13 @@ func Open(root string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open assets root: %w", err)
 	}
-	s := &Store{root: root, assetsRoot: assetsRoot, slidesRoot: slidesRoot, locks: map[string]*sync.Mutex{}}
+	s := &Store{
+		root:       root,
+		assetsRoot: assetsRoot,
+		slidesRoot: slidesRoot,
+		locks:      map[string]*sync.Mutex{},
+		slideCache: newSlideCache(slideCacheCapacity),
+	}
 	if _, err := os.Stat(filepath.Join(root, deckFile)); errors.Is(err, os.ErrNotExist) {
 		if _, err := s.WriteDeck(model.Deck{
 			Title:  filepath.Base(root),
@@ -163,7 +218,7 @@ func (s *Store) reconcileDeck() error {
 	for _, id := range files {
 		have[id] = true
 	}
-	// Drop refs to slides that no longer have files.
+	// Drop refs to missing files.
 	kept := make([]string, 0, len(deck.Slides))
 	referenced := make(map[string]bool, len(deck.Slides))
 	for _, id := range deck.Slides {
@@ -172,7 +227,7 @@ func (s *Store) reconcileDeck() error {
 			referenced[id] = true
 		}
 	}
-	// Append orphans (files present, not referenced) in sorted order.
+	// Append orphan files in sorted order.
 	orphans := make([]string, 0)
 	for _, id := range files {
 		if !referenced[id] {
@@ -180,7 +235,7 @@ func (s *Store) reconcileDeck() error {
 		}
 	}
 	if len(orphans) == 0 && len(kept) == len(deck.Slides) {
-		return nil // nothing to do
+		return nil
 	}
 	dropped := len(deck.Slides) - len(kept)
 	deck.Slides = append(kept, orphans...)
@@ -220,8 +275,7 @@ func (s *Store) WritePasscode(p Passcode) error {
 	if err := writeJSONAtomic(filepath.Join(s.root, passcodeFile), p); err != nil {
 		return err
 	}
-	// First-write side effect: make sure the passcode file is gitignored so a
-	// hashed credential never lands in source control by accident.
+	// Ensure passcode file is gitignored so credentials don't get committed.
 	if err := s.ensureGitignore(passcodeFile); err != nil {
 		log.Printf("warn: passcode written but .gitignore update failed: %v", err)
 	}
@@ -427,9 +481,7 @@ func (s *Store) writeDeckLocked(d model.Deck) (model.Deck, error) {
 	if err := writeJSONAtomic(filepath.Join(s.root, deckFile), d); err != nil {
 		return d, err
 	}
-	// History snapshot: best-effort. A failure here means the merge code may
-	// later fall back to "no base available → conflict" for this version, but
-	// the primary write already succeeded so we don't surface the error.
+	// Best-effort snapshot: failure only costs merge a base, primary write succeeded.
 	if err := s.snapshotDeck(d); err != nil {
 		log.Printf("warn: deck history snapshot v%d failed: %v", d.Version, err)
 	}
@@ -437,10 +489,35 @@ func (s *Store) writeDeckLocked(d model.Deck) (model.Deck, error) {
 }
 
 func (s *Store) ReadSlide(id string) (model.Slide, error) {
-	var sl model.Slide
 	if !validID(id) {
-		return sl, fmt.Errorf("invalid id")
+		return model.Slide{}, fmt.Errorf("invalid id")
 	}
+	if sl, ok := s.slideCache.get(id); ok {
+		return sl, nil
+	}
+	// Lock around disk-read + put so we can't publish stale data past a writer's invalidate.
+	m := s.lockFor(id)
+	m.Lock()
+	defer m.Unlock()
+	// Another reader may have populated while we waited.
+	if sl, ok := s.slideCache.get(id); ok {
+		return sl, nil
+	}
+	sl, err := s.readSlideFromDisk(id)
+	if err != nil {
+		return sl, err
+	}
+	s.slideCache.put(id, sl)
+	// Give caller its own Elements backing so mutations don't touch the cache.
+	return cloneSlideForCaller(sl), nil
+}
+
+// readSlideFromDisk reads and parses one slide JSON file without
+// consulting the cache. Used by ReadSlide on cache miss and by
+// readSlideUnlocked (which is itself called from contexts that already
+// hold the per-id lock or globalMu exclusively).
+func (s *Store) readSlideFromDisk(id string) (model.Slide, error) {
+	var sl model.Slide
 	b, err := s.slidesRoot.ReadFile(id + ".json")
 	if errors.Is(err, os.ErrNotExist) {
 		return sl, ErrNotFound
@@ -454,6 +531,8 @@ func (s *Store) ReadSlide(id string) (model.Slide, error) {
 	if sl.Elements == nil {
 		sl.Elements = []model.Element{}
 	}
+	// Pre-marshal action timeline so renderer's data-slide-actions embed is a byte-copy, not re-marshal.
+	sl.ActionsRaw = model.NonInitActionsJSON(sl.Actions)
 	return sl, nil
 }
 
@@ -461,10 +540,7 @@ func (s *Store) WriteSlide(sl model.Slide) (model.Slide, error) {
 	if !validID(sl.ID) {
 		return sl, fmt.Errorf("invalid id")
 	}
-	if err := model.ValidateNoNestedContainers(sl.Elements); err != nil {
-		return sl, fmt.Errorf("invalid slide: %w", err)
-	}
-	if err := model.ValidateCharts(sl.Elements); err != nil {
+	if err := model.ValidateSlide(sl); err != nil {
 		return sl, fmt.Errorf("invalid slide: %w", err)
 	}
 	s.globalMu.RLock()
@@ -482,10 +558,7 @@ func (s *Store) WriteSlideIfMatch(sl model.Slide, expected int64) (model.Slide, 
 	if !validID(sl.ID) {
 		return sl, fmt.Errorf("invalid id")
 	}
-	if err := model.ValidateNoNestedContainers(sl.Elements); err != nil {
-		return sl, fmt.Errorf("invalid slide: %w", err)
-	}
-	if err := model.ValidateCharts(sl.Elements); err != nil {
+	if err := model.ValidateSlide(sl); err != nil {
 		return sl, fmt.Errorf("invalid slide: %w", err)
 	}
 	s.globalMu.RLock()
@@ -518,6 +591,8 @@ func (s *Store) writeSlideLocked(sl model.Slide) (model.Slide, error) {
 	if err := writeJSONAtomicInRoot(s.slidesRoot, sl.ID+".json", sl); err != nil {
 		return sl, err
 	}
+	// Invalidate before snapshot so readers can't see stale cache after commit.
+	s.slideCache.invalidate(sl.ID)
 	if err := s.snapshotSlide(sl); err != nil {
 		log.Printf("warn: slide %s history snapshot v%d failed: %v", sl.ID, sl.Version, err)
 	}
@@ -637,7 +712,11 @@ func (s *Store) DeleteSlide(id string) error {
 	defer m.Unlock()
 	err := s.slidesRoot.Remove(id + ".json")
 	if errors.Is(err, os.ErrNotExist) {
+		s.slideCache.invalidate(id)
 		return ErrNotFound
+	}
+	if err == nil {
+		s.slideCache.invalidate(id)
 	}
 	return err
 }
@@ -665,11 +744,7 @@ func (s *Store) RewriteAssetRefs(oldName, newName string) (int, error) {
 	}
 	updated := 0
 	for _, id := range ids {
-		// readSlideUnlocked / writeSlideLocked: per-id locks are not needed
-		// while globalMu is held exclusively — every other writer is blocked
-		// at globalMu.RLock(), so we already have exclusive access to this
-		// slide. Skipping the per-id lock keeps this loop simple and avoids
-		// taking N locks just to satisfy a contract that no one is racing.
+		// Exclusive globalMu already blocks all writers; per-id locks would be redundant.
 		sl, err := s.readSlideUnlocked(id)
 		if err != nil {
 			return updated, fmt.Errorf("read slide %s: %w", id, err)
@@ -838,7 +913,7 @@ func writeJSONAtomicInRoot(root *os.Root, name string, v any) error {
 	if dir == "" {
 		dir = "."
 	}
-	// os.Root has no CreateTemp; pick a unique temp name we control.
+	// os.Root has no CreateTemp; generate our own unique name.
 	var rb [8]byte
 	if _, err := rand.Read(rb[:]); err != nil {
 		return err

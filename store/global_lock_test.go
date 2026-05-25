@@ -149,9 +149,7 @@ func TestStructuralOpsExcludeEachOther(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Seed enough slides to make each structural op take a measurable
-	// amount of time, increasing the chance of overlap if the lock
-	// were missing.
+	// Seed enough slides so the ops are slow enough to overlap if unlocked.
 	const n = 50
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("01HEXCL%020d", i)
@@ -170,9 +168,7 @@ func TestStructuralOpsExcludeEachOther(t *testing.T) {
 		}
 	}
 
-	// We instrument by wrapping each structural op with our own
-	// before/after counter. globalMu serializes them, so the counter must
-	// never observe two ops in flight simultaneously.
+	// Counter must never observe two ops in flight if globalMu serializes them.
 	var inFlight, maxSeen int32
 	bump := func() {
 		v := atomic.AddInt32(&inFlight, 1)
@@ -207,13 +203,7 @@ func TestStructuralOpsExcludeEachOther(t *testing.T) {
 	}()
 	wg.Wait()
 
-	// NOTE: maxSeen is a probabilistic check on overlap, not airtight —
-	// the bump/drop happen *outside* globalMu, so a misbehaving lock
-	// could still let both bodies run with maxSeen=1. The race detector
-	// (run with `go test -race`) is the real proof: without globalMu,
-	// the file writes from the two structural ops would race on each
-	// slide's atomic-replace temp file. globalMu provides exclusion;
-	// this test confirms the ops at least run to completion together.
+	// Probabilistic check; -race is the real proof of exclusion.
 	if maxSeen < 1 {
 		t.Fatalf("expected ops to be observed in flight, got maxSeen=%d", maxSeen)
 	}
@@ -244,12 +234,7 @@ func TestStructuralOpBlocksSlideWriters(t *testing.T) {
 		}
 	}
 
-	// Start a writer that creates *new* slides while the structural op
-	// runs. New slides created AFTER the structural op's snapshot of
-	// ListSlideFiles must not be visited by the structural op. New
-	// slides created BEFORE must be visited. Either is fine — what we
-	// need is that the new slide's content is preserved (no partial
-	// state) in either ordering.
+	// Concurrent writer creates new slides; either ordering is fine so long as no partial state results.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	newID := "01HBLKNEW00000000000000001"
@@ -275,8 +260,7 @@ func TestStructuralOpBlocksSlideWriters(t *testing.T) {
 	}()
 	wg.Wait()
 
-	// All seed slides must be rewritten to b.png (the structural op
-	// always processed them — they existed at start of walk).
+	// All seed slides existed at walk start, so all must be rewritten.
 	for _, id := range ids {
 		sl, err := st.ReadSlide(id)
 		if err != nil {
@@ -287,10 +271,7 @@ func TestStructuralOpBlocksSlideWriters(t *testing.T) {
 			t.Fatalf("seed slide %s not rewritten: %s", id, got)
 		}
 	}
-	// The new slide must exist and reference c.png unmodified — either
-	// it was created after the structural op (so untouched), or before
-	// (in which case the rewriter would have left it alone since c.png
-	// doesn't match a.png).
+	// New slide must reference c.png unchanged regardless of ordering.
 	sl, err := st.ReadSlide(newID)
 	if err != nil {
 		t.Fatalf("new slide: %v", err)

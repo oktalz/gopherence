@@ -10,8 +10,7 @@ func TestAssetURL(t *testing.T) {
 		{"pics/logo.png", "/assets/pics/logo.png"},
 		{"deep/nested/file.go", "/assets/deep/nested/file.go"},
 
-		// External and absolute paths pass through unchanged so authors
-		// retain the escape hatch.
+		// External and absolute paths pass through unchanged (escape hatch).
 		{"https://example.com/x.png", "https://example.com/x.png"},
 		{"http://example.com/x.png", "http://example.com/x.png"},
 		{"data:image/png;base64,iVBOR", "data:image/png;base64,iVBOR"},

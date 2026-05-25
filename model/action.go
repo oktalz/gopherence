@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
 
 // SlideAction is one step in a slide's animation timeline. Each entry targets
 // exactly one element on the slide via Target (which holds the element's ID).
@@ -170,11 +173,11 @@ func ApplySlideInits(sl Slide) Slide {
 		byID[el.ID] = i
 	}
 
+	// Copy-on-write: only deep-clone elements that init actions actually touch.
 	out := sl
 	out.Elements = make([]Element, len(sl.Elements))
-	for i, el := range sl.Elements {
-		out.Elements[i] = cloneMutable(el)
-	}
+	copy(out.Elements, sl.Elements)
+	cloned := make([]bool, len(sl.Elements))
 
 	rest := make([]SlideAction, 0, len(sl.Actions))
 	for _, a := range sl.Actions {
@@ -188,6 +191,10 @@ func ApplySlideInits(sl Slide) Slide {
 		idx, ok := byID[a.Target]
 		if !ok {
 			continue
+		}
+		if !cloned[idx] {
+			out.Elements[idx] = cloneMutable(out.Elements[idx])
+			cloned[idx] = true
 		}
 		applyTo(&out.Elements[idx], *a.To)
 	}
@@ -216,16 +223,31 @@ func CollapseSlideForPrint(sl Slide) Slide {
 		byID[el.ID] = i
 	}
 
+	// Copy-on-write; see ApplySlideInits.
 	out := sl
 	out.Elements = make([]Element, len(sl.Elements))
-	for i, el := range sl.Elements {
-		out.Elements[i] = cloneMutable(el)
-	}
+	copy(out.Elements, sl.Elements)
+	cloned := make([]bool, len(sl.Elements))
 
 	for _, a := range sl.Actions {
 		idx, ok := byID[a.Target]
 		if !ok {
 			continue
+		}
+		// Skip no-op canned types before paying for the clone.
+		mutates := a.To != nil
+		if !mutates {
+			switch a.Type {
+			case "fade-in", "fly-in", "zoom-in", "wipe", "fade-out":
+				mutates = true
+			}
+		}
+		if !mutates {
+			continue
+		}
+		if !cloned[idx] {
+			out.Elements[idx] = cloneMutable(out.Elements[idx])
+			cloned[idx] = true
 		}
 		el := &out.Elements[idx]
 
@@ -233,8 +255,7 @@ func CollapseSlideForPrint(sl Slide) Slide {
 			applyTo(el, *a.To)
 			continue
 		}
-		// Canned: end state is "fully visible" for entrances, "invisible" for
-		// fade-out. spin/wait have no end state; skip.
+		// Canned end states: entrances → visible, fade-out → invisible.
 		switch a.Type {
 		case "fade-in", "fly-in", "zoom-in", "wipe":
 			one := 1.0
@@ -248,21 +269,250 @@ func CollapseSlideForPrint(sl Slide) Slide {
 	return out
 }
 
+// NonInitActionsJSON returns the JSON encoding of the non-init subset of
+// actions — exactly what ApplySlideInits's `rest` slice would marshal to,
+// since the viewer/editor renderer embeds it in data-slide-actions on the
+// canvas root. Returns nil when the slide has no non-init actions (no
+// data attribute to emit) so the caller can skip the work.
+//
+// Used by the store to pre-compute the blob at slide-load time so each
+// subsequent render doesn't pay the json.Marshal cost.
+func NonInitActionsJSON(actions []SlideAction) []byte {
+	count := 0
+	for _, a := range actions {
+		if a.Trigger != "init" {
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	rest := make([]SlideAction, 0, count)
+	for _, a := range actions {
+		if a.Trigger != "init" {
+			rest = append(rest, a)
+		}
+	}
+	raw, err := json.Marshal(rest)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
 // setContentString rewrites a single top-level string field on the JSON
 // Content payload. Returns the original payload unchanged on parse error
 // so a malformed element doesn't blow up rendering.
+//
+// Implementation walks the bytes once to locate (or append) the key
+// rather than `json.Unmarshal` → map → mutate → `json.Marshal`. The
+// callers (applyTo for color / fill / background) hit this per action
+// per render, and the map round-trip allocs ~8 objects each call;
+// byte-splicing cuts that to two (the JSON-encoded replacement value
+// and the new output slice).
 func setContentString(raw []byte, key, value string) []byte {
 	if len(raw) == 0 {
 		return raw
 	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+	openBrace := skipJSONSpace(raw, 0)
+	if openBrace >= len(raw) || raw[openBrace] != '{' {
 		return raw
 	}
-	m[key] = value
-	out, err := json.Marshal(m)
+	encValue, err := json.Marshal(value)
 	if err != nil {
 		return raw
 	}
+	if valStart, valEnd, found := findTopLevelStringField(raw, key, openBrace); found {
+		out := make([]byte, 0, len(raw)-(valEnd-valStart)+len(encValue))
+		out = append(out, raw[:valStart]...)
+		out = append(out, encValue...)
+		out = append(out, raw[valEnd:]...)
+		return out
+	}
+	objEnd, ok := scanJSONStructure(raw, openBrace)
+	if !ok {
+		return raw
+	}
+	closeBrace := objEnd - 1
+	isEmpty := true
+	for i := openBrace + 1; i < closeBrace; i++ {
+		if !isJSONSpace(raw[i]) {
+			isEmpty = false
+			break
+		}
+	}
+	insertLen := 1 + len(key) + 2 + len(encValue) // "key":value
+	if !isEmpty {
+		insertLen++ // leading ,
+	}
+	out := make([]byte, 0, len(raw)+insertLen)
+	out = append(out, raw[:closeBrace]...)
+	if !isEmpty {
+		out = append(out, ',')
+	}
+	out = append(out, '"')
+	out = append(out, key...)
+	out = append(out, '"', ':')
+	out = append(out, encValue...)
+	out = append(out, raw[closeBrace:]...)
 	return out
+}
+
+// findTopLevelStringField scans the JSON object starting at openBrace
+// (which must be '{') for a top-level field named key whose value is a
+// JSON string. Returns the value's byte range [valStart, valEnd) — the
+// range covers the opening and closing quotes — and ok=true on a match.
+// String tracking + nested-structure tracking ensures a `"<key>":`
+// substring buried inside a nested object or a string value can't be
+// mistaken for a real top-level entry.
+func findTopLevelStringField(raw []byte, key string, openBrace int) (valStart, valEnd int, ok bool) {
+	keyBytes := []byte(key)
+	i := openBrace + 1
+	n := len(raw)
+	for {
+		i = skipJSONSpaceAndComma(raw, i)
+		if i >= n || raw[i] == '}' {
+			return 0, 0, false
+		}
+		if raw[i] != '"' {
+			return 0, 0, false
+		}
+		kContentStart := i + 1
+		kEnd, kok := scanJSONString(raw, i)
+		if !kok {
+			return 0, 0, false
+		}
+		isMatch := bytes.Equal(raw[kContentStart:kEnd-1], keyBytes)
+		i = skipJSONSpace(raw, kEnd)
+		if i >= n || raw[i] != ':' {
+			return 0, 0, false
+		}
+		i = skipJSONSpace(raw, i+1)
+		if i >= n {
+			return 0, 0, false
+		}
+		vStart := i
+		vEnd, vok := scanJSONValue(raw, i)
+		if !vok {
+			return 0, 0, false
+		}
+		if isMatch {
+			if raw[vStart] != '"' {
+				// Non-string value: report not-found so caller appends (matches map-based behavior).
+				return 0, 0, false
+			}
+			return vStart, vEnd, true
+		}
+		i = vEnd
+	}
+}
+
+// scanJSONValue returns the offset just past the JSON value starting at
+// `start`. Strings, objects, arrays use precise scanners; primitives
+// (numbers, true/false/null) are read until the next separator.
+func scanJSONValue(raw []byte, start int) (end int, ok bool) {
+	if start >= len(raw) {
+		return 0, false
+	}
+	switch raw[start] {
+	case '"':
+		return scanJSONString(raw, start)
+	case '{', '[':
+		return scanJSONStructure(raw, start)
+	}
+	i := start
+	for i < len(raw) && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' && !isJSONSpace(raw[i]) {
+		i++
+	}
+	if i == start {
+		return 0, false
+	}
+	return i, true
+}
+
+// scanJSONString consumes a JSON string starting at `start` (which must
+// point to the opening '"') and returns the offset one past the closing
+// quote. Handles backslash-escape pairs but does not validate them.
+func scanJSONString(raw []byte, start int) (end int, ok bool) {
+	if start >= len(raw) || raw[start] != '"' {
+		return 0, false
+	}
+	for i := start + 1; i < len(raw); i++ {
+		switch raw[i] {
+		case '\\':
+			if i+1 >= len(raw) {
+				return 0, false
+			}
+			i++ // skip the escaped byte
+		case '"':
+			return i + 1, true
+		}
+	}
+	return 0, false
+}
+
+// scanJSONStructure handles '{' / '[' nested values. Tracks string
+// state so braces inside strings don't confuse the depth counter.
+func scanJSONStructure(raw []byte, start int) (end int, ok bool) {
+	if start >= len(raw) {
+		return 0, false
+	}
+	openCh := raw[start]
+	var closeCh byte
+	switch openCh {
+	case '{':
+		closeCh = '}'
+	case '[':
+		closeCh = ']'
+	default:
+		return 0, false
+	}
+	depth := 1
+	inString := false
+	for i := start + 1; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			if c == '\\' {
+				if i+1 >= len(raw) {
+					return 0, false
+				}
+				i++
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func skipJSONSpace(raw []byte, i int) int {
+	for i < len(raw) && isJSONSpace(raw[i]) {
+		i++
+	}
+	return i
+}
+
+func skipJSONSpaceAndComma(raw []byte, i int) int {
+	for i < len(raw) && (isJSONSpace(raw[i]) || raw[i] == ',') {
+		i++
+	}
+	return i
 }

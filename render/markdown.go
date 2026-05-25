@@ -7,8 +7,19 @@ import (
 	"strings"
 )
 
+// Block-parser regexes used by renderMarkdown. Hoisted to package scope so
+// they compile once at init rather than per call.
+var (
+	reHR         = regexp.MustCompile(`^(\-{3,}|\*{3,}|_{3,})\s*$`)
+	reHeading    = regexp.MustCompile(`^(#{1,6})\s+(.*)$`)
+	reBlockquote = regexp.MustCompile(`^>\s?(.*)$`)
+	reTaskUl     = regexp.MustCompile(`^(\s*)([-*+])\s+\[([ xX])\]\s+(.*)$`)
+	reUl         = regexp.MustCompile(`^(\s*)([-*+])\s+(.*)$`)
+	reOl         = regexp.MustCompile(`^(\s*)\d+\.\s+(.*)$`)
+	reTableSep   = regexp.MustCompile(`^\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$`)
+)
+
 func renderMarkdown(s string) string {
-	// Simple block and inline parser
 	lines := strings.Split(s, "\n")
 	var htmlOut strings.Builder
 
@@ -36,25 +47,15 @@ func renderMarkdown(s string) string {
 		}
 	}
 
-	reHR := regexp.MustCompile(`^(\-{3,}|\*{3,}|_{3,})\s*$`)
-	reHeading := regexp.MustCompile(`^(#{1,6})\s+(.*)$`)
-	reBlockquote := regexp.MustCompile(`^>\s?(.*)$`)
-	reTaskUl := regexp.MustCompile(`^(\s*)([-*+])\s+\[([ xX])\]\s+(.*)$`)
-	reUl := regexp.MustCompile(`^(\s*)([-*+])\s+(.*)$`)
-	reOl := regexp.MustCompile(`^(\s*)\d+\.\s+(.*)$`)
-	reTableSep := regexp.MustCompile(`^\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$`)
-
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
 
-		// Check for horizontal rule
 		if reHR.MatchString(line) {
 			closeBlocks()
 			htmlOut.WriteString("<hr style=\"margin: 8px 0;\" />")
 			continue
 		}
 
-		// Check for heading
 		if m := reHeading.FindStringSubmatch(line); m != nil {
 			closeBlocks()
 			level := len(m[1])
@@ -62,7 +63,6 @@ func renderMarkdown(s string) string {
 			continue
 		}
 
-		// Check for blockquote
 		if m := reBlockquote.FindStringSubmatch(line); m != nil {
 			if !inBlockquote {
 				closeBlocks()
@@ -73,9 +73,8 @@ func renderMarkdown(s string) string {
 			continue
 		}
 
-		// Table support (very simple)
 		if strings.Contains(line, "|") {
-			// peek next line to see if it's a separator
+			// peek next line for separator
 			if i+1 < len(lines) && reTableSep.MatchString(lines[i+1]) {
 				closeBlocks()
 				htmlOut.WriteString("<table style=\"border-collapse:collapse; margin:0;\"><thead><tr>")
@@ -98,7 +97,6 @@ func renderMarkdown(s string) string {
 			}
 		}
 
-		// Task list
 		if m := reTaskUl.FindStringSubmatch(line); m != nil {
 			if !inUl {
 				closeBlocks()
@@ -120,7 +118,6 @@ func renderMarkdown(s string) string {
 			continue
 		}
 
-		// Unordered list
 		if m := reUl.FindStringSubmatch(line); m != nil {
 			if !inUl {
 				closeBlocks()
@@ -141,7 +138,6 @@ func renderMarkdown(s string) string {
 			continue
 		}
 
-		// Ordered list
 		if m := reOl.FindStringSubmatch(line); m != nil {
 			if !inOl {
 				closeBlocks()
@@ -162,7 +158,6 @@ func renderMarkdown(s string) string {
 			continue
 		}
 
-		// Normal text
 		closeBlocks()
 		if strings.TrimSpace(line) == "" {
 			if i < len(lines)-1 {
@@ -198,23 +193,39 @@ func (m mathSegment) toHTML() string {
 		disp, html.EscapeString(m.tex))
 }
 
-// Inline-math delimiters. Display first ($$...$$) so the inline regex
-// doesn't grab the outer $s. Pandoc rule: $...$ requires non-whitespace
+// Inline-markdown regexes. Order of *application* matters (see
+// renderInlineMarkdown), but the patterns themselves are pure data —
+// hoisted so each call doesn't recompile ~12 small NFAs.
+//
+// Math delimiters: display first ($$...$$) so the inline regex doesn't
+// grab the outer $s. Pandoc rule: $...$ requires non-whitespace
 // immediately adjacent to both delimiters; that keeps "Cost is $5 each"
-// from being parsed as math. Multi-line math is not supported in
-// inline markdown — use the standalone Math element for that.
+// from being parsed as math. Multi-line math is not supported in inline
+// markdown — use the standalone Math element for that.
+//
+// reEscape: \$ is included so authors can write a literal dollar in
+// prose ("\$5") without triggering math extraction.
 var (
 	reMathDisplay = regexp.MustCompile(`\$\$([^\n]+?)\$\$`)
 	reMathInline  = regexp.MustCompile(`\$([^\s$\n][^$\n]*?[^\s$\n]|[^\s$\n])\$`)
+	reEscape      = regexp.MustCompile(`\\([\\` + "`" + `*_{}\[\]()#+\-.!|~$])`)
+	reCode        = regexp.MustCompile("`(.*?)`")
+	reImg         = regexp.MustCompile(`!\[(.*?)\]\((.*?)\)`)
+	reLink        = regexp.MustCompile(`\[(.*?)\]\((.*?)\)`)
+	reAutoLink    = regexp.MustCompile("&" + "lt;(https?://.*?)" + "&" + "gt;")
+	reBoldItalic1 = regexp.MustCompile(`\*\*\*(.*?)\*\*\*`)
+	reBoldItalic2 = regexp.MustCompile(`___(.*?)___`)
+	reBold1       = regexp.MustCompile(`\*\*(.*?)\*\*`)
+	reBold2       = regexp.MustCompile(`__(.*?)__`)
+	reItalic1     = regexp.MustCompile(`\*(.*?)\*`)
+	reItalic2     = regexp.MustCompile(`_(.*?)_`)
+	reStrike      = regexp.MustCompile(`~~(.*?)~~`)
 )
 
 func renderInlineMarkdown(s string) string {
-	// Order of operations matters: each pass opacifies certain content
-	// (escapes, code spans, math) into a placeholder so later passes
-	// don't touch it. Math has to be pulled before html-escape because
-	// KaTeX expects raw TeX (a `<` in `a < b` is a real less-than, not
-	// `&lt;`); code spans have to be pulled before math because `$..$`
-	// inside backticks should stay literal.
+	// Each pass opacifies content into placeholders so later passes skip it.
+	// Math pulled before html-escape (KaTeX needs raw TeX); code spans pulled
+	// before math so $..$ inside backticks stays literal.
 	escapedTokens := make(map[string]string)
 	codeTokens := make(map[string]string)
 	mathTokens := make(map[string]mathSegment)
@@ -224,24 +235,19 @@ func renderInlineMarkdown(s string) string {
 		return fmt.Sprintf("@@%s%d@@", prefix, counter)
 	}
 
-	// Backslash escapes. \$ is included so authors can write a literal
-	// dollar in prose ("\$5") without triggering math extraction.
-	reEscape := regexp.MustCompile(`\\([\\` + "`" + `*_{}\[\]()#+\-.!|~$])`)
 	s = reEscape.ReplaceAllStringFunc(s, func(m string) string {
 		k := nextKey("ESC")
 		escapedTokens[k] = string(m[1])
 		return k
 	})
 
-	// Code spans next so $..$ inside backticks stays literal.
-	reCode := regexp.MustCompile("`(.*?)`")
 	s = reCode.ReplaceAllStringFunc(s, func(m string) string {
 		k := nextKey("CODE")
 		codeTokens[k] = m[1 : len(m)-1]
 		return k
 	})
 
-	// Display math first, then inline.
+	// Display math before inline so outer $s aren't grabbed.
 	s = reMathDisplay.ReplaceAllStringFunc(s, func(m string) string {
 		k := nextKey("MATH")
 		mathTokens[k] = mathSegment{tex: m[2 : len(m)-2], displayMode: true}
@@ -253,47 +259,24 @@ func renderInlineMarkdown(s string) string {
 		return k
 	})
 
-	// HTML-escape the residue — placeholders survive intact (no & < > ").
+	// Placeholders survive html.EscapeString intact.
 	s = html.EscapeString(s)
 
-	// Images
-	reImg := regexp.MustCompile(`!\[(.*?)\]\((.*?)\)`)
 	s = reImg.ReplaceAllString(s, `<img alt="$1" src="$2" />`)
 
-	// Links — rel="noopener noreferrer" denies the opened tab access to
-	// window.opener (tabnabbing / XSS pivot) and strips the Referer header
-	// so the destination can't see what deck linked it.
-	reLink := regexp.MustCompile(`\[(.*?)\]\((.*?)\)`)
+	// rel="noopener noreferrer" prevents tabnabbing and strips Referer.
 	s = reLink.ReplaceAllString(s, `<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>`)
-
-	// Auto links
-	reAutoLink := regexp.MustCompile("&" + "lt;(https?://.*?)" + "&" + "gt;")
 	s = reAutoLink.ReplaceAllString(s, `<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>`)
 
-	// Bold and Italic
-	reBoldItalic1 := regexp.MustCompile(`\*\*\*(.*?)\*\*\*`)
 	s = reBoldItalic1.ReplaceAllString(s, `<strong><em>$1</em></strong>`)
-	reBoldItalic2 := regexp.MustCompile(`___(.*?)___`)
 	s = reBoldItalic2.ReplaceAllString(s, `<strong><em>$1</em></strong>`)
-
-	// Bold
-	reBold1 := regexp.MustCompile(`\*\*(.*?)\*\*`)
 	s = reBold1.ReplaceAllString(s, `<strong>$1</strong>`)
-	reBold2 := regexp.MustCompile(`__(.*?)__`)
 	s = reBold2.ReplaceAllString(s, `<strong>$1</strong>`)
-
-	// Italic
-	reItalic1 := regexp.MustCompile(`\*(.*?)\*`)
 	s = reItalic1.ReplaceAllString(s, `<em>$1</em>`)
-	reItalic2 := regexp.MustCompile(`_(.*?)_`)
 	s = reItalic2.ReplaceAllString(s, `<em>$1</em>`)
-
-	// Strikethrough
-	reStrike := regexp.MustCompile(`~~(.*?)~~`)
 	s = reStrike.ReplaceAllString(s, `<del>$1</del>`)
 
-	// Restore in the order they were extracted (reverse of opacification).
-	// Each restore uses HTML-safe substitution because we already escaped.
+	// Restore placeholders; substitution stays HTML-safe (already escaped).
 	for k, v := range escapedTokens {
 		s = strings.ReplaceAll(s, html.EscapeString(k), html.EscapeString(v))
 		s = strings.ReplaceAll(s, k, html.EscapeString(v))

@@ -32,7 +32,7 @@ func (d *deps) adminConnections(w http.ResponseWriter, _ *http.Request) {
 		snapshot = append(snapshot, st)
 	}
 	d.presMu.Unlock()
-	// Newest-active first; the admin glance is usually "who's here right now".
+	// Newest activity first — matches the operator's mental model.
 	sort.Slice(snapshot, func(i, j int) bool {
 		return snapshot[i].LastSeen > snapshot[j].LastSeen
 	})
@@ -254,9 +254,7 @@ func (d *deps) deleteViewerUser(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
-	// Drop any active session for that user so removing access takes
-	// effect immediately — otherwise their token would remain valid up to
-	// the 12h expiry.
+	// Evict active sessions so removal takes effect immediately.
 	d.authMu.Lock()
 	for tok, entry := range d.tokens {
 		if entry.role == roleViewer && strings.EqualFold(entry.username, username) {

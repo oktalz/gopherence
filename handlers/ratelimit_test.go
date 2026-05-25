@@ -7,7 +7,7 @@ import (
 )
 
 func newTestRL() *rateLimiter {
-	// Don't start the GC goroutine — it just adds noise to the tests.
+	// Skip the GC goroutine to keep tests quiet.
 	return &rateLimiter{ips: map[string]*rlEntry{}, stop: make(chan struct{})}
 }
 
@@ -39,7 +39,7 @@ func TestRateLimiterBucketRefills(t *testing.T) {
 	if ok, _ := rl.allow(ip, t0); ok {
 		t.Fatal("bucket should be empty")
 	}
-	// Refill rate is 1 token / 12s; advance 13s and the next call should pass.
+	// 1 token / 12s; 13s should refill one.
 	if ok, _ := rl.allow(ip, t0.Add(13*time.Second)); !ok {
 		t.Fatal("bucket should have refilled one token after 13s")
 	}
@@ -66,8 +66,7 @@ func TestRateLimiterBackoffAfterStreak(t *testing.T) {
 	for i := 0; i < rlBackoffStart; i++ {
 		rl.recordFailure(ip, now)
 	}
-	// At the streak threshold the backoff window is rlBackoffBase (1s).
-	// Probe inside that window — bucket would otherwise allow the call.
+	// Probe inside the backoff window; bucket alone would allow the call.
 	ok, retry := rl.allow(ip, now.Add(rlBackoffBase/2))
 	if ok {
 		t.Fatal("backoff should block even with full bucket")
@@ -75,7 +74,7 @@ func TestRateLimiterBackoffAfterStreak(t *testing.T) {
 	if retry <= 0 {
 		t.Fatalf("expected positive retry, got %v", retry)
 	}
-	// And once the window expires, the call goes through again.
+	// After the window expires the call goes through.
 	if ok, _ := rl.allow(ip, now.Add(rlBackoffBase+time.Second)); !ok {
 		t.Fatal("backoff window should have lapsed")
 	}
@@ -85,7 +84,7 @@ func TestRateLimiterBackoffGrowsAndCaps(t *testing.T) {
 	rl := newTestRL()
 	ip := "9.9.9.9"
 	now := time.Unix(2_000_000, 0)
-	// Saturate well past the doubling cap so we end at rlBackoffMax.
+	// Saturate past the doubling cap so we end at rlBackoffMax.
 	for i := 0; i < rlBackoffStart+50; i++ {
 		rl.recordFailure(ip, now)
 	}

@@ -1,16 +1,73 @@
 package render
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
 	"github.com/oktalz/slides/model"
 )
+
+// Writer-form helpers used throughout the renderer in place of
+// fmt.Fprintf. Profile data showed fmt.Fprintf + the strings.Builder.Write
+// it calls into accounted for ~half of the allocation volume on /print;
+// each fmt.Fprintf allocates a fresh []any for its args.
+
+// writeInt writes a decimal int to w with no string allocation
+// (strconv.AppendInt fills a stack buffer).
+func writeInt(w io.Writer, n int) {
+	var buf [20]byte
+	out := strconv.AppendInt(buf[:0], int64(n), 10)
+	_, _ = w.Write(out)
+}
+
+// writeFloat writes a float64 to w with no string allocation. 'g'
+// format matches what fmt.Fprintf's %g produces (compact decimal).
+func writeFloat(w io.Writer, f float64) {
+	var buf [32]byte
+	out := strconv.AppendFloat(buf[:0], f, 'g', -1, 64)
+	_, _ = w.Write(out)
+}
+
+// writeEsc writes s to w with the same HTML escaping as
+// html.EscapeString, but skips the allocation when the input has no
+// characters that need escaping — which is the common case for the
+// element IDs, class names, and color codes the renderer embeds.
+func writeEsc(w io.Writer, s string) {
+	last := 0
+	for i := 0; i < len(s); i++ {
+		var esc string
+		switch s[i] {
+		case '&':
+			esc = "&amp;"
+		case '<':
+			esc = "&lt;"
+		case '>':
+			esc = "&gt;"
+		case '"':
+			esc = "&#34;"
+		case '\'':
+			esc = "&#39;"
+		default:
+			continue
+		}
+		if last < i {
+			_, _ = io.WriteString(w, s[last:i])
+		}
+		_, _ = io.WriteString(w, esc)
+		last = i + 1
+	}
+	if last < len(s) {
+		_, _ = io.WriteString(w, s[last:])
+	}
+}
 
 // shapePatternSeq is a process-wide counter used to suffix shape image-fill
 // pattern IDs. Element IDs are short random strings (not always globally
@@ -20,11 +77,21 @@ import (
 // acceptable since the renderer's output isn't hashed or diffed anywhere.
 var shapePatternSeq atomic.Uint64
 
-// Slide renders one slide as an HTML fragment positioned inside a 1920x1080 canvas root.
-// The returned string is a <div class="slide-canvas"> ... </div> with absolutely-positioned
-// element children. Caller is responsible for the outer scaling wrapper.
+// WriteSlide streams one slide's HTML directly to w, wrapped in a
+// <div class="slide-canvas"> ... </div> with absolutely-positioned element
+// children. Caller is responsible for the outer scaling wrapper. Prefer
+// this over Slide when the caller already has an io.Writer to hand —
+// it avoids one allocation of the full slide HTML.
+func WriteSlide(w io.Writer, d model.Deck, sl model.Slide) {
+	slideHTML(w, d, sl, false)
+}
+
+// Slide is the string-returning convenience wrapper around WriteSlide.
+// Kept for tests and code that doesn't already hold a writer.
 func Slide(d model.Deck, sl model.Slide) string {
-	return slideHTML(d, sl, false)
+	var b strings.Builder
+	slideHTML(&b, d, sl, false)
+	return b.String()
 }
 
 // assetURL turns the on-disk asset path stored on an element (e.g.
@@ -48,42 +115,51 @@ func assetURL(p string) string {
 	return "/assets/" + p
 }
 
-// SlideForPrint renders the slide with all property-delta actions
-// pre-applied, so each element appears at its post-animation end state.
-// Animation data attributes are omitted because nothing should animate
-// (or be hidden) in print output.
-func SlideForPrint(d model.Deck, sl model.Slide) string {
-	return slideHTML(d, sl, true)
+// WriteSlideForPrint streams the slide with all property-delta actions
+// pre-applied (post-animation end state) directly to w. Animation data
+// attributes are omitted because nothing should animate in print output.
+func WriteSlideForPrint(w io.Writer, d model.Deck, sl model.Slide) {
+	slideHTML(w, d, sl, true)
 }
 
-func slideHTML(d model.Deck, sl model.Slide, forPrint bool) string {
+// SlideForPrint is the string-returning convenience wrapper around
+// WriteSlideForPrint.
+func SlideForPrint(d model.Deck, sl model.Slide) string {
 	var b strings.Builder
+	slideHTML(&b, d, sl, true)
+	return b.String()
+}
+
+func slideHTML(w io.Writer, d model.Deck, sl model.Slide, forPrint bool) {
 	bg := slideBackground(d, sl)
 
-	// Print path: collapse every action (init + timeline) into the elements'
-	// final visible state and emit no action data — print never animates.
-	// Viewer/editor path: pre-apply inits so elements appear at their resting
-	// state on first paint, then hand the remaining (non-init) actions to the
-	// runtime via data-slide-actions on the canvas root.
+	// Print collapses all actions to final state; viewer pre-applies inits
+	// and hands remaining actions to the runtime via data-slide-actions.
 	var actionsAttr string
 	if forPrint {
 		sl = model.CollapseSlideForPrint(sl)
 	} else {
+		// Capture ActionsRaw before ApplySlideInits for clarity.
+		pre := sl.ActionsRaw
 		sl = model.ApplySlideInits(sl)
 		if len(sl.Actions) > 0 {
-			if raw, err := json.Marshal(sl.Actions); err == nil {
+			// Fast path: store pre-marshals non-init blob; fall back for tests.
+			raw := pre
+			if len(raw) == 0 {
+				raw, _ = json.Marshal(sl.Actions)
+			}
+			if len(raw) > 0 {
 				actionsAttr = ` data-slide-actions="` + html.EscapeString(string(raw)) + `"`
 			}
 		}
 	}
 
-	fmt.Fprintf(&b, `<div class="slide-canvas" data-slide-id="%s"%s style="width:%dpx;height:%dpx;%s">`,
+	fmt.Fprintf(w, `<div class="slide-canvas" data-slide-id="%s"%s style="width:%dpx;height:%dpx;%s">`,
 		html.EscapeString(sl.ID), actionsAttr, d.Canvas.Width, d.Canvas.Height, bg)
 	for _, el := range sl.Elements {
-		renderElement(&b, d, el)
+		renderElement(w, d, prepareElement(el))
 	}
-	b.WriteString(`</div>`)
-	return b.String()
+	io.WriteString(w, `</div>`)
 }
 
 func slideBackground(d model.Deck, sl model.Slide) string {
@@ -123,82 +199,158 @@ func slideBackground(d model.Deck, sl model.Slide) string {
 	return s.String()
 }
 
-func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
-	style := elementStyle(el)
+// decodedElement bundles an Element with its already-parsed Content payload
+// so the renderer doesn't json.Unmarshal on every dispatch. `content` holds
+// the typed payload (model.TextContent, etc.) or nil for chart/unknown
+// element types where the raw el.Content is consumed directly. `children`
+// is populated for containers — pre-decoded so nested rendering doesn't
+// re-walk the JSON either. Table cells stay JIT-decoded inside renderTable
+// (tables are uncommon, the nested shape is awkward to flatten here).
+type decodedElement struct {
+	el       model.Element
+	content  any
+	children []decodedElement
+}
+
+// prepareElement runs the type-switch from renderElement up front and
+// stashes the result in a decodedElement.
+// Containers are recursed into so their children also arrive pre-decoded;
+// nested containers are filtered here (the write-time validator already
+// rejects them, this is defense-in-depth that matches the prior runtime
+// filter in renderContainer).
+func prepareElement(el model.Element) decodedElement {
+	de := decodedElement{el: el}
 	switch el.Type {
 	case "text":
 		var c model.TextContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderText(b, d, el, style, c)
+		de.content = c
 	case "image":
 		var c model.ImageContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderImage(b, el, style, c)
+		de.content = c
 	case "gif":
 		var c model.GIFContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderGIF(b, el, style, c)
+		de.content = c
 	case "video":
 		var c model.VideoContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderVideo(b, el, style, c)
+		de.content = c
 	case "audio":
 		var c model.AudioContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderAudio(b, el, style, c)
+		de.content = c
 	case "tts":
 		var c model.TTSContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderTTS(b, el, style, c)
+		de.content = c
 	case "shape":
 		var c model.ShapeContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderShape(b, el, style, c)
+		de.content = c
 	case "code":
 		var c model.CodeContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderCode(b, d, el, style, c)
+		de.content = c
 	case "embed":
 		var c model.EmbedContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderEmbed(b, el, style, c)
+		de.content = c
 	case "iframe":
 		var c model.IframeContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderIframe(b, el, style, c)
+		de.content = c
 	case "math":
 		var c model.MathContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderMath(b, d, el, style, c)
+		de.content = c
 	case "url":
 		var c model.URLContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderURL(b, d, el, style, c)
+		de.content = c
 	case "terminal":
 		var c model.TerminalContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderTerminal(b, d, el, style, c)
+		de.content = c
 	case "mermaid":
 		var c model.MermaidContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderMermaid(b, el, style, c)
+		de.content = c
 	case "qrcode":
 		var c model.QRCodeContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderQRCode(b, el, style, c)
+		de.content = c
 	case "container":
 		var c model.ContainerContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderContainer(b, d, el, c)
+		de.content = c
+		if len(c.Children) > 0 {
+			de.children = make([]decodedElement, 0, len(c.Children))
+			for _, ch := range c.Children {
+				if ch.Type == "container" {
+					continue
+				}
+				de.children = append(de.children, prepareElement(ch))
+			}
+		}
 	case "table":
 		var c model.TableContent
 		_ = json.Unmarshal(el.Content, &c)
-		renderTable(b, d, el, style, c)
+		de.content = c
 	case "chart":
-		renderChart(b, el, style)
+		// Chart content stays raw JSON.
+	}
+	return de
+}
+
+func renderElement(b io.Writer, d model.Deck, de decodedElement) {
+	el := de.el
+	switch v := de.content.(type) {
+	case model.TextContent:
+		renderText(b, d, el, v)
+	case model.ImageContent:
+		renderImage(b, el, v)
+	case model.GIFContent:
+		renderGIF(b, el, v)
+	case model.VideoContent:
+		renderVideo(b, el, v)
+	case model.AudioContent:
+		renderAudio(b, el, v)
+	case model.TTSContent:
+		renderTTS(b, el, v)
+	case model.ShapeContent:
+		renderShape(b, el, v)
+	case model.CodeContent:
+		renderCode(b, d, el, v)
+	case model.EmbedContent:
+		renderEmbed(b, el, v)
+	case model.IframeContent:
+		renderIframe(b, el, v)
+	case model.MathContent:
+		renderMath(b, d, el, v)
+	case model.URLContent:
+		renderURL(b, d, el, v)
+	case model.TerminalContent:
+		renderTerminal(b, d, el, v)
+	case model.MermaidContent:
+		renderMermaid(b, el, v)
+	case model.QRCodeContent:
+		renderQRCode(b, el, v)
+	case model.ContainerContent:
+		renderContainer(b, d, de, v)
+	case model.TableContent:
+		renderTable(b, d, el, v)
 	default:
-		fmt.Fprintf(b, `<div class="el el-unknown" style="%s">[unknown:%s]</div>`,
-			style, html.EscapeString(el.Type))
+		if el.Type == "chart" {
+			renderChart(b, el)
+			return
+		}
+		_, _ = io.WriteString(b, `<div class="el el-unknown" style="`)
+		writeElementStyle(b, el)
+		_, _ = io.WriteString(b, `">[unknown:`)
+		writeEsc(b, el.Type)
+		_, _ = io.WriteString(b, `]</div>`)
 	}
 }
 
@@ -213,25 +365,41 @@ func renderElement(b *strings.Builder, d model.Deck, el model.Element) {
 // the "goto" kind). The viewer wires these into a click handler that calls
 // go() / openMenu(). The editor ignores them — selection on click is more
 // important during authoring.
-func animAttrs(el model.Element) string {
-	out := ` data-el-id="` + html.EscapeString(el.ID) + `"`
+func writeAnimAttrs(w io.Writer, el model.Element) {
+	_, _ = io.WriteString(w, ` data-el-id="`)
+	writeEsc(w, el.ID)
+	_, _ = io.WriteString(w, `"`)
 	if ca := el.ClickAction; ca != nil && ca.Kind != "" {
-		out += ` data-click-action="` + html.EscapeString(ca.Kind) + `"`
+		_, _ = io.WriteString(w, ` data-click-action="`)
+		writeEsc(w, ca.Kind)
+		_, _ = io.WriteString(w, `"`)
 		if ca.SlideID != "" {
-			out += ` data-click-slide-id="` + html.EscapeString(ca.SlideID) + `"`
+			_, _ = io.WriteString(w, ` data-click-slide-id="`)
+			writeEsc(w, ca.SlideID)
+			_, _ = io.WriteString(w, `"`)
 		}
 		if ca.SlideIndex > 0 {
-			out += fmt.Sprintf(` data-click-slide-index="%d"`, ca.SlideIndex)
+			_, _ = io.WriteString(w, ` data-click-slide-index="`)
+			writeInt(w, ca.SlideIndex)
+			_, _ = io.WriteString(w, `"`)
 		}
 	}
-	return out
 }
 
-func elementStyle(el model.Element) string {
-	var s strings.Builder
-	fmt.Fprintf(&s, "position:absolute;left:%dpx;top:%dpx;width:%dpx;height:%dpx;z-index:%d;",
-		el.Position.X, el.Position.Y, el.Size.W, el.Size.H, el.Z)
-
+func writeElementStyle(w io.Writer, el model.Element) {
+	_, _ = io.WriteString(w, "position:absolute;left:")
+	writeInt(w, el.Position.X)
+	_, _ = io.WriteString(w, "px;top:")
+	writeInt(w, el.Position.Y)
+	_, _ = io.WriteString(w, "px;width:")
+	writeInt(w, el.Size.W)
+	_, _ = io.WriteString(w, "px;height:")
+	writeInt(w, el.Size.H)
+	_, _ = io.WriteString(w, "px;z-index:")
+	writeInt(w, el.Z)
+	_, _ = io.WriteString(w, ";transform:rotate(")
+	writeInt(w, el.Transform.Rotate)
+	_, _ = io.WriteString(w, "deg) scale(")
 	sx, sy := el.Transform.Scale.X, el.Transform.Scale.Y
 	if sx == 0 {
 		sx = 1
@@ -239,38 +407,52 @@ func elementStyle(el model.Element) string {
 	if sy == 0 {
 		sy = 1
 	}
-	tf := fmt.Sprintf("rotate(%ddeg) scale(%g,%g) skew(%ddeg,%ddeg)",
-		el.Transform.Rotate, sx, sy, el.Transform.Skew.X, el.Transform.Skew.Y)
-	fmt.Fprintf(&s, "transform:%s;transform-origin:center center;", tf)
-
-	s.WriteString("display:flex;flex-direction:column;box-sizing:border-box;overflow:hidden;")
+	writeFloat(w, sx)
+	_, _ = io.WriteString(w, ",")
+	writeFloat(w, sy)
+	_, _ = io.WriteString(w, ") skew(")
+	writeInt(w, el.Transform.Skew.X)
+	_, _ = io.WriteString(w, "deg,")
+	writeInt(w, el.Transform.Skew.Y)
+	_, _ = io.WriteString(w, "deg);transform-origin:center center;display:flex;flex-direction:column;box-sizing:border-box;overflow:hidden;")
 	if el.Opacity != nil {
-		fmt.Fprintf(&s, "opacity:%g;", *el.Opacity)
+		_, _ = io.WriteString(w, "opacity:")
+		writeFloat(w, *el.Opacity)
+		_, _ = io.WriteString(w, ";")
 	}
 	switch el.Align.H {
 	case "center":
-		s.WriteString("text-align:center;align-items:center;")
+		_, _ = io.WriteString(w, "text-align:center;align-items:center;")
 	case "right":
-		s.WriteString("text-align:right;align-items:flex-end;")
+		_, _ = io.WriteString(w, "text-align:right;align-items:flex-end;")
 	default:
-		s.WriteString("text-align:left;align-items:flex-start;")
+		_, _ = io.WriteString(w, "text-align:left;align-items:flex-start;")
 	}
-	// Padding emitted before CustomCSS so customCSS can still override on a
-	// case-by-case basis. box-sizing:border-box is already set above, so
-	// padding shrinks the inner content area without growing the box.
+	// Emit before CustomCSS so authors can override per-property.
 	if p := el.Padding; p != nil && (p.Top|p.Right|p.Bottom|p.Left) != 0 {
-		fmt.Fprintf(&s, "padding:%dpx %dpx %dpx %dpx;", p.Top, p.Right, p.Bottom, p.Left)
+		_, _ = io.WriteString(w, "padding:")
+		writeInt(w, p.Top)
+		_, _ = io.WriteString(w, "px ")
+		writeInt(w, p.Right)
+		_, _ = io.WriteString(w, "px ")
+		writeInt(w, p.Bottom)
+		_, _ = io.WriteString(w, "px ")
+		writeInt(w, p.Left)
+		_, _ = io.WriteString(w, "px;")
 	}
-	// Click-action elements get a pointer cursor so authors and viewers can
-	// see the affordance. Emitted before CustomCSS so authors can override.
+	// Pointer cursor signals affordance; before CustomCSS so authors can override.
 	if ca := el.ClickAction; ca != nil && ca.Kind != "" {
-		s.WriteString("cursor:pointer;")
+		_, _ = io.WriteString(w, "cursor:pointer;")
 	}
 	if css := sanitizeCustomCSS(el.CustomCSS); css != "" {
-		s.WriteString(css)
+		_, _ = io.WriteString(w, css)
 	}
-	return s.String()
 }
+
+// customCSSReplacer strips the three characters (`"`, `<`, `>`) that would
+// let an inline `style="..."` value escape the attribute. Reused by
+// sanitizeCustomCSS and the print handler's outside-CSS sanitizer.
+var customCSSReplacer = strings.NewReplacer(`"`, "", `<`, "", `>`, "")
 
 // sanitizeCustomCSS prepares a user-authored CSS-declaration block to be
 // concatenated into an inline style attribute. It strips characters that would
@@ -282,8 +464,7 @@ func sanitizeCustomCSS(s string) string {
 	if s == "" {
 		return ""
 	}
-	r := strings.NewReplacer(`"`, "", `<`, "", `>`, "")
-	s = r.Replace(s)
+	s = customCSSReplacer.Replace(s)
 	if !strings.HasSuffix(s, ";") {
 		s += ";"
 	}
@@ -301,58 +482,72 @@ func vJustify(align string) string {
 	}
 }
 
-func renderText(b *strings.Builder, d model.Deck, el model.Element, style string, c model.TextContent) {
-	inner := strings.Builder{}
-	fs := model.ThemeFontSize(d, c.FontSize)
-	fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(fs))
+func renderText(b io.Writer, d model.Deck, el model.Element, c model.TextContent) {
+	_, _ = io.WriteString(b, `<div class="el el-text"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `justify-content:`)
+	_, _ = io.WriteString(b, vJustify(el.Align.V))
+	_, _ = io.WriteString(b, `;"><div class="el-text-inner" style="font-size:`)
+	writeEsc(b, model.ThemeFontSize(d, c.FontSize))
+	_, _ = io.WriteString(b, `;`)
 	if c.Color != "" {
-		fmt.Fprintf(&inner, "color:%s;", html.EscapeString(c.Color))
+		_, _ = io.WriteString(b, `color:`)
+		writeEsc(b, c.Color)
+		_, _ = io.WriteString(b, `;`)
 	}
 	if c.FontFamily != "" {
-		fmt.Fprintf(&inner, "font-family:%s;", html.EscapeString(c.FontFamily))
+		_, _ = io.WriteString(b, `font-family:`)
+		writeEsc(b, c.FontFamily)
+		_, _ = io.WriteString(b, `;`)
 	}
 	if c.Bold {
-		inner.WriteString("font-weight:700;")
+		_, _ = io.WriteString(b, `font-weight:700;`)
 	}
 	if c.Italic {
-		inner.WriteString("font-style:italic;")
+		_, _ = io.WriteString(b, `font-style:italic;`)
 	}
-	fmt.Fprintf(b, `<div class="el el-text"%s style="%sjustify-content:%s;">`,
-		animAttrs(el), style, vJustify(el.Align.V))
+	_, _ = io.WriteString(b, `">`)
 	if c.IsPlaintext {
-		fmt.Fprintf(b, `<div class="el-text-inner" style="%s">%s</div>`,
-			inner.String(), strings.ReplaceAll(html.EscapeString(c.Markdown), "\n", "<br>"))
+		_, _ = io.WriteString(b, strings.ReplaceAll(html.EscapeString(c.Markdown), "\n", "<br>"))
 	} else {
-		fmt.Fprintf(b, `<div class="el-text-inner" style="%s">%s</div>`,
-			inner.String(), renderMarkdown(c.Markdown))
+		_, _ = io.WriteString(b, renderMarkdown(c.Markdown))
 	}
-	b.WriteString(`</div>`)
+	_, _ = io.WriteString(b, `</div></div>`)
 }
 
-func renderImage(b *strings.Builder, el model.Element, style string, c model.ImageContent) {
-	fit := c.Fit
-	if fit == "" {
-		fit = "contain"
-	}
-	// Shape prefix (border-radius for ellipse) goes BEFORE elementStyle's
-	// output so user-authored CustomCSS (which is appended inside style) still
-	// wins per-property if they want to override.
-	style = imageShapePrefix(c.Shape) + style
-	fmt.Fprintf(b, `<div class="el el-image"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
-		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), html.EscapeString(fit))
+func renderImage(b io.Writer, el model.Element, c model.ImageContent) {
+	writeImageLike(b, "el el-image", el, c.Shape, c.Src, c.Fit)
 }
 
 // renderGIF renders the same <img> tag as renderImage but tagged with the
 // el-gif class so styling can differentiate (and the editor knows the source
 // element type when round-tripping).
-func renderGIF(b *strings.Builder, el model.Element, style string, c model.GIFContent) {
-	fit := c.Fit
+func renderGIF(b io.Writer, el model.Element, c model.GIFContent) {
+	writeImageLike(b, "el el-gif", el, c.Shape, c.Src, c.Fit)
+}
+
+// writeImageLike is the shared image/gif wrapper. Shape prefix
+// (border-radius for ellipse) goes BEFORE writeElementStyle's output so
+// user-authored CustomCSS (which writeElementStyle appends at the end)
+// still wins per-property if the author overrides border-radius.
+func writeImageLike(b io.Writer, class string, el model.Element, shape, src, fit string) {
 	if fit == "" {
 		fit = "contain"
 	}
-	style = imageShapePrefix(c.Shape) + style
-	fmt.Fprintf(b, `<div class="el el-gif"%s style="%s"><img src="%s" style="width:100%%;height:100%%;object-fit:%s;display:block;"></div>`,
-		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), html.EscapeString(fit))
+	_, _ = io.WriteString(b, `<div class="`)
+	_, _ = io.WriteString(b, class)
+	_, _ = io.WriteString(b, `"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	_, _ = io.WriteString(b, imageShapePrefix(shape))
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `"><img src="`)
+	writeEsc(b, assetURL(src))
+	_, _ = io.WriteString(b, `" style="width:100%;height:100%;object-fit:`)
+	writeEsc(b, fit)
+	_, _ = io.WriteString(b, `;display:block;"></div>`)
 }
 
 // imageShapePrefix returns the inline-style fragment that clips an image
@@ -364,38 +559,47 @@ func imageShapePrefix(shape string) string {
 	return ""
 }
 
-func renderVideo(b *strings.Builder, el model.Element, style string, c model.VideoContent) {
+func renderVideo(b io.Writer, el model.Element, c model.VideoContent) {
 	fit := c.Fit
 	if fit == "" {
 		fit = "contain"
 	}
-	var attrs strings.Builder
+	_, _ = io.WriteString(b, `<div class="el el-video"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `"><video src="`)
+	writeEsc(b, assetURL(c.Src))
+	_, _ = io.WriteString(b, `"`)
 	if c.Controls {
-		attrs.WriteString(" controls")
+		_, _ = io.WriteString(b, ` controls`)
 	}
-	// Delayed autoplay: omit the autoplay attribute and let the viewer's
-	// JS scheduler start playback after the delay. Without delay, emit the
-	// attribute so the browser handles it natively.
+	// Delayed autoplay handled by viewer JS; otherwise let browser handle it.
 	if c.Autoplay && c.AutoplayDelay <= 0 {
-		attrs.WriteString(" autoplay")
+		_, _ = io.WriteString(b, ` autoplay`)
 	}
 	if c.Autoplay && c.AutoplayDelay > 0 {
-		fmt.Fprintf(&attrs, ` data-autoplay-delay="%d"`, c.AutoplayDelay)
+		_, _ = io.WriteString(b, ` data-autoplay-delay="`)
+		writeInt(b, c.AutoplayDelay)
+		_, _ = io.WriteString(b, `"`)
 	}
 	if c.Loop {
-		attrs.WriteString(" loop")
+		_, _ = io.WriteString(b, ` loop`)
 	}
 	if c.Muted {
-		attrs.WriteString(" muted")
+		_, _ = io.WriteString(b, ` muted`)
 	}
 	if c.Autoplay {
-		attrs.WriteString(" playsinline")
+		_, _ = io.WriteString(b, ` playsinline`)
 	}
 	if c.Poster != "" {
-		fmt.Fprintf(&attrs, ` poster="%s"`, html.EscapeString(assetURL(c.Poster)))
+		_, _ = io.WriteString(b, ` poster="`)
+		writeEsc(b, assetURL(c.Poster))
+		_, _ = io.WriteString(b, `"`)
 	}
-	fmt.Fprintf(b, `<div class="el el-video"%s style="%s"><video src="%s"%s style="width:100%%;height:100%%;object-fit:%s;display:block;background:#000"></video></div>`,
-		animAttrs(el), style, html.EscapeString(assetURL(c.Src)), attrs.String(), html.EscapeString(fit))
+	_, _ = io.WriteString(b, ` style="width:100%;height:100%;object-fit:`)
+	writeEsc(b, fit)
+	_, _ = io.WriteString(b, `;display:block;background:#000"></video></div>`)
 }
 
 // audioDisplay resolves the effective display mode for an audio element,
@@ -412,50 +616,54 @@ func audioDisplay(c model.AudioContent) string {
 	}
 }
 
-func renderAudio(b *strings.Builder, el model.Element, style string, c model.AudioContent) {
+func renderAudio(b io.Writer, el model.Element, c model.AudioContent) {
 	mode := audioDisplay(c)
-	var attrs strings.Builder
-	// Native control bar only for "bar" mode; button/icon use custom widgets
-	// and invisible has nothing to click on.
+	_, _ = io.WriteString(b, `<div class="el el-audio"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	if mode == "invisible" {
+		_, _ = io.WriteString(b, `display:none;`)
+	}
+	_, _ = io.WriteString(b, `">`)
+
+	if mode == "button" || mode == "icon" {
+		// Custom click target; audio stays in DOM (0x0) so JS can reach it.
+		_, _ = io.WriteString(b, `<div class="audio-widget audio-widget-`)
+		_, _ = io.WriteString(b, mode)
+		_, _ = io.WriteString(b, `" data-state="paused">`)
+	}
+
+	_, _ = io.WriteString(b, `<audio src="`)
+	writeEsc(b, assetURL(c.Src))
+	_, _ = io.WriteString(b, `"`)
+	// Native bar only for "bar" mode; other modes use custom widgets.
 	if mode == "bar" {
-		// Audio without controls and without autoplay would be invisible & silent;
-		// default the rendered tag to controls=on if neither is set.
-		showControls := c.Controls || (!c.Autoplay && !c.Loop)
-		if showControls {
-			attrs.WriteString(" controls")
+		// Default controls on if nothing else would make audio audible/visible.
+		if c.Controls || (!c.Autoplay && !c.Loop) {
+			_, _ = io.WriteString(b, ` controls`)
 		}
 	}
-	// Delayed autoplay: see renderVideo for the rationale.
+	// Delayed autoplay: see renderVideo.
 	if c.Autoplay && c.AutoplayDelay <= 0 {
-		attrs.WriteString(" autoplay")
+		_, _ = io.WriteString(b, ` autoplay`)
 	}
 	if c.Autoplay && c.AutoplayDelay > 0 {
-		fmt.Fprintf(&attrs, ` data-autoplay-delay="%d"`, c.AutoplayDelay)
+		_, _ = io.WriteString(b, ` data-autoplay-delay="`)
+		writeInt(b, c.AutoplayDelay)
+		_, _ = io.WriteString(b, `"`)
 	}
 	if c.Loop {
-		attrs.WriteString(" loop")
+		_, _ = io.WriteString(b, ` loop`)
 	}
 	if c.Muted {
-		attrs.WriteString(" muted")
+		_, _ = io.WriteString(b, ` muted`)
 	}
 
-	wrapStyle := style
-	if mode == "invisible" {
-		wrapStyle += "display:none;"
-	}
-	src := html.EscapeString(assetURL(c.Src))
-
-	switch mode {
-	case "button", "icon":
-		// Wrap a custom click target around an audio tag that has no native
-		// controls. Viewer JS toggles play/pause via the .audio-widget class.
-		// The audio element itself stays 0×0 but in the DOM so actions and
-		// the autoplay scheduler can still reach it.
-		fmt.Fprintf(b, `<div class="el el-audio"%s style="%s"><div class="audio-widget audio-widget-%s" data-state="paused"><audio src="%s"%s style="width:0;height:0;display:none"></audio></div></div>`,
-			animAttrs(el), wrapStyle, mode, src, attrs.String())
-	default: // "bar" and "invisible"
-		fmt.Fprintf(b, `<div class="el el-audio"%s style="%s"><audio src="%s"%s style="width:100%%;height:100%%;display:block"></audio></div>`,
-			animAttrs(el), wrapStyle, src, attrs.String())
+	if mode == "button" || mode == "icon" {
+		_, _ = io.WriteString(b, ` style="width:0;height:0;display:none"></audio></div></div>`)
+	} else {
+		_, _ = io.WriteString(b, ` style="width:100%;height:100%;display:block"></audio></div>`)
 	}
 }
 
@@ -473,44 +681,59 @@ func ttsDisplay(c model.TTSContent) string {
 // renderTTS emits a wrapper that the viewer's wireTTSWidgets() picks up.
 // The text and all utterance params travel as data attributes; the viewer
 // constructs a SpeechSynthesisUtterance from them on play.
-func renderTTS(b *strings.Builder, el model.Element, style string, c model.TTSContent) {
+func renderTTS(b io.Writer, el model.Element, c model.TTSContent) {
 	mode := ttsDisplay(c)
 
-	var data strings.Builder
-	fmt.Fprintf(&data, ` data-tts-text="%s"`, html.EscapeString(c.Text))
+	_, _ = io.WriteString(b, `<div class="el el-tts"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	if mode == "invisible" {
+		_, _ = io.WriteString(b, `display:none;`)
+	}
+	_, _ = io.WriteString(b, `"><div class="tts-widget tts-widget-`)
+	_, _ = io.WriteString(b, mode)
+	_, _ = io.WriteString(b, `" data-state="paused" data-tts-text="`)
+	writeEsc(b, c.Text)
+	_, _ = io.WriteString(b, `"`)
 	if c.Voice != "" {
-		fmt.Fprintf(&data, ` data-tts-voice="%s"`, html.EscapeString(c.Voice))
+		_, _ = io.WriteString(b, ` data-tts-voice="`)
+		writeEsc(b, c.Voice)
+		_, _ = io.WriteString(b, `"`)
 	}
 	if c.Lang != "" {
-		fmt.Fprintf(&data, ` data-tts-lang="%s"`, html.EscapeString(c.Lang))
+		_, _ = io.WriteString(b, ` data-tts-lang="`)
+		writeEsc(b, c.Lang)
+		_, _ = io.WriteString(b, `"`)
 	}
 	if c.Rate > 0 {
-		fmt.Fprintf(&data, ` data-tts-rate="%g"`, c.Rate)
+		_, _ = io.WriteString(b, ` data-tts-rate="`)
+		writeFloat(b, c.Rate)
+		_, _ = io.WriteString(b, `"`)
 	}
 	if c.Pitch > 0 {
-		fmt.Fprintf(&data, ` data-tts-pitch="%g"`, c.Pitch)
+		_, _ = io.WriteString(b, ` data-tts-pitch="`)
+		writeFloat(b, c.Pitch)
+		_, _ = io.WriteString(b, `"`)
 	}
 	if c.Volume > 0 {
-		fmt.Fprintf(&data, ` data-tts-volume="%g"`, c.Volume)
+		_, _ = io.WriteString(b, ` data-tts-volume="`)
+		writeFloat(b, c.Volume)
+		_, _ = io.WriteString(b, `"`)
 	}
 	if c.Autoplay {
 		if c.AutoplayDelay > 0 {
-			fmt.Fprintf(&data, ` data-tts-autoplay-delay="%d"`, c.AutoplayDelay)
+			_, _ = io.WriteString(b, ` data-tts-autoplay-delay="`)
+			writeInt(b, c.AutoplayDelay)
+			_, _ = io.WriteString(b, `"`)
 		} else {
-			data.WriteString(` data-tts-autoplay="1"`)
+			_, _ = io.WriteString(b, ` data-tts-autoplay="1"`)
 		}
 	}
 	if c.Loop {
-		data.WriteString(` data-tts-loop="1"`)
+		_, _ = io.WriteString(b, ` data-tts-loop="1"`)
 	}
-
-	wrapStyle := style
-	if mode == "invisible" {
-		wrapStyle += "display:none;"
-	}
-
-	fmt.Fprintf(b, `<div class="el el-tts"%s style="%s"><div class="tts-widget tts-widget-%s" data-state="paused"%s></div></div>`,
-		animAttrs(el), wrapStyle, mode, data.String())
+	_, _ = io.WriteString(b, `></div></div>`)
 }
 
 // shapePolygons maps a shape name to a viewBox="0 0 100 100" polygon points string.
@@ -535,37 +758,76 @@ var shapePolygons = map[string]string{
 // heartPath is a heart shape rendered in viewBox="0 0 100 100".
 const heartPath = "M50,90 C50,90 10,60 10,35 C10,18 22,8 35,8 C42,8 47,12 50,18 C53,12 58,8 65,8 C78,8 90,18 90,35 C90,60 50,90 50,90 Z"
 
-func renderShape(b *strings.Builder, el model.Element, style string, c model.ShapeContent) {
-	fmt.Fprintf(b, `<div class="el el-shape"%s style="%s">`, animAttrs(el), style)
-	stroke := html.EscapeString(orDef(c.Stroke, "none"))
-	// fillAttr is the SVG `fill="..."` value: an image-pattern reference when
-	// c.Image is set, otherwise the solid Fill color. defs is the <defs>
-	// fragment that defines that pattern (empty when there is no image).
+func renderShape(b io.Writer, el model.Element, c model.ShapeContent) {
+	_, _ = io.WriteString(b, `<div class="el el-shape"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `">`)
+	stroke := orDef(c.Stroke, "none")
+	// fillAttr: pattern url for image fill, else solid color. defs holds any pattern.
 	fillAttr, defs := shapeFillAttr(el.ID, c)
-	// Heart and polygons use viewBox="0 0 100 100"; ellipse and rect use the
-	// element's own pixel dimensions. The pattern uses objectBoundingBox so
-	// it works in either coordinate system without changes.
+	// Polygons use viewBox 0 0 100 100; ellipse/rect use pixel dims.
 	switch c.Shape {
 	case "ellipse":
-		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none">%s<ellipse cx="50%%" cy="50%%" rx="50%%" ry="50%%" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-			defs, fillAttr, stroke, c.StrokeWidth)
+		_, _ = io.WriteString(b, `<svg width="100%" height="100%" preserveAspectRatio="none">`)
+		_, _ = io.WriteString(b, defs)
+		_, _ = io.WriteString(b, `<ellipse cx="50%" cy="50%" rx="50%" ry="50%" fill="`)
+		writeEsc(b, fillAttr)
+		_, _ = io.WriteString(b, `" stroke="`)
+		writeEsc(b, stroke)
+		_, _ = io.WriteString(b, `" stroke-width="`)
+		writeInt(b, c.StrokeWidth)
+		_, _ = io.WriteString(b, `"/></svg>`)
 	case "line":
-		// Lines have no fill area, so the image (if any) is ignored.
-		fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none"><line x1="0" y1="50%%" x2="100%%" y2="50%%" stroke="%s" stroke-width="%d"/></svg>`,
-			html.EscapeString(orDef(c.Stroke, "#000")), orInt(c.StrokeWidth, 2))
+		// No fill area; image (if any) ignored.
+		_, _ = io.WriteString(b, `<svg width="100%" height="100%" preserveAspectRatio="none"><line x1="0" y1="50%" x2="100%" y2="50%" stroke="`)
+		writeEsc(b, orDef(c.Stroke, "#000"))
+		_, _ = io.WriteString(b, `" stroke-width="`)
+		writeInt(b, orInt(c.StrokeWidth, 2))
+		_, _ = io.WriteString(b, `"/></svg>`)
 	case "heart":
-		fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 100 100" preserveAspectRatio="none">%s<path d="%s" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-			defs, heartPath, fillAttr, stroke, c.StrokeWidth)
+		_, _ = io.WriteString(b, `<svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">`)
+		_, _ = io.WriteString(b, defs)
+		_, _ = io.WriteString(b, `<path d="`)
+		_, _ = io.WriteString(b, heartPath)
+		_, _ = io.WriteString(b, `" fill="`)
+		writeEsc(b, fillAttr)
+		_, _ = io.WriteString(b, `" stroke="`)
+		writeEsc(b, stroke)
+		_, _ = io.WriteString(b, `" stroke-width="`)
+		writeInt(b, c.StrokeWidth)
+		_, _ = io.WriteString(b, `"/></svg>`)
 	default:
 		if pts, ok := shapePolygons[c.Shape]; ok {
-			fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 100 100" preserveAspectRatio="none">%s<polygon points="%s" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-				defs, pts, fillAttr, stroke, c.StrokeWidth)
+			_, _ = io.WriteString(b, `<svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">`)
+			_, _ = io.WriteString(b, defs)
+			_, _ = io.WriteString(b, `<polygon points="`)
+			_, _ = io.WriteString(b, pts)
+			_, _ = io.WriteString(b, `" fill="`)
+			writeEsc(b, fillAttr)
+			_, _ = io.WriteString(b, `" stroke="`)
+			writeEsc(b, stroke)
+			_, _ = io.WriteString(b, `" stroke-width="`)
+			writeInt(b, c.StrokeWidth)
+			_, _ = io.WriteString(b, `"/></svg>`)
 		} else {
-			fmt.Fprintf(b, `<svg width="100%%" height="100%%" preserveAspectRatio="none">%s<rect x="0" y="0" width="100%%" height="100%%" rx="%d" ry="%d" fill="%s" stroke="%s" stroke-width="%d"/></svg>`,
-				defs, c.Radius, c.Radius, fillAttr, stroke, c.StrokeWidth)
+			_, _ = io.WriteString(b, `<svg width="100%" height="100%" preserveAspectRatio="none">`)
+			_, _ = io.WriteString(b, defs)
+			_, _ = io.WriteString(b, `<rect x="0" y="0" width="100%" height="100%" rx="`)
+			writeInt(b, c.Radius)
+			_, _ = io.WriteString(b, `" ry="`)
+			writeInt(b, c.Radius)
+			_, _ = io.WriteString(b, `" fill="`)
+			writeEsc(b, fillAttr)
+			_, _ = io.WriteString(b, `" stroke="`)
+			writeEsc(b, stroke)
+			_, _ = io.WriteString(b, `" stroke-width="`)
+			writeInt(b, c.StrokeWidth)
+			_, _ = io.WriteString(b, `"/></svg>`)
 		}
 	}
-	b.WriteString(`</div>`)
+	_, _ = io.WriteString(b, `</div>`)
 }
 
 // shapeFillAttr returns (fillAttr, defs) for a shape:
@@ -584,9 +846,7 @@ func shapeFillAttr(elID string, c model.ShapeContent) (string, string) {
 	if c.Image == "" {
 		return html.EscapeString(orDef(c.Fill, "#cccccc")), ""
 	}
-	// Suffix with a process-wide counter so two shapes can't collide on the
-	// pattern ID even when they share an element ID across slides in the
-	// print document.
+	// Process-wide counter prevents pattern ID collisions across slides in print.
 	patID := fmt.Sprintf("pat-%s-%d", html.EscapeString(elID), shapePatternSeq.Add(1))
 	preserve := "xMidYMid slice"
 	if c.ImageFit == "contain" {
@@ -617,7 +877,7 @@ func sanitizeThemeName(s string) string {
 	return out.String()
 }
 
-func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string, c model.CodeContent) {
+func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent) {
 	lang := c.Language
 	if lang == "" {
 		lang = "plaintext"
@@ -625,36 +885,22 @@ func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string
 
 	source := c.Source
 	if c.Dynamic && c.File != "" {
-		// Dynamic file reads are confined to the deck's assets/ directory via
-		// os.Root: anything that walks out (..  /etc/passwd) or is a symlink
-		// pointing outside is rejected by the kernel, not by string checks.
-		// The deck.Root field is server-supplied (from the store), never user
-		// content, so it's safe to base the root open on it.
+		// Reads confined to deck's assets/ via os.Root; kernel rejects escapes.
 		content, err := readDynamicAsset(d.Root, c.File)
 		if err == nil {
-			lines := strings.Split(string(content), "\n")
-			start := c.StartLine - 1
-			if start < 0 {
-				start = 0
-			}
-			if start < len(lines) {
-				end := len(lines)
-				if c.Lines > 0 && start+c.Lines < end {
-					end = start + c.Lines
-				}
-				source = strings.Join(lines[start:end], "\n")
-			} else {
-				source = ""
-			}
+			source = sliceLineWindow(content, c.StartLine-1, c.Lines)
 		} else {
 			source = fmt.Sprintf("Error reading file %s: %v", c.File, err)
 		}
 	}
 
+	// Local builder: same style fragment is emitted twice when Editable.
 	var preStyle strings.Builder
 	bg := c.Background
 	if bg != "" {
-		fmt.Fprintf(&preStyle, "background:%s;", html.EscapeString(bg))
+		preStyle.WriteString("background:")
+		writeEsc(&preStyle, bg)
+		preStyle.WriteString(";")
 		if bg == "#f8f9fa" || bg == "#ffffff" || bg == "transparent" {
 			preStyle.WriteString("color:#24292e;")
 		} else {
@@ -662,21 +908,19 @@ func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string
 		}
 	}
 
-	codeFS := model.ThemeFontSize(d, c.FontSize)
-	fmt.Fprintf(&preStyle, "font-size:%s;", html.EscapeString(codeFS))
+	preStyle.WriteString("font-size:")
+	writeEsc(&preStyle, model.ThemeFontSize(d, c.FontSize))
+	preStyle.WriteString(";")
 	if c.FontFamily != "" {
-		fmt.Fprintf(&preStyle, "font-family:%s;", html.EscapeString(c.FontFamily))
+		preStyle.WriteString("font-family:")
+		writeEsc(&preStyle, c.FontFamily)
+		preStyle.WriteString(";")
 	}
 
-	// Add structural inline styles to prevent Prism CSS from overriding and causing scrollbars
+	// Override Prism CSS to prevent scrollbars.
 	preStyle.WriteString("margin:0;width:100%;height:100%;padding:16px;box-sizing:border-box;overflow:auto;")
 
-	// Horizontal alignment: Prism stylesheets set `text-align:left` on
-	// `pre[class*="language-"]`, which beats inheritance from the parent
-	// element style. Re-assert text-align on the pre so align.h center/right
-	// actually shows up. Vertical centering is intentionally not applied —
-	// the pre fills 100% height, so v-align of a single child block has no
-	// visual effect (and doing so would require shrink-wrapping the pre).
+	// Re-assert text-align: Prism beats parent inheritance on pre[class*="language-"].
 	switch el.Align.H {
 	case "center":
 		preStyle.WriteString("text-align:center;")
@@ -686,50 +930,58 @@ func renderCode(b *strings.Builder, d model.Deck, el model.Element, style string
 		preStyle.WriteString("text-align:left;")
 	}
 
-	dynAttr := ""
-	if c.Dynamic {
-		dynAttr = ` data-dynamic="1"`
-	}
-	editAttr := ""
-	if c.Editable {
-		editAttr = ` data-editable="1"`
-	}
-	// Per-element theme override: only emit the scope class when it actually
-	// differs from the deck-wide theme, so a deck whose default is "okaidia"
-	// doesn't load a redundant scoped copy of the same stylesheet.
-	classAttr := "el el-code"
+	// Only emit scope class when it differs from deck theme.
+	_, _ = io.WriteString(b, `<div class="el el-code`)
 	if c.Theme != "" && c.Theme != d.Theme.CodeTheme {
-		classAttr += " code-theme-" + sanitizeThemeName(c.Theme)
+		_, _ = io.WriteString(b, ` code-theme-`)
+		_, _ = io.WriteString(b, sanitizeThemeName(c.Theme))
 	}
-	fmt.Fprintf(b,
-		`<div class="%s"%s data-file="%s" data-start-line="%d" data-lines="%d"%s%s style="%s">`,
-		classAttr, animAttrs(el), html.EscapeString(c.File), c.StartLine, c.Lines,
-		dynAttr, editAttr, style)
+	_, _ = io.WriteString(b, `"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` data-file="`)
+	writeEsc(b, c.File)
+	_, _ = io.WriteString(b, `" data-start-line="`)
+	writeInt(b, c.StartLine)
+	_, _ = io.WriteString(b, `" data-lines="`)
+	writeInt(b, c.Lines)
+	_, _ = io.WriteString(b, `"`)
+	if c.Dynamic {
+		_, _ = io.WriteString(b, ` data-dynamic="1"`)
+	}
 	if c.Editable {
-		// Stack a Prism-highlighted <pre> and a <textarea> in the same spot but
-		// only show one at a time: <pre> when not focused, <textarea> when the
-		// user clicks to edit. This avoids any glyph-alignment problems between
-		// the two element types — they never need to overlay pixel-for-pixel.
-		wrapStyle := "position:relative;width:100%;height:100%;"
-		fmt.Fprintf(b, `<div class="el-code-edit-wrap" style="%s">`, wrapStyle)
-		preInline := preStyle.String() + "position:absolute;inset:0;cursor:text;"
-		fmt.Fprintf(b, `<pre style="%s"><code class="language-%s">%s</code></pre>`,
-			preInline, html.EscapeString(lang), html.EscapeString(source))
-		taStyle := preStyle.String() +
-			"position:absolute;inset:0;border:0;outline:none;resize:none;" +
-			"display:none;white-space:pre;tab-size:4;"
-		fmt.Fprintf(b,
-			`<textarea class="el-code-edit language-%s" spellcheck="false" wrap="off" style="%s">%s</textarea>`,
-			html.EscapeString(lang), taStyle, html.EscapeString(source))
-		b.WriteString(`</div>`)
-	} else {
-		fmt.Fprintf(b, `<pre style="%s"><code class="language-%s">%s</code></pre>`,
-			preStyle.String(), html.EscapeString(lang), html.EscapeString(source))
+		_, _ = io.WriteString(b, ` data-editable="1"`)
 	}
-	b.WriteString(`</div>`)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `">`)
+	if c.Editable {
+		// Stack pre and textarea, show one at a time to avoid glyph alignment issues.
+		_, _ = io.WriteString(b, `<div class="el-code-edit-wrap" style="position:relative;width:100%;height:100%;"><pre style="`)
+		_, _ = io.WriteString(b, preStyle.String())
+		_, _ = io.WriteString(b, `position:absolute;inset:0;cursor:text;"><code class="language-`)
+		writeEsc(b, lang)
+		_, _ = io.WriteString(b, `">`)
+		writeEsc(b, source)
+		_, _ = io.WriteString(b, `</code></pre><textarea class="el-code-edit language-`)
+		writeEsc(b, lang)
+		_, _ = io.WriteString(b, `" spellcheck="false" wrap="off" style="`)
+		_, _ = io.WriteString(b, preStyle.String())
+		_, _ = io.WriteString(b, `position:absolute;inset:0;border:0;outline:none;resize:none;display:none;white-space:pre;tab-size:4;">`)
+		writeEsc(b, source)
+		_, _ = io.WriteString(b, `</textarea></div>`)
+	} else {
+		_, _ = io.WriteString(b, `<pre style="`)
+		_, _ = io.WriteString(b, preStyle.String())
+		_, _ = io.WriteString(b, `"><code class="language-`)
+		writeEsc(b, lang)
+		_, _ = io.WriteString(b, `">`)
+		writeEsc(b, source)
+		_, _ = io.WriteString(b, `</code></pre>`)
+	}
+	_, _ = io.WriteString(b, `</div>`)
 }
 
-func renderTable(b *strings.Builder, d model.Deck, el model.Element, style string, c model.TableContent) {
+func renderTable(b io.Writer, d model.Deck, el model.Element, c model.TableContent) {
 	border := model.TableBorder{}
 	if c.Border != nil {
 		border = *c.Border
@@ -738,43 +990,56 @@ func renderTable(b *strings.Builder, d model.Deck, el model.Element, style strin
 	if pad < 0 {
 		pad = 0
 	}
-	// Outer wrapper inherits absolute positioning + transform from elementStyle.
-	fmt.Fprintf(b, `<div class="el el-table"%s style="%s">`, animAttrs(el), style)
-
-	var inner strings.Builder
-	inner.WriteString(`width:100%;height:100%;border-collapse:collapse;table-layout:fixed;`)
-	tableFS := model.ThemeFontSize(d, c.FontSize)
-	fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(tableFS))
+	_, _ = io.WriteString(b, `<div class="el el-table"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `"><table style="width:100%;height:100%;border-collapse:collapse;table-layout:fixed;font-size:`)
+	writeEsc(b, model.ThemeFontSize(d, c.FontSize))
+	_, _ = io.WriteString(b, `;`)
 	if c.FontFamily != "" {
-		fmt.Fprintf(&inner, "font-family:%s;", html.EscapeString(c.FontFamily))
+		_, _ = io.WriteString(b, `font-family:`)
+		writeEsc(b, c.FontFamily)
+		_, _ = io.WriteString(b, `;`)
 	}
 	if c.Color != "" {
-		fmt.Fprintf(&inner, "color:%s;", html.EscapeString(c.Color))
+		_, _ = io.WriteString(b, `color:`)
+		writeEsc(b, c.Color)
+		_, _ = io.WriteString(b, `;`)
 	}
-	fmt.Fprintf(b, `<table style="%s">`, inner.String())
+	_, _ = io.WriteString(b, `">`)
 
-	// Column widths via <colgroup>; nil/zero/missing widths fall back to auto.
+	// Column widths via colgroup; nil/zero falls back to auto.
 	if len(c.Columns) > 0 {
-		b.WriteString(`<colgroup>`)
+		_, _ = io.WriteString(b, `<colgroup>`)
 		for _, col := range c.Columns {
 			if col.Width != nil && *col.Width > 0 {
-				fmt.Fprintf(b, `<col style="width:%dpx">`, *col.Width)
+				_, _ = io.WriteString(b, `<col style="width:`)
+				writeInt(b, *col.Width)
+				_, _ = io.WriteString(b, `px">`)
 			} else {
-				b.WriteString(`<col>`)
+				_, _ = io.WriteString(b, `<col>`)
 			}
 		}
-		b.WriteString(`</colgroup>`)
+		_, _ = io.WriteString(b, `</colgroup>`)
 	}
 
-	cellBorder := ""
+	// Pre-compose border/padding fragments once so per-cell emission is one WriteString.
+	var cellBorder, cellPad strings.Builder
 	if border.Width > 0 {
-		col := orDef(border.Color, "#cccccc")
-		cellBorder = fmt.Sprintf("border:%dpx solid %s;", border.Width, html.EscapeString(col))
+		cellBorder.WriteString("border:")
+		writeInt(&cellBorder, border.Width)
+		cellBorder.WriteString("px solid ")
+		writeEsc(&cellBorder, orDef(border.Color, "#cccccc"))
+		cellBorder.WriteString(";")
 	}
-	cellPad := fmt.Sprintf("padding:%dpx;", pad)
+	cellPad.WriteString("padding:")
+	writeInt(&cellPad, pad)
+	cellPad.WriteString("px;")
+	cellBorderStr := cellBorder.String()
+	cellPadStr := cellPad.String()
 
-	// Element-level Align is applied as the table-wide default for cell
-	// content. Per-cell align overrides it (cell.Align takes precedence).
+	// Element-level Align is the default; per-cell Align overrides.
 	tableHAlign := "left"
 	switch el.Align.H {
 	case "center":
@@ -793,9 +1058,11 @@ func renderTable(b *strings.Builder, d model.Deck, el model.Element, style strin
 	for ri, row := range c.Rows {
 		isHeader := c.HeaderRow && ri == 0
 		if row.Height != nil && *row.Height > 0 {
-			fmt.Fprintf(b, `<tr style="height:%dpx">`, *row.Height)
+			_, _ = io.WriteString(b, `<tr style="height:`)
+			writeInt(b, *row.Height)
+			_, _ = io.WriteString(b, `px">`)
 		} else {
-			b.WriteString(`<tr>`)
+			_, _ = io.WriteString(b, `<tr>`)
 		}
 		for _, cell := range row.Cells {
 			tag := "td"
@@ -804,16 +1071,17 @@ func renderTable(b *strings.Builder, d model.Deck, el model.Element, style strin
 			}
 
 			if cell.IsContainerCell() {
-				// Container-mode cell: act as a positioned ancestor so its
-				// child elements (absolute positions in cell-local coords)
-				// resolve against this cell's content box. We use an inner
-				// <div> for the relative-positioning frame because the
-				// browser may collapse padding-box semantics on a TD; the
-				// inner div is a clean block that absolute children can
-				// resolve to.
-				cellStyle := cellBorder + "padding:0;vertical-align:top;overflow:hidden;"
+				// Inner div is the positioned ancestor for absolute children
+				// (TDs are unreliable for positioning).
+				_, _ = io.WriteString(b, `<`)
+				_, _ = io.WriteString(b, tag)
+				_, _ = io.WriteString(b, ` style="`)
+				_, _ = io.WriteString(b, cellBorderStr)
+				_, _ = io.WriteString(b, `padding:0;vertical-align:top;overflow:hidden;`)
 				if cell.Background != "" {
-					cellStyle += "background:" + html.EscapeString(cell.Background) + ";"
+					_, _ = io.WriteString(b, `background:`)
+					writeEsc(b, cell.Background)
+					_, _ = io.WriteString(b, `;`)
 				}
 				clip := true
 				if cell.ClipOverflow != nil {
@@ -823,23 +1091,22 @@ func renderTable(b *strings.Builder, d model.Deck, el model.Element, style strin
 				if !clip {
 					innerOverflow = "visible"
 				}
-				innerStyle := fmt.Sprintf(
-					"position:relative;width:100%%;height:100%%;overflow:%s;",
-					innerOverflow,
-				)
-				fmt.Fprintf(b, `<%s style="%s"><div class="el-table-cell-container" style="%s">`,
-					tag, cellStyle, innerStyle)
+				_, _ = io.WriteString(b, `"><div class="el-table-cell-container" style="position:relative;width:100%;height:100%;overflow:`)
+				_, _ = io.WriteString(b, innerOverflow)
+				_, _ = io.WriteString(b, `;">`)
 				for _, child := range cell.Elements {
 					if child.Type == "container" || child.Type == "table" {
-						continue // defensive: write-time validator should reject these
+						continue // defensive: validator should reject these
 					}
-					renderElement(b, d, child)
+					renderElement(b, d, prepareElement(child))
 				}
-				fmt.Fprintf(b, `</div></%s>`, tag)
+				_, _ = io.WriteString(b, `</div></`)
+				_, _ = io.WriteString(b, tag)
+				_, _ = io.WriteString(b, `>`)
 				continue
 			}
 
-			// Markdown cell — current behavior.
+			// Markdown cell.
 			align := cell.Align
 			switch align {
 			case "left", "center", "right":
@@ -855,39 +1122,70 @@ func renderTable(b *strings.Builder, d model.Deck, el model.Element, style strin
 			case "bottom":
 				vAlign = "bottom"
 			}
-			cellStyle := cellBorder + cellPad +
-				"vertical-align:" + vAlign + ";text-align:" + align + ";" +
-				"overflow:hidden;word-wrap:break-word;"
+			_, _ = io.WriteString(b, `<`)
+			_, _ = io.WriteString(b, tag)
+			_, _ = io.WriteString(b, ` style="`)
+			_, _ = io.WriteString(b, cellBorderStr)
+			_, _ = io.WriteString(b, cellPadStr)
+			_, _ = io.WriteString(b, `vertical-align:`)
+			_, _ = io.WriteString(b, vAlign)
+			_, _ = io.WriteString(b, `;text-align:`)
+			_, _ = io.WriteString(b, align)
+			_, _ = io.WriteString(b, `;overflow:hidden;word-wrap:break-word;`)
 			if cell.Color != "" {
-				cellStyle += "color:" + html.EscapeString(cell.Color) + ";"
+				_, _ = io.WriteString(b, `color:`)
+				writeEsc(b, cell.Color)
+				_, _ = io.WriteString(b, `;`)
 			}
 			if cell.Background != "" {
-				cellStyle += "background:" + html.EscapeString(cell.Background) + ";"
+				_, _ = io.WriteString(b, `background:`)
+				writeEsc(b, cell.Background)
+				_, _ = io.WriteString(b, `;`)
 			}
 			if cell.FontSize != "" {
-				cellStyle += "font-size:" + html.EscapeString(cell.FontSize) + ";"
+				_, _ = io.WriteString(b, `font-size:`)
+				writeEsc(b, cell.FontSize)
+				_, _ = io.WriteString(b, `;`)
 			}
 			if cell.FontFamily != "" {
-				cellStyle += "font-family:" + html.EscapeString(cell.FontFamily) + ";"
+				_, _ = io.WriteString(b, `font-family:`)
+				writeEsc(b, cell.FontFamily)
+				_, _ = io.WriteString(b, `;`)
 			}
 			if isHeader {
-				cellStyle += "font-weight:700;"
+				_, _ = io.WriteString(b, `font-weight:700;`)
 			}
-			fmt.Fprintf(b, `<%s style="%s">%s</%s>`, tag, cellStyle, renderMarkdown(cell.Markdown), tag)
+			_, _ = io.WriteString(b, `">`)
+			_, _ = io.WriteString(b, renderMarkdown(cell.Markdown))
+			_, _ = io.WriteString(b, `</`)
+			_, _ = io.WriteString(b, tag)
+			_, _ = io.WriteString(b, `>`)
 		}
-		b.WriteString(`</tr>`)
+		_, _ = io.WriteString(b, `</tr>`)
 	}
 
-	b.WriteString(`</table></div>`)
+	_, _ = io.WriteString(b, `</table></div>`)
 }
 
-func renderContainer(b *strings.Builder, d model.Deck, el model.Element, c model.ContainerContent) {
-	// Containers want their own positioning + transform from elementStyle, but
-	// not the flex/text-align inheritance that would leak into child text — so
-	// build a minimal style block here instead of reusing elementStyle.
-	var s strings.Builder
-	fmt.Fprintf(&s, "position:absolute;left:%dpx;top:%dpx;width:%dpx;height:%dpx;z-index:%d;",
-		el.Position.X, el.Position.Y, el.Size.W, el.Size.H, el.Z)
+func renderContainer(b io.Writer, d model.Deck, de decodedElement, c model.ContainerContent) {
+	el := de.el
+	// Inline style fragments instead of writeElementStyle to avoid flex/text-align
+	// inheritance leaking into child text.
+	_, _ = io.WriteString(b, `<div class="el el-container"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="position:absolute;left:`)
+	writeInt(b, el.Position.X)
+	_, _ = io.WriteString(b, `px;top:`)
+	writeInt(b, el.Position.Y)
+	_, _ = io.WriteString(b, `px;width:`)
+	writeInt(b, el.Size.W)
+	_, _ = io.WriteString(b, `px;height:`)
+	writeInt(b, el.Size.H)
+	_, _ = io.WriteString(b, `px;z-index:`)
+	writeInt(b, el.Z)
+	_, _ = io.WriteString(b, `;transform:rotate(`)
+	writeInt(b, el.Transform.Rotate)
+	_, _ = io.WriteString(b, `deg) scale(`)
 	sx, sy := el.Transform.Scale.X, el.Transform.Scale.Y
 	if sx == 0 {
 		sx = 1
@@ -895,58 +1193,68 @@ func renderContainer(b *strings.Builder, d model.Deck, el model.Element, c model
 	if sy == 0 {
 		sy = 1
 	}
-	fmt.Fprintf(&s, "transform:rotate(%ddeg) scale(%g,%g) skew(%ddeg,%ddeg);transform-origin:center center;",
-		el.Transform.Rotate, sx, sy, el.Transform.Skew.X, el.Transform.Skew.Y)
+	writeFloat(b, sx)
+	_, _ = io.WriteString(b, `,`)
+	writeFloat(b, sy)
+	_, _ = io.WriteString(b, `) skew(`)
+	writeInt(b, el.Transform.Skew.X)
+	_, _ = io.WriteString(b, `deg,`)
+	writeInt(b, el.Transform.Skew.Y)
+	_, _ = io.WriteString(b, `deg);transform-origin:center center;`)
 	if el.Opacity != nil {
-		fmt.Fprintf(&s, "opacity:%g;", *el.Opacity)
+		_, _ = io.WriteString(b, `opacity:`)
+		writeFloat(b, *el.Opacity)
+		_, _ = io.WriteString(b, `;`)
 	}
 	clip := true
 	if c.ClipOverflow != nil {
 		clip = *c.ClipOverflow
 	}
 	if clip {
-		s.WriteString("overflow:hidden;")
+		_, _ = io.WriteString(b, `overflow:hidden;`)
 	}
 	if c.Shape == "ellipse" {
-		s.WriteString("border-radius:50%;")
+		_, _ = io.WriteString(b, `border-radius:50%;`)
 	}
 	if c.Background != nil {
 		if c.Background.Color != "" {
-			fmt.Fprintf(&s, "background-color:%s;", html.EscapeString(c.Background.Color))
+			_, _ = io.WriteString(b, `background-color:`)
+			writeEsc(b, c.Background.Color)
+			_, _ = io.WriteString(b, `;`)
 		}
 		if c.Background.Image != "" {
-			fmt.Fprintf(&s, "background-image:url('%s');background-size:cover;background-position:center;",
-				html.EscapeString(assetURL(c.Background.Image)))
+			_, _ = io.WriteString(b, `background-image:url('`)
+			writeEsc(b, assetURL(c.Background.Image))
+			_, _ = io.WriteString(b, `');background-size:cover;background-position:center;`)
 		}
 	}
 	if css := sanitizeCustomCSS(el.CustomCSS); css != "" {
-		s.WriteString(css)
+		_, _ = io.WriteString(b, css)
 	}
-	fmt.Fprintf(b, `<div class="el el-container"%s style="%s">`, animAttrs(el), s.String())
-	for _, child := range c.Children {
-		if child.Type == "container" {
-			// Defensive: should be blocked at write time; skip silently.
-			continue
-		}
+	_, _ = io.WriteString(b, `">`)
+	// Children pre-decoded by prepareElement; nested containers filtered there.
+	for _, child := range de.children {
 		renderElement(b, d, child)
 	}
-	b.WriteString(`</div>`)
+	io.WriteString(b, `</div>`)
 }
 
 // renderChart emits a placeholder div carrying the chart's content JSON in a
 // data attribute. ui/chart.js (loaded by editor / viewer / print) finds these
 // on load and replaces innerHTML with rendered SVG. The Go side never
 // produces SVG so there's only one chart implementation.
-func renderChart(b *strings.Builder, el model.Element, style string) {
+func renderChart(b io.Writer, el model.Element) {
 	raw := el.Content
 	if len(raw) == 0 {
 		raw = []byte(`{"type":"bar","series":[]}`)
 	}
-	fmt.Fprintf(b,
-		`<div class="el el-chart"%s data-chart="%s" style="%s">`+
-			`<div class="el-chart-render" style="width:100%%;height:100%%;display:block;overflow:hidden;pointer-events:none;"></div>`+
-			`</div>`,
-		animAttrs(el), html.EscapeString(string(raw)), style)
+	_, _ = io.WriteString(b, `<div class="el el-chart"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` data-chart="`)
+	writeEsc(b, string(raw))
+	_, _ = io.WriteString(b, `" style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `"><div class="el-chart-render" style="width:100%;height:100%;display:block;overflow:hidden;pointer-events:none;"></div></div>`)
 }
 
 // renderIframe writes the new external-URL frame. The three RenderAs
@@ -954,49 +1262,69 @@ func renderChart(b *strings.Builder, el model.Element, style string) {
 // attributes apply, so we pick the right shape here. Empty URL emits a
 // placeholder div so the editor still shows a visible block while the
 // author is mid-edit.
-func renderIframe(b *strings.Builder, el model.Element, style string, c model.IframeContent) {
-	fmt.Fprintf(b, `<div class="el el-iframe"%s style="%sposition:relative;">`, animAttrs(el), style)
+func renderIframe(b io.Writer, el model.Element, c model.IframeContent) {
+	_, _ = io.WriteString(b, `<div class="el el-iframe"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `position:relative;">`)
 	if strings.TrimSpace(c.URL) == "" {
-		b.WriteString(`<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#888;background:#1a1a1a;font:14px system-ui;">No URL set</div></div>`)
+		_, _ = io.WriteString(b, `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#888;background:#1a1a1a;font:14px system-ui;">No URL set</div></div>`)
 		return
 	}
-	innerStyle := `width:100%;height:100%;border:0;`
+	const innerStyle = `width:100%;height:100%;border:0;`
 	switch strings.ToLower(strings.TrimSpace(c.RenderAs)) {
 	case "object":
-		// <object> emits fallback content inside the tag when the URL
-		// fails to load. We use a thin error label.
-		fmt.Fprintf(b, `<object data="%s"`, html.EscapeString(c.URL))
+		// <object> shows inner fallback on load failure.
+		_, _ = io.WriteString(b, `<object data="`)
+		writeEsc(b, c.URL)
+		_, _ = io.WriteString(b, `"`)
 		if t := strings.TrimSpace(c.Type); t != "" {
-			fmt.Fprintf(b, ` type="%s"`, html.EscapeString(t))
+			_, _ = io.WriteString(b, ` type="`)
+			writeEsc(b, t)
+			_, _ = io.WriteString(b, `"`)
 		}
-		fmt.Fprintf(b, ` style="%s">`, innerStyle)
-		fmt.Fprintf(b, `<div style="padding:12px;color:#aaa;">Could not display <a href="%s" style="color:#7ab;">this content</a></div>`,
-			html.EscapeString(c.URL))
-		b.WriteString(`</object>`)
+		_, _ = io.WriteString(b, ` style="`)
+		_, _ = io.WriteString(b, innerStyle)
+		_, _ = io.WriteString(b, `"><div style="padding:12px;color:#aaa;">Could not display <a href="`)
+		writeEsc(b, c.URL)
+		_, _ = io.WriteString(b, `" style="color:#7ab;">this content</a></div></object>`)
 	case "embed":
-		fmt.Fprintf(b, `<embed src="%s"`, html.EscapeString(c.URL))
+		_, _ = io.WriteString(b, `<embed src="`)
+		writeEsc(b, c.URL)
+		_, _ = io.WriteString(b, `"`)
 		if t := strings.TrimSpace(c.Type); t != "" {
-			fmt.Fprintf(b, ` type="%s"`, html.EscapeString(t))
+			_, _ = io.WriteString(b, ` type="`)
+			writeEsc(b, t)
+			_, _ = io.WriteString(b, `"`)
 		}
-		fmt.Fprintf(b, ` style="%s">`, innerStyle)
+		_, _ = io.WriteString(b, ` style="`)
+		_, _ = io.WriteString(b, innerStyle)
+		_, _ = io.WriteString(b, `">`)
 	default:
-		// iframe — most flexible, supports sandbox + allowfullscreen +
-		// referrerpolicy. Sandbox is intentionally not emitted by
-		// default; an empty value disables sandboxing and lets common
-		// embeds (YouTube, Google Docs) work without per-author fuss.
-		fmt.Fprintf(b, `<iframe src="%s"`, html.EscapeString(c.URL))
+		// iframe: sandbox not emitted by default so common embeds (YouTube,
+		// Google Docs) just work.
+		_, _ = io.WriteString(b, `<iframe src="`)
+		writeEsc(b, c.URL)
+		_, _ = io.WriteString(b, `"`)
 		if sb := strings.TrimSpace(c.Sandbox); sb != "" {
-			fmt.Fprintf(b, ` sandbox="%s"`, html.EscapeString(sb))
+			_, _ = io.WriteString(b, ` sandbox="`)
+			writeEsc(b, sb)
+			_, _ = io.WriteString(b, `"`)
 		}
 		if c.AllowFullscreen {
-			b.WriteString(` allowfullscreen`)
+			_, _ = io.WriteString(b, ` allowfullscreen`)
 		}
 		if rp := strings.TrimSpace(c.ReferrerPolicy); rp != "" {
-			fmt.Fprintf(b, ` referrerpolicy="%s"`, html.EscapeString(rp))
+			_, _ = io.WriteString(b, ` referrerpolicy="`)
+			writeEsc(b, rp)
+			_, _ = io.WriteString(b, `"`)
 		}
-		fmt.Fprintf(b, ` style="%s"></iframe>`, innerStyle)
+		_, _ = io.WriteString(b, ` style="`)
+		_, _ = io.WriteString(b, innerStyle)
+		_, _ = io.WriteString(b, `"></iframe>`)
 	}
-	b.WriteString(`</div>`)
+	_, _ = io.WriteString(b, `</div>`)
 }
 
 // renderMath emits a placeholder div the client populates with KaTeX.
@@ -1011,55 +1339,70 @@ func renderIframe(b *strings.Builder, el model.Element, style string, c model.If
 // the math sits where the author placed it. FontSize / Color / Background
 // from MathContent cascade through CSS — KaTeX's own glyphs pick up
 // font-size and color from their container.
-func renderMath(b *strings.Builder, d model.Deck, el model.Element, style string, c model.MathContent) {
-	disp := "0"
+func renderMath(b io.Writer, d model.Deck, el model.Element, c model.MathContent) {
+	_, _ = io.WriteString(b, `<div class="el el-math"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` data-display-mode="`)
 	if c.DisplayMode {
-		disp = "1"
+		_, _ = io.WriteString(b, `1`)
+	} else {
+		_, _ = io.WriteString(b, `0`)
 	}
-	// Cascade matches text: element-local > deck theme > built-in 64px.
-	// KaTeX inherits font-size from this wrapper, so a single declaration
-	// sizes the whole equation including big operators / fractions.
-	fs := model.ThemeFontSize(d, c.FontSize)
-	extra := strings.Builder{}
-	fmt.Fprintf(&extra, "font-size:%s;", html.EscapeString(fs))
+	_, _ = io.WriteString(b, `" style="`)
+	writeElementStyle(b, el)
+	// KaTeX inherits font-size; single declaration sizes whole equation.
+	_, _ = io.WriteString(b, `font-size:`)
+	writeEsc(b, model.ThemeFontSize(d, c.FontSize))
+	_, _ = io.WriteString(b, `;`)
 	if c.Color != "" {
-		fmt.Fprintf(&extra, "color:%s;", html.EscapeString(c.Color))
+		_, _ = io.WriteString(b, `color:`)
+		writeEsc(b, c.Color)
+		_, _ = io.WriteString(b, `;`)
 	}
 	if c.Background != "" {
-		fmt.Fprintf(&extra, "background:%s;", html.EscapeString(c.Background))
+		_, _ = io.WriteString(b, `background:`)
+		writeEsc(b, c.Background)
+		_, _ = io.WriteString(b, `;`)
 	}
-	fmt.Fprintf(b,
-		`<div class="el el-math"%s data-display-mode="%s" style="%s%sjustify-content:%s;">`+
-			`<div class="el-math-source" style="display:none">%s</div>`+
-			`<div class="el-math-render" style="width:100%%;overflow:hidden;"></div>`+
-			`</div>`,
-		animAttrs(el), disp, style, extra.String(), vJustify(el.Align.V),
-		html.EscapeString(c.LaTeX))
+	_, _ = io.WriteString(b, `justify-content:`)
+	_, _ = io.WriteString(b, vJustify(el.Align.V))
+	_, _ = io.WriteString(b, `;"><div class="el-math-source" style="display:none">`)
+	writeEsc(b, c.LaTeX)
+	_, _ = io.WriteString(b, `</div><div class="el-math-render" style="width:100%;overflow:hidden;"></div></div>`)
 }
 
-func renderEmbed(b *strings.Builder, el model.Element, style string, c model.EmbedContent) {
-	fmt.Fprintf(b, `<div class="el el-embed"%s style="%s"><iframe sandbox srcdoc="%s" style="width:100%%;height:100%%;border:0;"></iframe></div>`,
-		animAttrs(el), style, html.EscapeString(c.HTML))
+func renderEmbed(b io.Writer, el model.Element, c model.EmbedContent) {
+	_, _ = io.WriteString(b, `<div class="el el-embed"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `"><iframe sandbox srcdoc="`)
+	writeEsc(b, c.HTML)
+	_, _ = io.WriteString(b, `" style="width:100%;height:100%;border:0;"></iframe></div>`)
 }
 
-func renderMermaid(b *strings.Builder, el model.Element, style string, c model.MermaidContent) {
-	bg := ""
-	if c.Background != "" {
-		bg = "background:" + html.EscapeString(c.Background) + ";"
-	}
+func renderMermaid(b io.Writer, el model.Element, c model.MermaidContent) {
 	theme := c.Theme
 	if theme == "" {
 		theme = "default"
 	}
-	fmt.Fprintf(b,
-		`<div class="el el-mermaid"%s data-mermaid-theme="%s" style="%s%s">`+
-			`<div class="el-mermaid-source" style="display:none">%s</div>`+
-			`<div class="el-mermaid-render" style="width:100%%;height:100%%;display:flex;align-items:center;justify-content:center;overflow:hidden;"></div>`+
-			`</div>`,
-		animAttrs(el), html.EscapeString(theme), style, bg, html.EscapeString(c.Source))
+	_, _ = io.WriteString(b, `<div class="el el-mermaid"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` data-mermaid-theme="`)
+	writeEsc(b, theme)
+	_, _ = io.WriteString(b, `" style="`)
+	writeElementStyle(b, el)
+	if c.Background != "" {
+		_, _ = io.WriteString(b, `background:`)
+		writeEsc(b, c.Background)
+		_, _ = io.WriteString(b, `;`)
+	}
+	_, _ = io.WriteString(b, `"><div class="el-mermaid-source" style="display:none">`)
+	writeEsc(b, c.Source)
+	_, _ = io.WriteString(b, `</div><div class="el-mermaid-render" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;"></div></div>`)
 }
 
-func renderQRCode(b *strings.Builder, el model.Element, style string, c model.QRCodeContent) {
+func renderQRCode(b io.Writer, el model.Element, c model.QRCodeContent) {
 	ec := c.ErrorCorrection
 	switch ec {
 	case "L", "M", "Q", "H":
@@ -1072,53 +1415,65 @@ func renderQRCode(b *strings.Builder, el model.Element, style string, c model.QR
 	if margin < 0 {
 		margin = 0
 	}
-	fmt.Fprintf(b,
-		`<div class="el el-qrcode"%s data-text="%s" data-ec="%s" data-bg="%s" data-fg="%s" data-margin="%d" `+
-			`style="%sbackground:%s;">`+
-			`<div class="el-qrcode-render" style="width:100%%;height:100%%;display:flex;align-items:center;justify-content:center;overflow:hidden;"></div>`+
-			`</div>`,
-		animAttrs(el), html.EscapeString(c.Text), ec, html.EscapeString(bg), html.EscapeString(fg), margin,
-		style, html.EscapeString(bg))
+	_, _ = io.WriteString(b, `<div class="el el-qrcode"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` data-text="`)
+	writeEsc(b, c.Text)
+	_, _ = io.WriteString(b, `" data-ec="`)
+	_, _ = io.WriteString(b, ec)
+	_, _ = io.WriteString(b, `" data-bg="`)
+	writeEsc(b, bg)
+	_, _ = io.WriteString(b, `" data-fg="`)
+	writeEsc(b, fg)
+	_, _ = io.WriteString(b, `" data-margin="`)
+	writeInt(b, margin)
+	_, _ = io.WriteString(b, `" style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `background:`)
+	writeEsc(b, bg)
+	_, _ = io.WriteString(b, `;"><div class="el-qrcode-render" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;"></div></div>`)
 }
 
-func renderURL(b *strings.Builder, d model.Deck, el model.Element, style string, c model.URLContent) {
-	inner := strings.Builder{}
-	fs := model.ThemeFontSize(d, c.FontSize)
-	fmt.Fprintf(&inner, "font-size:%s;", html.EscapeString(fs))
+func renderURL(b io.Writer, d model.Deck, el model.Element, c model.URLContent) {
+	_, _ = io.WriteString(b, `<div class="el el-url"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `justify-content:`)
+	_, _ = io.WriteString(b, vJustify(el.Align.V))
+	_, _ = io.WriteString(b, `;"><a href="`)
+	writeEsc(b, c.URL)
+	_, _ = io.WriteString(b, `" target="_blank" rel="noopener noreferrer" class="el-text-inner" style="font-size:`)
+	writeEsc(b, model.ThemeFontSize(d, c.FontSize))
+	_, _ = io.WriteString(b, `;`)
 	if c.Color != "" {
-		fmt.Fprintf(&inner, "color:%s;", html.EscapeString(c.Color))
+		_, _ = io.WriteString(b, `color:`)
+		writeEsc(b, c.Color)
+		_, _ = io.WriteString(b, `;`)
 	}
 	if c.FontFamily != "" {
-		fmt.Fprintf(&inner, "font-family:%s;", html.EscapeString(c.FontFamily))
+		_, _ = io.WriteString(b, `font-family:`)
+		writeEsc(b, c.FontFamily)
+		_, _ = io.WriteString(b, `;`)
 	}
 	if c.Bold {
-		inner.WriteString("font-weight:700;")
+		_, _ = io.WriteString(b, `font-weight:700;`)
 	}
 	if c.Italic {
-		inner.WriteString("font-style:italic;")
+		_, _ = io.WriteString(b, `font-style:italic;`)
 	}
-	inner.WriteString("text-decoration:underline;")
-	fmt.Fprintf(b, `<div class="el el-url"%s style="%sjustify-content:%s;">`,
-		animAttrs(el), style, vJustify(el.Align.V))
-	fmt.Fprintf(b, `<a href="%s" target="_blank" rel="noopener noreferrer" class="el-text-inner" style="%s">%s</a>`,
-		html.EscapeString(c.URL), inner.String(), renderInlineMarkdown(c.Text))
-	b.WriteString(`</div>`)
+	_, _ = io.WriteString(b, `text-decoration:underline;">`)
+	_, _ = io.WriteString(b, renderInlineMarkdown(c.Text))
+	_, _ = io.WriteString(b, `</a></div>`)
 }
 
-func renderTerminal(b *strings.Builder, d model.Deck, el model.Element, style string, c model.TerminalContent) {
+func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.TerminalContent) {
 	bg := orDef(c.Background, "#1e1e1e")
 	color := orDef(c.Color, "#f0f0f0")
 	font := orDef(c.FontFamily, "ui-monospace, SFMono-Regular, Menlo, monospace")
 	fontSize := orDef(c.FontSize, orDef(d.Theme.FontSize, model.DefaultThemeFontSize))
 	prompt := orDef(c.Prompt, "$ ")
 
-	autoAttr := ""
-	if c.AutoRun {
-		autoAttr = ` data-autorun="1"`
-	}
-	if c.ShowExitCode {
-		autoAttr += ` data-show-exit="1"`
-	}
 	runH := c.RunButtonH
 	switch runH {
 	case "left", "center", "right":
@@ -1126,32 +1481,52 @@ func renderTerminal(b *strings.Builder, d model.Deck, el model.Element, style st
 		runH = "right"
 	}
 
-	fmt.Fprintf(b, `<div class="el el-terminal"%s style="%sposition:relative;">`, animAttrs(el), style)
-	fmt.Fprintf(b,
-		`<div class="el-terminal-box" data-el-id="%s" data-cmd="%s" data-cwd="%s" data-run-h="%s" `+
-			`data-run-font-family="%s" data-run-font-size="%s" `+
-			`data-use-code-id="%s" data-target-file="%s" `+
-			`data-command-from-code-id="%s"%s `+
-			`style="width:100%%;height:100%%;box-sizing:border-box;padding:16px;`+
-			`background:%s;color:%s;font-family:%s;font-size:%s;`+
-			`overflow:auto;white-space:pre-wrap;word-break:break-all;position:relative;">`,
-		html.EscapeString(el.ID),
-		html.EscapeString(c.Command), html.EscapeString(c.Cwd), runH,
-		html.EscapeString(c.RunFontFamily), html.EscapeString(c.RunFontSize),
-		html.EscapeString(c.UseCodeID), html.EscapeString(c.TargetFile),
-		html.EscapeString(c.CommandFromCodeID), autoAttr,
-		html.EscapeString(bg), html.EscapeString(color),
-		html.EscapeString(font), html.EscapeString(fontSize))
-	// When the command is sourced from a code element, the linked code element
-	// is the source of truth and visually shows the command — suppress the
-	// duplicate prompt line here regardless of HideCommand.
-	if !c.HideCommand && c.CommandFromCodeID == "" {
-		fmt.Fprintf(b,
-			`<div class="el-terminal-prompt" style="opacity:.85;">%s%s</div>`,
-			html.EscapeString(prompt), html.EscapeString(c.Command))
+	_, _ = io.WriteString(b, `<div class="el el-terminal"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `position:relative;"><div class="el-terminal-box" data-el-id="`)
+	writeEsc(b, el.ID)
+	_, _ = io.WriteString(b, `" data-cmd="`)
+	writeEsc(b, c.Command)
+	_, _ = io.WriteString(b, `" data-cwd="`)
+	writeEsc(b, c.Cwd)
+	_, _ = io.WriteString(b, `" data-run-h="`)
+	_, _ = io.WriteString(b, runH)
+	_, _ = io.WriteString(b, `" data-run-font-family="`)
+	writeEsc(b, c.RunFontFamily)
+	_, _ = io.WriteString(b, `" data-run-font-size="`)
+	writeEsc(b, c.RunFontSize)
+	_, _ = io.WriteString(b, `" data-use-code-id="`)
+	writeEsc(b, c.UseCodeID)
+	_, _ = io.WriteString(b, `" data-target-file="`)
+	writeEsc(b, c.TargetFile)
+	_, _ = io.WriteString(b, `" data-command-from-code-id="`)
+	writeEsc(b, c.CommandFromCodeID)
+	_, _ = io.WriteString(b, `"`)
+	if c.AutoRun {
+		_, _ = io.WriteString(b, ` data-autorun="1"`)
 	}
-	b.WriteString(`<div class="el-terminal-out"></div>`)
-	b.WriteString(`</div></div>`)
+	if c.ShowExitCode {
+		_, _ = io.WriteString(b, ` data-show-exit="1"`)
+	}
+	_, _ = io.WriteString(b, ` style="width:100%;height:100%;box-sizing:border-box;padding:16px;background:`)
+	writeEsc(b, bg)
+	_, _ = io.WriteString(b, `;color:`)
+	writeEsc(b, color)
+	_, _ = io.WriteString(b, `;font-family:`)
+	writeEsc(b, font)
+	_, _ = io.WriteString(b, `;font-size:`)
+	writeEsc(b, fontSize)
+	_, _ = io.WriteString(b, `;overflow:auto;white-space:pre-wrap;word-break:break-all;position:relative;">`)
+	// Suppress duplicate prompt when command is sourced from linked code element.
+	if !c.HideCommand && c.CommandFromCodeID == "" {
+		_, _ = io.WriteString(b, `<div class="el-terminal-prompt" style="opacity:.85;">`)
+		writeEsc(b, prompt)
+		writeEsc(b, c.Command)
+		_, _ = io.WriteString(b, `</div>`)
+	}
+	_, _ = io.WriteString(b, `<div class="el-terminal-out"></div></div></div>`)
 }
 
 func orDef(s, def string) string {
@@ -1166,6 +1541,38 @@ func orInt(n, def int) int {
 		return def
 	}
 	return n
+}
+
+// sliceLineWindow returns lines [start, start+count) of buf, joined with `\n`,
+// without allocating an intermediate []string. count==0 means "everything from
+// start to EOF". start is 0-indexed and clamped to >= 0; if it lands past the
+// last line the result is "". Output matches strings.Join(strings.Split(buf,
+// "\n")[start:end], "\n") with end = min(start+count, len(lines)) when count > 0.
+func sliceLineWindow(buf []byte, start, count int) string {
+	if start < 0 {
+		start = 0
+	}
+	i := 0
+	for n := 0; n < start; n++ {
+		nl := bytes.IndexByte(buf[i:], '\n')
+		if nl < 0 {
+			return ""
+		}
+		i += nl + 1
+	}
+	if count <= 0 {
+		return string(buf[i:])
+	}
+	j := i
+	for n := 0; n < count; n++ {
+		nl := bytes.IndexByte(buf[j:], '\n')
+		if nl < 0 {
+			return string(buf[i:])
+		}
+		j += nl + 1
+	}
+	// j is past the count-th newline; drop it so trailing line has no separator.
+	return string(buf[i : j-1])
 }
 
 // readDynamicAsset opens the deck's <deckRoot>/assets directory as an os.Root

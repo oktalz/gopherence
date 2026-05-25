@@ -49,7 +49,6 @@ func TestRenderContainer(t *testing.T) {
 	if !strings.Contains(out, `class="el el-container"`) {
 		t.Errorf("missing container element: %s", out)
 	}
-	// Container's own absolute box on the slide
 	if !strings.Contains(out, `left:100px;top:200px;width:800px;height:400px`) {
 		t.Errorf("container box missing: %s", out)
 	}
@@ -59,8 +58,7 @@ func TestRenderContainer(t *testing.T) {
 	if !strings.Contains(out, "background-color:#eee") {
 		t.Errorf("container background missing: %s", out)
 	}
-	// Child rendered after container open tag, with its own absolute coords
-	// (relative to container via positioned-ancestor CSS).
+	// Child coords resolve relative to container via positioned ancestor.
 	if !strings.Contains(out, `left:20px;top:20px;width:200px;height:80px`) {
 		t.Errorf("child not rendered with relative coords: %s", out)
 	}
@@ -149,7 +147,7 @@ func TestRenderContainerSkipsNested(t *testing.T) {
 		}},
 	}
 	out := Slide(deck, sl)
-	// Outer container present, inner one silently dropped.
+	// Inner container silently dropped.
 	if strings.Count(out, "el-container") != 1 {
 		t.Errorf("nested container should be skipped, got: %s", out)
 	}

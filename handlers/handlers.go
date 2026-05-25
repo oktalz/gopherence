@@ -1,8 +1,11 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -268,12 +271,9 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /presenter", d.pageGate(d.servePresenter))
 	mux.HandleFunc("GET /admin", d.pageGate(d.serveAdmin))
 	mux.HandleFunc("GET /login", d.serveLogin)
-	// /editor is gated via a "page-load" cookie (slides_page_ok) issued by
-	// /api/passcode/verify. The cookie is intentionally not used as a session
-	// — sessions for API calls live in sessionStorage so each tab is
-	// independent — it's only "this browser has knownthe passcode at some
-	// point recently". An attacker who steals the cookie can load the static
-	// HTML shell (which contains no deck data) but can't make any API call.
+	// /editor gated via slides_page_ok cookie. Cookie is NOT a session
+	// (sessions live in sessionStorage per tab); it only proves recent passcode
+	// knowledge. The static shell carries no deck data.
 	mux.HandleFunc("GET /editor", d.pageGate(d.serveEditor))
 
 	mux.HandleFunc("GET /assets/", d.serveAsset)
@@ -289,9 +289,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /api/viewer/status", d.viewerStatus)
 	mux.HandleFunc("POST /api/viewer/login", d.viewerLogin)
 
-	// Read-only endpoints. When the deck has viewer-auth off (the default),
-	// d.viewerAPI is a pass-through so these stay publicly readable. When
-	// the deck opts in, the same wrapper enforces a session.
+	// Read-only endpoints. viewerAPI is a pass-through when viewer-auth is off.
 	mux.HandleFunc("GET /api/deck", d.viewerAPI(d.getDeck))
 	mux.HandleFunc("GET /api/slides", d.viewerAPI(d.listSlides))
 	mux.HandleFunc("GET /api/slide", d.viewerAPI(d.getSlide))
@@ -318,8 +316,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("POST /api/viewer/users", d.auth(d.addViewerUser))
 	mux.HandleFunc("DELETE /api/viewer/users", d.auth(d.deleteViewerUser))
 
-	// Gated endpoints — anything that writes to disk, runs code, or executes
-	// shell commands. Wrapped in d.auth which checks Authorization: Bearer.
+	// Gated endpoints: anything that writes, runs code, or executes shell.
 	mux.HandleFunc("PUT /api/deck", d.auth(d.putDeck))
 	mux.HandleFunc("POST /api/deck/canvas", d.auth(d.rescaleCanvas))
 	mux.HandleFunc("POST /api/slide", d.auth(d.createSlide))
@@ -387,10 +384,7 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 			h.ServeHTTP(w, r)
 			return
 		}
-		// Bearer-header only. We deliberately don't fall back to a cookie
-		// because cookies are origin-wide — a second tab logging in would
-		// clobber the first tab's session. sessionStorage on the client +
-		// Authorization header on the wire keeps each tab independent.
+		// Bearer-only: cookies are origin-wide and would clobber per-tab sessions.
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if token == "" {
 			http.Error(w, "missing or invalid token", http.StatusUnauthorized)
@@ -400,11 +394,7 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 		d.authMu.RLock()
 		entry, ok := d.tokens[token]
 		d.authMu.RUnlock()
-		// A session is also "stale" if it predates CSRF wiring (entry.csrf
-		// empty). Forcing it through the same expired-token path means the
-		// browser drops it, the user re-logs in, and the new session has a
-		// CSRF token attached. Otherwise the user would be stuck with 403
-		// on every mutating request until they manually cleared cookies.
+		// Empty csrf = pre-CSRF session; force re-login so a token gets attached.
 		stale := !ok || time.Now().After(entry.expires) || entry.csrf == ""
 		if stale {
 			if ok {
@@ -419,28 +409,14 @@ func (d *deps) auth(h http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "invalid or expired token", http.StatusUnauthorized)
 			return
 		}
-		// Editor-gated endpoint with a viewer-role token: 403, not 401, so
-		// the client doesn't drop the session and retry — they have a valid
-		// session, just for the wrong surface.
+		// 403 (not 401) so the client keeps the valid viewer session.
 		if entry.role == roleViewer {
 			http.Error(w, "editor session required", http.StatusForbidden)
 			return
 		}
-		// CSRF double-submit check for mutating methods. GETs (HTML pages and
-		// read APIs) are exempt — they have no side effects. The token is
-		// bound 1:1 to the bearer session, so leaking the cookie alone is not
-		// enough to forge requests from another origin.
-		//
-		// On mismatch we evict the session and return 401, not 403. Reasoning:
-		// if a request reaches us with a valid bearer but a wrong/missing
-		// CSRF token, the most common cause is that the client and server
-		// got out of sync — e.g. the user logged in twice (or in another
-		// tab) so the cookie now points to a newer session than the bearer
-		// in sessionStorage. 403 leaves the client wedged because authedFetch
-		// only retries on 401. 401 + eviction triggers the re-auth modal,
-		// the user logs in fresh, both sides become consistent, and they
-		// keep working. A real cross-origin CSRF attacker can't satisfy
-		// re-auth either, so this is no weaker than rejecting outright.
+		// CSRF double-submit on mutating methods. On mismatch we evict + 401
+		// (not 403) so authedFetch's re-auth flow triggers and the client
+		// recovers instead of getting wedged.
 		if csrfRequiredFor(r.Method) {
 			supplied := r.Header.Get("X-CSRF-Token")
 			cookieCSRF := ""
@@ -478,9 +454,7 @@ func (d *deps) authAny(h http.HandlerFunc) http.HandlerFunc {
 		}
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if token == "" {
-			// Fall back to ?token= for the few non-fetch entry points (none
-			// today, but the policy mirrors tokenFromRequest so it stays
-			// internally consistent).
+			// ?token= fallback mirrors tokenFromRequest for consistency.
 			token = r.URL.Query().Get("token")
 		}
 		if token == "" {
@@ -640,7 +614,7 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	now := time.Now()
 	if ok, retry := d.verifyRL.allow(ip, now); !ok {
-		// Round up to whole seconds; never send 0 to avoid hot retry loops.
+		// Round up; never send 0 to avoid hot retry loops.
 		secs := int(retry / time.Second)
 		if retry%time.Second != 0 || secs == 0 {
 			secs++
@@ -668,8 +642,7 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(p.Hash), []byte(req.Passcode)); err != nil {
-		// Constant-ish delay so timing differences between "no such user" and
-		// "bad password" stay tiny. Bcrypt's own runtime dominates anyway.
+		// Mask timing differences between failure branches.
 		time.Sleep(150 * time.Millisecond)
 		d.verifyRL.recordFailure(ip, time.Now())
 		http.Error(w, "incorrect passcode", http.StatusUnauthorized)
@@ -682,17 +655,11 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("auth: passcode accepted for user=%q (stored=%q)", username, p.Username)
 	tok, csrf := d.issueToken(username)
-	// Page-gate cookie so the browser can later load /editor without an API
-	// call. NOT a session — sessions live in sessionStorage on the client and
-	// in d.tokens here, keyed by the bearer above. The cookie just proves
-	// "this browser knows the passcode".
+	// Page-gate marker so /editor loads without an API call. Not a session.
 	d.issuePageGate(w)
-	// Drop the viewer page-gate cookie too — an authenticated editor is by
-	// definition trusted enough to view the deck, so make /view, /print, /
-	// reachable from the same tab without forcing a second login.
+	// Editor is trusted to view; skip a second login for /view, /print, /.
 	d.issueViewerPageGate(w)
-	// Evict any leftover legacy cookies (slides_token / slides_csrf) from
-	// older versions where the session itself was stored in cookies.
+	// Evict leftover legacy cookies from cookie-based sessions.
 	setAuthCookies(w, tok, csrf)
 	writeJSON(w, map[string]string{"token": tok, "csrf": csrf, "username": username, "role": roleEditor})
 }
@@ -744,8 +711,7 @@ func (d *deps) identityFromRequest(r *http.Request) (string, string, bool) {
 	}
 	role := entry.role
 	if role == "" {
-		// Pre-role-field tokens (from before this change took effect): treat
-		// as editor — that was the only kind that existed.
+		// Pre-role-field tokens: treat as editor (the only kind back then).
 		role = roleEditor
 	}
 	return entry.username, role, true
@@ -848,9 +814,7 @@ func (d *deps) serveViewer(w http.ResponseWriter, _ *http.Request) {
 
 func (d *deps) servePresenter(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	// Match the static-asset cache policy: validate every load. The
-	// presenter is iterated frequently and silent caching here costs more
-	// than it saves.
+	// Validate every load — the presenter is iterated frequently.
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(ui.Presenter)
 }
@@ -862,27 +826,22 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Strategy: do NOT pre-pick a paper size. Modern Chrome ignores `@page size`
-	// when a real printer is selected and uses the printer's currently-chosen
-	// paper. So instead emit `@page { size: auto; margin: 0 }` and let CSS
-	// viewport units (1vw / 1vh of the actual page) drive the canvas scale.
-	// This way the slide always fills exactly one printer sheet, whatever its
-	// physical size or orientation.
+	// Chrome ignores `@page size` when a printer is selected, so we emit
+	// `@page { size: auto }` and let CSS viewport units scale the canvas to
+	// fill whatever sheet the printer chose.
 
 	fit := strings.ToLower(r.URL.Query().Get("fit"))
 	if fit != "contain" && fit != "cover" {
-		fit = "contain" // safe default: never crop
+		fit = "contain" // never crop
 	}
 
-	// preserveAspectRatio chooses fit. xMidYMid meet = contain (centered,
-	// letterboxed). xMidYMid slice = cover (centered, may crop).
+	// xMidYMid meet = contain (letterbox); slice = cover (may crop).
 	preserve := "xMidYMid meet"
 	if fit == "cover" {
 		preserve = "xMidYMid slice"
 	}
 	cw, ch := deck.Canvas.Width, deck.Canvas.Height
 
-	var body strings.Builder
 	visibleSlides := make([]model.Slide, 0, len(deck.Slides))
 	for _, id := range deck.Slides {
 		sl, err := d.st.ReadSlide(id)
@@ -896,6 +855,24 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		visibleSlides = append(visibleSlides, sl)
 	}
 	total := len(visibleSlides)
+
+	// ETag covers every input that changes the rendered HTML: fit, deck
+	// version, and each visible slide's (id, version). Truncated to 64 bits.
+	h := sha256.New()
+	_, _ = io.WriteString(h, fit)
+	_ = binary.Write(h, binary.LittleEndian, deck.Version)
+	var verBuf [8]byte
+	for _, sl := range visibleSlides {
+		_, _ = io.WriteString(h, sl.ID)
+		binary.LittleEndian.PutUint64(verBuf[:], uint64(sl.Version))
+		_, _ = h.Write(verBuf[:])
+	}
+	sum := h.Sum(nil)
+	if writeETagIfMatch(w, r, "print-"+hex.EncodeToString(sum[:8])) {
+		return
+	}
+
+	var body strings.Builder
 	for i, sl := range visibleSlides {
 		body.WriteString(`<section class="page">`)
 		fmt.Fprintf(&body,
@@ -904,7 +881,7 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 			cw, ch, preserve)
 		fmt.Fprintf(&body, `<foreignObject x="0" y="0" width="%d" height="%d">`, cw, ch)
 		body.WriteString(`<div xmlns="http://www.w3.org/1999/xhtml" style="width:100%;height:100%;">`)
-		body.WriteString(render.SlideForPrint(deck, sl))
+		render.WriteSlideForPrint(&body, deck, sl)
 		body.WriteString(`</div>`)
 		body.WriteString(`</foreignObject></svg>`)
 		if deck.ShowSlideNumbers {
@@ -913,40 +890,52 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		body.WriteString(`</section>`)
 	}
 
-	page := strings.ReplaceAll(string(ui.Print), "<!--SLIDES-->", body.String())
 	title := strings.TrimSpace(deck.Title)
 	if title == "" {
 		title = "slides"
 	}
-	page = strings.ReplaceAll(page, "<!--TITLE-->", htmlEscape(title))
-	page = strings.ReplaceAll(page, "<!--CW-->", fmt.Sprintf("%d", deck.Canvas.Width))
-	page = strings.ReplaceAll(page, "<!--CH-->", fmt.Sprintf("%d", deck.Canvas.Height))
-
 	prismTheme := deck.Theme.CodeTheme
 	if prismTheme == "" {
-		// Match the editor and viewer default — light Prism theme.
+		// Default matches editor and viewer.
 		prismTheme = "prism"
 	}
-	page = strings.ReplaceAll(page, "<!--PRISM_THEME-->", htmlEscape(prismTheme))
-	page = strings.ReplaceAll(page, "<!--FIT-->", fit)
 	outsideColor := strings.TrimSpace(deck.Theme.OutsideColor)
 	if outsideColor == "" {
 		outsideColor = "#555"
 	}
-	page = strings.ReplaceAll(page, "<!--OUTSIDE_COLOR-->", htmlEscape(outsideColor))
-	// Outside custom CSS is rendered into the body's style="" attribute,
-	// so we sanitize the same way render.sanitizeCustomCSS does (strip the
-	// attribute-escape chars and guarantee a trailing `;`) before escaping.
+	// Sanitize for use as an attribute value (mirrors render.sanitizeCustomCSS).
 	outsideCSS := strings.TrimSpace(deck.Theme.OutsideCustomCSS)
 	if outsideCSS != "" {
-		outsideCSS = strings.NewReplacer(`"`, "", `<`, "", `>`, "").Replace(outsideCSS)
+		outsideCSS = customCSSReplacer.Replace(outsideCSS)
 		if !strings.HasSuffix(outsideCSS, ";") {
 			outsideCSS += ";"
 		}
 	}
-	page = strings.ReplaceAll(page, "<!--OUTSIDE_CUSTOM_CSS-->", htmlEscape(outsideCSS))
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, page)
+	writePrintTemplate(w, ui.Print, func(key string, w io.Writer) bool {
+		switch key {
+		case "SLIDES":
+			_, _ = io.WriteString(w, body.String())
+		case "TITLE":
+			_, _ = io.WriteString(w, htmlEscape(title))
+		case "CW":
+			_, _ = io.WriteString(w, strconv.Itoa(deck.Canvas.Width))
+		case "CH":
+			_, _ = io.WriteString(w, strconv.Itoa(deck.Canvas.Height))
+		case "PRISM_THEME":
+			_, _ = io.WriteString(w, htmlEscape(prismTheme))
+		case "FIT":
+			_, _ = io.WriteString(w, fit)
+		case "OUTSIDE_COLOR":
+			_, _ = io.WriteString(w, htmlEscape(outsideColor))
+		case "OUTSIDE_CUSTOM_CSS":
+			_, _ = io.WriteString(w, htmlEscape(outsideCSS))
+		default:
+			return false
+		}
+		return true
+	})
 }
 
 // serveFavicon serves /favicon.{svg,ico,png}. It first looks for a deck-provided
@@ -973,10 +962,8 @@ func (d *deps) serveAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// http.ServeFileFS through assetsRoot.FS() is what enforces the boundary —
-	// the os.Root rejects any path that walks outside <deck>/assets via "..",
-	// absolute paths, or symlink targets pointing outside the root. The
-	// previous strings.Contains("..") check let symlinked escapes through.
+	// assetsRoot.FS() enforces the boundary: kernel rejects "..", absolute
+	// paths, and symlinks escaping the root.
 	http.ServeFileFS(w, r, d.st.AssetsRoot().FS(), rel)
 }
 
@@ -994,7 +981,7 @@ func (d *deps) putDeck(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, maxBodyLarge, &deck) {
 		return
 	}
-	expected := parseIfMatch(r) // 0 = no check (legacy clients)
+	expected := parseIfMatch(r) // 0 = skip check (legacy clients)
 	written, report, err := d.st.MergeDeck(deck, expected)
 	if err != nil {
 		httpErr(w, err)
@@ -1080,9 +1067,7 @@ func slideHasAutoplay(sl model.Slide) bool {
 func (d *deps) createSlide(w http.ResponseWriter, r *http.Request) {
 	var sl model.Slide
 	if r.ContentLength > 0 {
-		// Body is optional here (callers often POST empty), so don't surface
-		// decode errors — but still cap the body so a hostile client can't
-		// stream gigabytes "to seed a new slide".
+		// Body is optional; ignore decode errors but still cap the size.
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyLarge)
 		_ = json.NewDecoder(r.Body).Decode(&sl)
 	}
@@ -1130,6 +1115,9 @@ func (d *deps) getSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	if writeETagIfMatch(w, r, fmt.Sprintf("s-%s-v%d", sl.ID, sl.Version)) {
+		return
+	}
 	writeJSON(w, sl)
 }
 
@@ -1140,12 +1128,10 @@ func (d *deps) putSlide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sl.ID = id
-	expected := parseIfMatch(r) // 0 = no check (legacy clients)
+	expected := parseIfMatch(r) // 0 = skip check (legacy clients)
 	written, report, err := d.st.MergeSlide(sl, expected)
 	if errors.Is(err, store.ErrSlideDeleted) {
-		// Slide was deleted on the server while the client edited it. 410
-		// Gone communicates "your target is gone, decide whether to recreate
-		// it" without us silently re-adding a slide the user expected dead.
+		// 410 lets the client decide whether to recreate; never silently re-add.
 		http.Error(w, "slide deleted concurrently", http.StatusGone)
 		return
 	}
@@ -1194,7 +1180,7 @@ func (d *deps) duplicateSlide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	src.ID = store.NewID()
-	src.Version = 0 // new file; let writeSlideLocked start its version chain at 1
+	src.Version = 0 // let writeSlideLocked start fresh at 1
 	if src.Title != "" {
 		src.Title = src.Title + " (copy)"
 	}
@@ -1272,9 +1258,7 @@ func (d *deps) moveSlide(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) upload(w http.ResponseWriter, r *http.Request) {
-	// Two layers: MaxBytesReader caps the raw body (so streaming-to-disk can't
-	// blow past the limit), ParseMultipartForm caps in-memory buffering. Same
-	// number for both — the hard ceiling is what matters.
+	// MaxBytesReader caps raw body; ParseMultipartForm caps in-memory buffer.
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyUpload)
 	if err := r.ParseMultipartForm(maxBodyUpload); err != nil {
 		var mbe *http.MaxBytesError
@@ -1305,7 +1289,7 @@ func (d *deps) upload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	root := d.st.AssetsRoot()
-	// avoid clobbering: append -1, -2, ... if needed
+	// Append -1, -2, ... if needed to avoid clobbering.
 	name = uniqueRootName(root, name)
 
 	if dir := filepath.Dir(name); dir != "" && dir != "." {
@@ -1338,9 +1322,7 @@ func (d *deps) listAssets(w http.ResponseWriter, _ *http.Request) {
 	}
 	var out []asset
 
-	// Walk through the assets os.Root via its fs.FS view so the walker can
-	// never follow a symlink out of the assets tree (the kernel rejects
-	// escapes at the fs.FS layer).
+	// Walk via os.Root's fs.FS so symlink escapes are kernel-rejected.
 	err := fs.WalkDir(d.st.AssetsRoot().FS(), ".", func(rel string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -1373,7 +1355,7 @@ func (d *deps) listAssets(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
-	// newest first
+	// Newest first.
 	sort.Slice(out, func(i, j int) bool { return out[i].ModTime > out[j].ModTime })
 	writeJSON(w, out)
 }
@@ -1430,9 +1412,7 @@ func (d *deps) renameAsset(w http.ResponseWriter, r *http.Request) {
 
 	updated, err := d.st.RewriteAssetRefs(from, to)
 	if err != nil {
-		// File was renamed but reference rewrite failed — log full detail
-		// server-side, surface a generic message + correlation id so the
-		// user can manually fix or rename back without us leaking paths.
+		// File renamed but ref rewrite failed; surface a correlation id only.
 		httpErrCode(w, err, http.StatusInternalServerError,
 			"renamed but reference rewrite failed")
 		return
@@ -1459,7 +1439,7 @@ func (d *deps) deleteAsset(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
-	// Clear any slide references so dangling links don't render as broken images.
+	// Clear slide refs so dangling links don't render as broken images.
 	updated, err := d.st.RewriteAssetRefs(clean, "")
 	if err != nil {
 		httpErrCode(w, fmt.Errorf("asset=%s: %w", clean, err),
@@ -1485,7 +1465,7 @@ func (d *deps) readFile(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := d.st.AssetsRoot().ReadFile(rel)
 	if err != nil {
-		// Don't echo the underlying error — it leaks the absolute path.
+		// Don't echo the underlying error: leaks the absolute path.
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -1702,9 +1682,7 @@ func resolveAssetPath(rel string) (string, error) {
 	if strings.HasPrefix(clean, "../") || clean == ".." || filepath.IsAbs(clean) {
 		return "", errors.New("invalid path")
 	}
-	// Strip a leading "assets/" so `assets/foo.go` and `foo.go` both resolve
-	// to the same root-relative key. `assets` alone is the root itself —
-	// rejected as not a writable target.
+	// Normalize `assets/foo` and `foo` to the same key; bare `assets` is not writable.
 	clean = strings.TrimPrefix(clean, "assets/")
 	if clean == "" || clean == "assets" {
 		return "", errors.New("invalid path")
@@ -1771,10 +1749,7 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Stash original bytes once per path. Subsequent splices don't overwrite
-	// the snapshot, so restore always returns to the pre-modification state.
-	// Snapshot key is the root-relative path so restore matches splice even
-	// if the client sent `assets/foo.go` once and `foo.go` the next time.
+	// Stash once per path so restore always returns to the pre-modification state.
 	d.snapMu.Lock()
 	if _, stashed := d.snapshots[rel]; !stashed {
 		// nil for missing file is fine — restore will delete the file then.
@@ -1849,7 +1824,7 @@ func (d *deps) restoreCode(w http.ResponseWriter, r *http.Request) {
 	}
 	root := d.st.AssetsRoot()
 	if original == nil {
-		// File didn't exist when first spliced — restore by removing it.
+		// File didn't exist pre-splice — restore by removing it.
 		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 			httpErr(w, err)
 			return
@@ -1895,13 +1870,8 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	// Confine the shell's filesystem view to <deck>/assets via os.Root. The
-	// kernel rejects "..", absolute paths, and symlink escapes for every
-	// open/stat/readdir the interpreter performs through the handlers we
-	// install below. The interpreter still receives an absolute string for
-	// its Dir (mvdan.cc/sh/v3 expects one), but every file operation goes
-	// through assetsRoot so what *that* string points to outside the root is
-	// unreachable.
+	// Confine shell FS to <deck>/assets via os.Root; kernel rejects escapes.
+	// Dir is absolute (sh/v3 requires that) but all file ops go through root.
 	root := d.st.AssetsRoot()
 	workDir := root.Name()
 	if req.Cwd != "" {
@@ -1910,9 +1880,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 			sseWrite(w, flusher, "error", "invalid cwd")
 			return
 		}
-		// Validate the cwd is reachable inside the assets root before we hand
-		// the absolute path to the interpreter. Stat through the root so a
-		// dangling symlink cwd is rejected too.
+		// Stat through the root so dangling-symlink cwds get rejected.
 		if clean != "." {
 			if _, err := root.Stat(clean); err != nil {
 				sseWrite(w, flusher, "error", "invalid cwd")
@@ -1922,10 +1890,8 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Capture every emitted line so we can persist the run and broadcast it
-	// to other connected viewers when the command finishes. We also fan out
-	// each line live on the terminal SSE bus so other tabs see in-progress
-	// output, not just the final reconciliation.
+	// Capture for post-run persistence + live fan-out so other tabs see
+	// in-progress output, not just the final reconciliation.
 	var capMu sync.Mutex
 	captured := make([]TerminalLine, 0, 64)
 	live := req.SlideID != "" && req.ElID != ""
@@ -2036,8 +2002,7 @@ func (d *deps) broadcast(ev TerminalEvent) {
 		select {
 		case ch <- ev:
 		default:
-			// Slow consumer — drop. The next event will give them a chance to
-			// catch up; they can also poll /api/terminal/output on demand.
+			// Drop on slow consumer; they can poll /api/terminal/output.
 		}
 	}
 }
@@ -2091,7 +2056,7 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 		d.subMu.Unlock()
 	}()
 
-	// Initial heartbeat so the client knows the connection is live.
+	// Heartbeat so the client knows the connection is live.
 	fmt.Fprintf(w, ": connected\n\n")
 	flusher.Flush()
 
@@ -2387,12 +2352,19 @@ func (d *deps) renderSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	// `live=1` returns the slide with actions intact (initActions applied as
-	// the base state, data-actions emitted) — used by the viewer so the
-	// runtime can play animations. The default form collapses all actions to
-	// their end state, which is what thumbnails and the print view want.
+	// live=1 keeps actions intact for runtime animations; default collapses
+	// to end-state for thumbnails and print.
+	mode := "print"
 	if r.URL.Query().Get("live") == "1" {
+		mode = "live"
+	}
+	// Deck.Version captures theme changes that affect HTML beyond sl.Version.
+	tag := fmt.Sprintf("s-%s-v%d-d%d-%s", sl.ID, sl.Version, deck.Version, mode)
+	if writeETagIfMatch(w, r, tag) {
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if mode == "live" {
 		_, _ = io.WriteString(w, render.Slide(deck, sl))
 		return
 	}
@@ -2435,7 +2407,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, max int64, out any) bool
 	r.Body = http.MaxBytesReader(w, r.Body, max)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(out); err != nil {
-		// http.MaxBytesReader sets *http.MaxBytesError when the cap is hit.
+		// MaxBytesReader sets *http.MaxBytesError when the cap is hit.
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
@@ -2447,6 +2419,40 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, max int64, out any) bool
 	return true
 }
 
+// writeETagIfMatch sets w's ETag header and short-circuits with 304 Not
+// Modified when the client's If-None-Match header contains the same
+// tag (or "*"). The caller passes the *unquoted* tag value (e.g.
+// "v42-live"); we wrap it in RFC-7232 double quotes here so callers
+// don't need to think about syntax.
+//
+// Returns true if a 304 was written — caller should return immediately.
+// Returns false otherwise — caller proceeds with the full response;
+// the ETag header is set so a subsequent request can hit the 304 path.
+//
+// Caveat for slides with dynamic code elements: the tag is derived
+// from the slide's `Version`, which doesn't change when the referenced
+// on-disk asset is rewritten. A force-reload (Cmd/Ctrl-Shift-R)
+// bypasses If-None-Match and is the documented escape hatch.
+func writeETagIfMatch(w http.ResponseWriter, r *http.Request, tag string) bool {
+	quoted := `"` + tag + `"`
+	w.Header().Set("ETag", quoted)
+	inm := r.Header.Get("If-None-Match")
+	if inm == "" {
+		return false
+	}
+	// If-None-Match: "tag1", W/"tag2", "tag3"  or  *
+	for _, candidate := range strings.Split(inm, ",") {
+		candidate = strings.TrimSpace(candidate)
+		// Accept weak validators: bodies are still bit-identical.
+		candidate = strings.TrimPrefix(candidate, "W/")
+		if candidate == "*" || candidate == quoted {
+			w.WriteHeader(http.StatusNotModified)
+			return true
+		}
+	}
+	return false
+}
+
 // parseIfMatch reads the optional If-Match header as a base-10 version number.
 // 0 means "no header / unparseable" → caller should fall back to an
 // unconditional write so legacy clients without versioning still work.
@@ -2455,8 +2461,7 @@ func parseIfMatch(r *http.Request) int64 {
 	if raw == "" {
 		return 0
 	}
-	// Strip optional surrounding quotes (RFC 7232 ETags are quoted strings; we
-	// accept both bare integers and quoted ones to keep the client trivial).
+	// Accept both bare and quoted ints (RFC 7232 ETag form).
 	raw = strings.Trim(raw, `"`)
 	v, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || v < 0 {
@@ -2494,8 +2499,7 @@ func encodeConflictReport(r store.ConflictReport) string {
 func newErrID() string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		// Fall back to the nanosecond clock — still unique enough for log
-		// correlation; only ever hit on a broken /dev/urandom.
+		// Fall back to ns clock on broken /dev/urandom.
 		return fmt.Sprintf("%08x", time.Now().UnixNano()&0xffffffff)
 	}
 	return hex.EncodeToString(b[:])
@@ -2527,7 +2531,54 @@ func httpErrCode(w http.ResponseWriter, err error, status int, msg string) {
 	http.Error(w, msg+" (id: "+id+")", status)
 }
 
+// Replacers hoisted to package scope so the print path doesn't rebuild
+// them on every render. customCSSReplacer mirrors render.customCSSReplacer
+// (kept local to avoid exporting render internals); htmlEscapeReplacer
+// powers htmlEscape, which the print path calls ~once per template marker.
+var (
+	customCSSReplacer  = strings.NewReplacer(`"`, "", `<`, "", `>`, "")
+	htmlEscapeReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
+)
+
 func htmlEscape(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
-	return r.Replace(s)
+	return htmlEscapeReplacer.Replace(s)
+}
+
+var (
+	markerOpen  = []byte("<!--")
+	markerClose = []byte("-->")
+)
+
+// writePrintTemplate walks tmpl once, streaming the result to w. For each
+// <!--KEY--> marker it calls substitute(key, w); substitute returns true
+// if it handled the marker (and wrote its replacement to w). If false the
+// original comment is written verbatim so real HTML comments in the
+// template survive untouched. Replaces a chain of strings.ReplaceAll
+// calls that each allocated a fresh copy of the full template.
+//
+// The writer-form callback (vs returning a string) lets a marker like
+// SLIDES stream its body directly through w without first materialising
+// it as one giant string.
+func writePrintTemplate(w io.Writer, tmpl []byte, substitute func(key string, w io.Writer) bool) {
+	for {
+		idx := bytes.Index(tmpl, markerOpen)
+		if idx < 0 {
+			_, _ = w.Write(tmpl)
+			return
+		}
+		rest := tmpl[idx+len(markerOpen):]
+		endRel := bytes.Index(rest, markerClose)
+		if endRel < 0 {
+			_, _ = w.Write(tmpl)
+			return
+		}
+		_, _ = w.Write(tmpl[:idx])
+		keyStart := idx + len(markerOpen)
+		keyEnd := keyStart + endRel
+		key := string(tmpl[keyStart:keyEnd])
+		if !substitute(key, w) {
+			_, _ = w.Write(tmpl[idx : keyEnd+len(markerClose)])
+		}
+		tmpl = tmpl[keyEnd+len(markerClose):]
+	}
 }

@@ -36,9 +36,7 @@ func (s *Store) RescaleCanvas(newCanvas model.Canvas) (model.Deck, error) {
 		return deck, nil
 	}
 
-	// Walk every slide on disk (not just deck.Slides) so orphaned slide files
-	// — those reconcileDeck would re-attach — also get rescaled. Otherwise
-	// they'd come back at the wrong scale next startup.
+	// Walk every file on disk so orphans (which reconcileDeck re-attaches) also rescale.
 	ids, err := s.ListSlideFiles()
 	if err != nil {
 		return deck, err

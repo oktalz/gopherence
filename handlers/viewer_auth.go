@@ -120,9 +120,7 @@ func (d *deps) viewerStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	mode := deck.ViewerAuthMode()
 	resp := map[string]any{"mode": mode}
-	// Extra fields are part of the public login form, so they're safe to
-	// echo over an unauthenticated status call — the labels and types are
-	// not secrets. Hashes / passcodes are not in this struct.
+	// Labels/types are public form metadata; no hashes in this struct.
 	if deck.ViewerAuth != nil && len(deck.ViewerAuth.Fields) > 0 {
 		resp["fields"] = deck.ViewerAuth.Fields
 	}
@@ -225,9 +223,7 @@ func (d *deps) viewerLogin(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		// Generic error on both branches — we deliberately don't tell the
-		// client whether the username exists. Bcrypt-compare a throwaway
-		// hash on the unknown-user branch so timing stays similar.
+		// Generic error + decoy bcrypt so timing doesn't leak username existence.
 		if match == nil {
 			_ = bcrypt.CompareHashAndPassword([]byte("$2a$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalidi"), []byte(req.Passcode))
 			d.verifyRL.recordFailure(ip, time.Now())
@@ -240,17 +236,15 @@ func (d *deps) viewerLogin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "incorrect username or passcode", http.StatusUnauthorized)
 			return
 		}
-		// Use the stored canonical case so /admin shows one identity, not
-		// "Alice" and "alice" depending on what the user typed.
+		// Use stored canonical case so /admin shows a single identity.
 		username = match.Username
 	default:
 		http.Error(w, "unsupported viewer auth mode", http.StatusBadRequest)
 		return
 	}
 
-	// Validate extra fields the deck configured (phone, ID, etc.).
-	// Required fields must be non-empty; unknown keys are silently dropped
-	// so a stale client doesn't fail closed if the field list shrinks.
+	// Validate configured extra fields. Unknown keys are silently dropped
+	// so a stale client still works after the field list shrinks.
 	cleanFields := map[string]string{}
 	if deck.ViewerAuth != nil {
 		for _, f := range deck.ViewerAuth.Fields {

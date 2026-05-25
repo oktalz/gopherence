@@ -60,9 +60,8 @@ func TestRenderTable(t *testing.T) {
 	if !strings.Contains(out, "font-size:24px") {
 		t.Errorf("font-size missing: %s", out)
 	}
-	// Cell texts present
 	for _, want := range []string{">A<", ">B<", ">1<", ">2<"} {
-		// Markdown renderer wraps single line in <p>, so check loose contains.
+		// Loose contains: markdown renderer wraps single line in <p>.
 		if !strings.Contains(out, "A") || !strings.Contains(out, "B") || !strings.Contains(out, "1") || !strings.Contains(out, "2") {
 			t.Errorf("cell text missing (want %q): %s", want, out)
 		}

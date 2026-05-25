@@ -10,7 +10,7 @@ import (
 
 // passcode-verify rate limiting. Per-IP token bucket plus exponential
 // backoff after a streak of consecutive failures. In-memory only — losing
-// the state on restart is acceptable per PLAN-security M3.
+// the state on restart is acceptable.
 const (
 	// Bucket: 5 attempts per minute, refilled at 1 token / 12s.
 	rlCapacity   = 5.0
@@ -90,12 +90,12 @@ func (rl *rateLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
 	}
 	e.lastSeen = now
 
-	// Backoff window — blocks unconditionally until expiry.
+	// Backoff window: block unconditionally until expiry.
 	if now.Before(e.blockedUntil) {
 		return false, e.blockedUntil.Sub(now)
 	}
 
-	// Refill: add (elapsed * rate) tokens, capped at capacity.
+	// Refill: (elapsed * rate) tokens, capped at capacity.
 	elapsed := now.Sub(e.lastRefill).Seconds()
 	if elapsed > 0 {
 		e.tokens += elapsed * rlRefillRate
@@ -106,7 +106,7 @@ func (rl *rateLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
 	}
 
 	if e.tokens < 1 {
-		// Time until the bucket gains one full token.
+		// Wait until the bucket gains one token.
 		need := 1 - e.tokens
 		wait := time.Duration(need/rlRefillRate*float64(time.Second)) + time.Millisecond
 		return false, wait
@@ -129,7 +129,7 @@ func (rl *rateLimiter) recordFailure(ip string, now time.Time) {
 	e.lastSeen = now
 	e.failStreak++
 	if e.failStreak >= rlBackoffStart {
-		// extra=0 → base; each extra failure doubles. Cap at rlBackoffMax.
+		// Doubles per extra failure; capped at rlBackoffMax.
 		extra := e.failStreak - rlBackoffStart
 		dur := rlBackoffBase << extra
 		if extra >= 32 || dur <= 0 || dur > rlBackoffMax {
@@ -178,7 +178,7 @@ func clientIP(r *http.Request) string {
 		}
 	}
 	if v := r.Header.Get("X-Forwarded-For"); v != "" {
-		// XFF is a comma-separated list; the leftmost is the original client.
+		// Leftmost entry is the original client.
 		if i := strings.IndexByte(v, ','); i >= 0 {
 			v = v[:i]
 		}
@@ -207,13 +207,12 @@ func clientIP(r *http.Request) string {
 //	for=192.0.2.43, for=198.51.100.17
 //	by=10.0.0.1; for=192.0.2.43; proto=https
 func parseForwardedFor(h string) string {
-	// Take the first forwarding element (leftmost client).
+	// First forwarding element = leftmost client.
 	if i := strings.IndexByte(h, ','); i >= 0 {
 		h = h[:i]
 	}
 	for _, part := range strings.Split(h, ";") {
 		part = strings.TrimSpace(part)
-		// Case-insensitive match on the `for` parameter name.
 		eq := strings.IndexByte(part, '=')
 		if eq < 0 {
 			continue
@@ -223,7 +222,7 @@ func parseForwardedFor(h string) string {
 		}
 		val := strings.TrimSpace(part[eq+1:])
 		val = strings.Trim(val, `"`)
-		// Drop "unknown" / "_obfuscated" sentinels per RFC 7239 §6.
+		// Drop unknown/_obfuscated sentinels (RFC 7239 §6).
 		if val == "" || val == "unknown" || strings.HasPrefix(val, "_") {
 			return ""
 		}
@@ -248,8 +247,7 @@ func normalizeIP(s string) string {
 			s = s[1:end]
 		}
 	} else if strings.Count(s, ":") == 1 {
-		// IPv4 with port. (Bare IPv6 has multiple colons and no brackets,
-		// so we leave it alone.)
+		// IPv4 with port. (Bare IPv6 has multiple colons; leave alone.)
 		if host, _, err := net.SplitHostPort(s); err == nil {
 			s = host
 		}

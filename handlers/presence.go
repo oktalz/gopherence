@@ -206,8 +206,7 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, ": connected\n\n")
 	flusher.Flush()
 
-	// Replay current state for late joiners. Snapshot under the lock so we
-	// don't iterate the live map.
+	// Snapshot under lock; replay to the new subscriber.
 	d.presMu.Lock()
 	snapshot := make([]PresenceState, 0, len(d.presStates))
 	for _, st := range d.presStates {

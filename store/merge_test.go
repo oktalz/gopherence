@@ -50,7 +50,7 @@ func contentOf(els []model.Element, id string) string {
 // elements. This is the headline win for Phase 2.
 func TestMergeSlide_DisjointEdits(t *testing.T) {
 	base := slideWith("s", el("a", "A0"), el("b", "B0"), el("c", "C0"))
-	// Client edited A; server edited B; both started from base.
+	// Client edits A; server edits B.
 	incoming := slideWith("s", el("a", "A1"), el("b", "B0"), el("c", "C0"))
 	current := slideWith("s", el("a", "A0"), el("b", "B1"), el("c", "C0"))
 
@@ -211,7 +211,7 @@ func TestMergeSlide_ConcurrentDisjointAdditions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Seed: one slide with no elements.
+	// Seed an empty slide.
 	seed := slideWith("s")
 	written, err := st.WriteSlide(seed)
 	if err != nil {
@@ -226,10 +226,7 @@ func TestMergeSlide_ConcurrentDisjointAdditions(t *testing.T) {
 		i := i
 		go func() {
 			defer wg.Done()
-			// Each goroutine reads the (post-seed) slide and adds one new
-			// element with a unique ID. They all use the same baseVersion so
-			// their writes conflict on the slide as a whole — but element IDs
-			// are disjoint, so the merge must keep every addition.
+			// Each goroutine adds a unique element; disjoint IDs must all survive merge.
 			cur, err := st.ReadSlide("s")
 			if err != nil {
 				t.Errorf("read: %v", err)
@@ -251,7 +248,6 @@ func TestMergeSlide_ConcurrentDisjointAdditions(t *testing.T) {
 		t.Errorf("expected %d elements after concurrent disjoint adds, got %d (ids=%v)",
 			N, len(final.Elements), ids(final.Elements))
 	}
-	// And every expected ID is present.
 	have := setOf(ids(final.Elements))
 	for i := 0; i < N; i++ {
 		want := fmt.Sprintf("e%d", i)
@@ -291,7 +287,7 @@ func TestMergeSlide_ConcurrentSameElement(t *testing.T) {
 				t.Errorf("read: %v", err)
 				return
 			}
-			// Mutate the same element — guaranteed to race with everyone else.
+			// All goroutines mutate the same element to force races.
 			for j := range cur.Elements {
 				if cur.Elements[j].ID == "a" {
 					cur.Elements[j].Content = json.RawMessage(fmt.Sprintf(`"v%d"`, i))
@@ -311,7 +307,7 @@ func TestMergeSlide_ConcurrentSameElement(t *testing.T) {
 	if len(final.Elements) != 1 || final.Elements[0].ID != "a" {
 		t.Fatalf("expected single element 'a', got %v", ids(final.Elements))
 	}
-	// Version must have advanced by exactly N writes (each merge produced one).
+	// Version must have advanced past baseVersion.
 	if final.Version < baseVersion+1 {
 		t.Errorf("expected version > %d, got %d", baseVersion, final.Version)
 	}

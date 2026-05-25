@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	_ "net/http/pprof" // exposed on a separate listener when SLIDES_PPROF_ADDR is set; default off.
 	"os"
 	"os/signal"
 	"os/user"
@@ -52,9 +53,7 @@ func ensurePasscode(st *store.Store) error {
 		return fmt.Errorf("write passcode: %w", err)
 	}
 
-	// Log so the operator can copy it. Visible only on the server's own
-	// stdout/log destination — never returned to a client. Bracket with
-	// blank lines to make it stand out in noisy startup output.
+	// One-time stdout log so the operator can copy the passcode.
 	log.Printf("")
 	log.Printf("slides: generated initial passcode for this deck.")
 	log.Printf("slides:   username: %s", username)
@@ -72,8 +71,7 @@ func ensurePasscode(st *store.Store) error {
 func defaultUsername() string {
 	if u, err := user.Current(); err == nil {
 		name := strings.TrimSpace(u.Username)
-		// On Windows, user.Username may come back as `DOMAIN\user`; keep
-		// only the last segment so the value is friendly to type.
+		// Strip Windows `DOMAIN\user` prefix.
 		if i := strings.LastIndexAny(name, `\/`); i >= 0 {
 			name = name[i+1:]
 		}
@@ -147,6 +145,16 @@ func Start(cfg config.Config) error {
 	shutdown := handlers.Register(mux, st, handlers.Options{NoAdmin: cfg.NoAdmin})
 	rootHandler := handlers.SecurityHeaders(mux)
 
+	// Optional pprof listener; set SLIDES_PPROF_ADDR to enable.
+	if pprofAddr := os.Getenv("SLIDES_PPROF_ADDR"); pprofAddr != "" {
+		go func() {
+			log.Printf("slides: pprof listening on http://%s/debug/pprof/", pprofAddr)
+			if err := http.ListenAndServe(pprofAddr, nil); err != nil {
+				log.Printf("slides: pprof listener error: %v", err)
+			}
+		}()
+	}
+
 	rhttpOn, rhttpSNI, err := startReverseHTTP(cfg, rootHandler)
 	if err != nil {
 		return err
@@ -170,16 +178,7 @@ func Start(cfg config.Config) error {
 		Addr:    addr,
 		Handler: rootHandler,
 
-		// ReadHeaderTimeout closes slowloris-style header floods quickly.
-		// ReadTimeout caps total request *body* read time — but not too
-		// aggressively, since asset uploads (up to 64 MB) can legitimately
-		// take a while on a slow LAN.
-		// IdleTimeout reaps keep-alive connections sitting idle.
-		// WriteTimeout is intentionally left at 0: SSE endpoints
-		// (/api/terminal/events, /api/slide/events, /api/deck/events,
-		// /api/presence/events, and the streaming /api/terminal/run) need
-		// to hold the response open indefinitely. Per-handler request
-		// context cancellation handles their lifetime instead.
+		// WriteTimeout left at 0 so SSE endpoints can hold responses open; their lifetime is via request context.
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
@@ -199,7 +198,7 @@ func Start(cfg config.Config) error {
 			os.Exit(1)
 		}()
 
-		// Close SSE and other long-lived handlers immediately.
+		// Close long-lived handlers (SSE) before server shutdown.
 		shutdown()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

@@ -11,6 +11,13 @@ const (
 )
 
 type Deck struct {
+	// Version comes first deliberately. The store's readDeckVersion path
+	// peeks the version field through a streaming json.Decoder; with the
+	// field at JSON-position 1, the probe reads ~30 bytes instead of the
+	// whole file. Bumped by the store on every write; clients echo it on
+	// If-Match PUTs so concurrent edits are caught.
+	Version int64 `json:"version,omitempty"`
+
 	Title            string   `json:"title"`
 	Author           string   `json:"author,omitempty"`
 	Canvas           Canvas   `json:"canvas"`
@@ -25,10 +32,6 @@ type Deck struct {
 	// when set. Zero value (nil or Mode=="" / "off") means no gate — the
 	// pre-feature behavior is preserved for every existing deck.
 	ViewerAuth *ViewerAuth `json:"viewerAuth,omitempty"`
-
-	// Version is bumped by the store on every write. Clients pass it back via
-	// If-Match on PUT to detect concurrent edits; older files default to 0.
-	Version int64 `json:"version,omitempty"`
 
 	// Root is the local filesystem path to the deck directory. It is populated
 	// at runtime and never persisted to JSON.
@@ -137,6 +140,13 @@ func ThemeFontSize(deck Deck, elFontSize string) string {
 }
 
 type Slide struct {
+	// Version comes first deliberately. The store's readSlideVersion path
+	// peeks the version field through a streaming json.Decoder; with the
+	// field at JSON-position 1, the probe reads ~30 bytes instead of the
+	// whole slide. Bumped by the store on every write; clients echo it on
+	// If-Match PUTs so concurrent edits are caught.
+	Version int64 `json:"version,omitempty"`
+
 	ID         string      `json:"id"`
 	Title      string      `json:"title,omitempty"`
 	Background *Background `json:"background,omitempty"`
@@ -144,21 +154,28 @@ type Slide struct {
 	// canvas root style after the structured background fields and the deck
 	// Theme.CustomCSS. Use this for things the structured fields can't
 	// express, e.g. `background-image: radial-gradient(...);`.
-	CustomCSS  string      `json:"customCSS,omitempty"`
-	Elements   []Element   `json:"elements"`
+	CustomCSS string    `json:"customCSS,omitempty"`
+	Elements  []Element `json:"elements"`
 	// Actions is the slide-level animation timeline. Each entry targets one
 	// element by ID via SlideAction.Target. Trigger="init" entries are applied
 	// instantly to the target's base state before the playable timeline runs.
 	Actions    []SlideAction `json:"actions,omitempty"`
-	Notes      string      `json:"notes,omitempty"`
-	Transition *Transition `json:"transition,omitempty"`
+	Notes      string        `json:"notes,omitempty"`
+	Transition *Transition   `json:"transition,omitempty"`
 	// Hidden: when true, the slide is excluded from the viewer and print
 	// output but remains visible in the editor. Useful for drafts and
 	// speaker-only material.
 	Hidden bool `json:"hidden,omitempty"`
-	// Version is bumped by the store on every write. Clients pass it back via
-	// If-Match on PUT to detect concurrent edits; older files default to 0.
-	Version int64 `json:"version,omitempty"`
+
+	// ActionsRaw is the pre-marshalled JSON of the non-init actions
+	// timeline (what the renderer embeds in data-slide-actions on the
+	// canvas root). Populated by the store at load time so the per-render
+	// json.Marshal in slideHTML becomes a no-op. `json:"-"` keeps it out
+	// of on-disk serialization and HTTP responses. May be nil if the
+	// slide has no non-init actions or if it was constructed outside the
+	// store (tests / direct model use) — render.slideHTML falls back to
+	// marshalling on demand in that case.
+	ActionsRaw []byte `json:"-"`
 }
 
 type Transition struct {
@@ -523,6 +540,59 @@ func TableCells(el Element) []TableCell {
 	return out
 }
 
+// ValidateSlide runs every per-slide invariant in a single walk over
+// the Elements tree. Each container/table element's Content is
+// json.Unmarshal-led at most once even though both the nesting check
+// and the chart-content check need to inspect children — share the
+// decoded children slice between the two within this function.
+func ValidateSlide(sl Slide) error {
+	return validateElements(sl.Elements)
+}
+
+func validateElements(elements []Element) error {
+	for _, el := range elements {
+		if el.Type == "chart" {
+			if err := ValidateChartContent(el.ID, el.Content); err != nil {
+				return err
+			}
+		}
+		switch el.Type {
+		case "container":
+			children := ContainerChildren(el)
+			for _, ch := range children {
+				if ch.Type == "container" {
+					return fmt.Errorf("container %s contains nested container %s", el.ID, ch.ID)
+				}
+				if ch.Type == "table" {
+					return fmt.Errorf("container %s contains table %s; tables can't be nested inside containers", el.ID, ch.ID)
+				}
+			}
+			if err := validateElements(children); err != nil {
+				return err
+			}
+		case "table":
+			cells := TableCells(el)
+			for _, cell := range cells {
+				if !cell.IsContainerCell() {
+					continue
+				}
+				for _, ch := range cell.Elements {
+					if ch.Type == "container" {
+						return fmt.Errorf("table %s contains container cell with nested container %s", el.ID, ch.ID)
+					}
+					if ch.Type == "table" {
+						return fmt.Errorf("table %s contains container cell with nested table %s", el.ID, ch.ID)
+					}
+				}
+				if err := validateElements(cell.Elements); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // ValidateNoNestedContainers enforces flatness across both Container
 // elements and container-mode table cells:
 //   - A Container's children may not include another Container.
@@ -530,6 +600,10 @@ func TableCells(el Element) []TableCell {
 //   - A Container's children may not include a Table (mirrors the cell rule
 //     so users can't smuggle a table inside a container that the editor
 //     would later refuse to nest).
+//
+// Deprecated: use ValidateSlide, which folds this check together with
+// chart validation in a single walk. Kept for tests / third-party
+// callers that only want the nesting check.
 func ValidateNoNestedContainers(elements []Element) error {
 	for _, el := range elements {
 		switch el.Type {
@@ -713,6 +787,10 @@ func ValidateChartContent(elID string, raw json.RawMessage) error {
 
 // ValidateCharts walks slide elements (including container and table-cell
 // children) and runs ValidateChartContent on every chart it finds.
+//
+// Deprecated: use ValidateSlide, which folds this check together with
+// the nesting rules so each container/table is unmarshalled once
+// instead of twice per write.
 func ValidateCharts(elements []Element) error {
 	for _, el := range elements {
 		if el.Type == "chart" {

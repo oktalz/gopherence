@@ -40,8 +40,7 @@ func LoadOne(path string) error {
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	// Default 64 KiB line cap is plenty for env files; bump to 1 MiB
-	// so a stray giant value doesn't silently truncate.
+	// Raise line cap to 1 MiB so large values don't silently truncate.
 	buf := make([]byte, 0, 64*1024)
 	scanner.Buffer(buf, 1024*1024)
 
@@ -74,14 +73,14 @@ func parseEnvLine(line string) (string, string, bool) {
 		return "", "", false
 	}
 	s = strings.TrimPrefix(s, "export ")
-	s = strings.TrimLeft(s, " \t") // re-trim in case of "export    KEY=..."
+	s = strings.TrimLeft(s, " \t") // handle "export    KEY=..."
 	eq := strings.IndexByte(s, '=')
 	if eq < 0 {
 		return "", "", false
 	}
 	key := strings.TrimSpace(s[:eq])
 	if key == "" {
-		return "", "", true // signal "key empty" upstream so caller can error
+		return "", "", true // empty key: let caller report the error
 	}
 	val := s[eq+1:]
 	val = parseEnvValue(val)
@@ -98,11 +97,9 @@ func parseEnvValue(raw string) string {
 	}
 	switch v[0] {
 	case '"':
-		// Find the closing unescaped double-quote.
 		end := indexUnescaped(v[1:], '"')
 		if end < 0 {
-			// Unterminated quote — return the raw remainder verbatim.
-			// It's better than silently dropping the value.
+			// Unterminated quote: return remainder verbatim rather than drop.
 			return v[1:]
 		}
 		return unescapeDoubleQuoted(v[1 : 1+end])
@@ -113,8 +110,7 @@ func parseEnvValue(raw string) string {
 		}
 		return v[1 : 1+end]
 	}
-	// Unquoted: strip trailing inline comment introduced by ` #` or
-	// `\t#`, then trim surrounding whitespace.
+	// Unquoted: strip trailing inline comment, then trim whitespace.
 	if i := indexInlineComment(v); i >= 0 {
 		v = v[:i]
 	}
@@ -126,7 +122,7 @@ func parseEnvValue(raw string) string {
 func indexUnescaped(s string, c byte) int {
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\\' {
-			i++ // skip the escaped byte
+			i++ // skip escaped byte
 			continue
 		}
 		if s[i] == c {

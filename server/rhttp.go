@@ -42,10 +42,7 @@ func startReverseHTTP(cfg config.Config, handler http.Handler) (bool, string, er
 		return false, "", fmt.Errorf("reverse-http: load client cert/key: %w", err)
 	}
 
-	// --rhttp-ca is optional: when absent, the library falls back to the
-	// system root CA bundle, which is correct for proxies whose server
-	// cert is publicly trusted (e.g. Let's Encrypt). Pass an explicit CA
-	// file only when the proxy uses a self-signed or internal-CA cert.
+	// Optional CA: library uses system roots when nil.
 	var caPool *x509.CertPool
 	if cfg.RhttpCA != "" {
 		caPEM, err := os.ReadFile(cfg.RhttpCA)
@@ -60,9 +57,7 @@ func startReverseHTTP(cfg config.Config, handler http.Handler) (bool, string, er
 
 	sni := cfg.RhttpSNI
 	if sni == "" {
-		// Strip the port if the user passed host:port for --rhttp-addr without
-		// specifying SNI explicitly. SplitHostPort fails on bare hosts; fall
-		// back to the raw value in that case.
+		// Derive SNI from RhttpAddr; bare host has no port to split.
 		if host, _, splitErr := net.SplitHostPort(cfg.RhttpAddr); splitErr == nil {
 			sni = host
 		} else {
@@ -91,9 +86,7 @@ func startReverseHTTP(cfg config.Config, handler http.Handler) (bool, string, er
 	}); err != nil {
 		return false, "", fmt.Errorf("reverse-http: %w", err)
 	}
-	// NewConnectionPool returns a sync.WaitGroup that signals first-ready; we
-	// intentionally don't Wait() on it here so a slow/unreachable proxy can't
-	// block the local listener from coming up. The pool reconnects on its own.
+	// Don't Wait() on first-ready: a slow proxy must not block the local listener; pool reconnects itself.
 
 	return true, sni, nil
 }

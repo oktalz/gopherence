@@ -49,10 +49,7 @@ func (s *Store) MergeSlide(incoming model.Slide, baseVersion int64) (model.Slide
 	if !validID(incoming.ID) {
 		return incoming, report, fmt.Errorf("invalid id")
 	}
-	if err := model.ValidateNoNestedContainers(incoming.Elements); err != nil {
-		return incoming, report, fmt.Errorf("invalid slide: %w", err)
-	}
-	if err := model.ValidateCharts(incoming.Elements); err != nil {
+	if err := model.ValidateSlide(incoming); err != nil {
 		return incoming, report, fmt.Errorf("invalid slide: %w", err)
 	}
 
@@ -62,7 +59,7 @@ func (s *Store) MergeSlide(incoming model.Slide, baseVersion int64) (model.Slide
 	m.Lock()
 	defer m.Unlock()
 
-	// No base provided → unconditional write (legacy clients, first-time saves).
+	// No base → unconditional write.
 	if baseVersion <= 0 {
 		written, err := s.writeSlideLocked(incoming)
 		return written, report, err
@@ -70,19 +67,16 @@ func (s *Store) MergeSlide(incoming model.Slide, baseVersion int64) (model.Slide
 
 	currentVersion := s.readSlideVersion(incoming.ID)
 
-	// Fast path: nothing happened concurrently.
+	// Fast path: no concurrent change.
 	if currentVersion == baseVersion {
 		written, err := s.writeSlideLocked(incoming)
 		return written, report, err
 	}
 
-	// Slow path: someone wrote between the client's read and write. Reload
-	// current and (if available) base, then merge.
+	// Slow path: concurrent write detected, reload and merge.
 	current, err := s.readSlideUnlocked(incoming.ID)
 	if err != nil {
-		// If the slide has been deleted concurrently, return a clear conflict
-		// rather than silently re-creating it. Caller can surface "this slide
-		// no longer exists" to the user.
+		// Don't silently recreate a concurrently-deleted slide.
 		if errors.Is(err, ErrNotFound) {
 			return incoming, report, ErrSlideDeleted
 		}
@@ -105,23 +99,12 @@ func (s *Store) MergeSlide(incoming model.Slide, baseVersion int64) (model.Slide
 var ErrSlideDeleted = errors.New("slide deleted concurrently")
 
 // readSlideUnlocked is ReadSlide without taking the per-id lock. Caller must
-// hold it (used by merge after we've already locked).
+// hold it (used by merge after we've already locked). Bypasses the slide
+// cache: callers are always inside a writer flow (read-modify-write under
+// the per-id lock, or a bulk op under globalMu exclusive) and want the
+// canonical on-disk bytes, not whatever the cache happens to hold.
 func (s *Store) readSlideUnlocked(id string) (model.Slide, error) {
-	var sl model.Slide
-	b, err := s.slidesRoot.ReadFile(id + ".json")
-	if errors.Is(err, os.ErrNotExist) {
-		return sl, ErrNotFound
-	}
-	if err != nil {
-		return sl, err
-	}
-	if err := json.Unmarshal(b, &sl); err != nil {
-		return sl, fmt.Errorf("decode slide %s: %w", id, err)
-	}
-	if sl.Elements == nil {
-		sl.Elements = []model.Element{}
-	}
-	return sl, nil
+	return s.readSlideFromDisk(id)
 }
 
 // mergeSlideValues is the pure-function core of MergeSlide. Exposed for tests.
@@ -131,24 +114,23 @@ func mergeSlideValues(incoming, current, base model.Slide, haveBase bool) (model
 	var report ConflictReport
 	out := model.Slide{ID: current.ID}
 
-	// --- Slide-level fields: three-way per field ---
+	// Slide-level fields: three-way per field.
 	out.Title = mergeStringField("title", incoming.Title, current.Title, base.Title, haveBase, &report.Fields)
 	out.Notes = mergeStringField("notes", incoming.Notes, current.Notes, base.Notes, haveBase, &report.Fields)
 	out.Hidden = mergeBoolField("hidden", incoming.Hidden, current.Hidden, base.Hidden, haveBase, &report.Fields)
 	out.Background = mergeBackgroundField(incoming.Background, current.Background, base.Background, haveBase, &report.Fields)
 	out.Transition = mergeTransitionField(incoming.Transition, current.Transition, base.Transition, haveBase, &report.Fields)
 
-	// --- Elements: three-way keyed by ID ---
+	// Elements: three-way keyed by ID.
 	curByID := indexElements(current.Elements)
 	inByID := indexElements(incoming.Elements)
 	baseByID := indexElements(base.Elements)
 
-	// Track which IDs we've already emitted so we don't double-add.
+	// Avoid double-adding by tracking emitted IDs.
 	emitted := make(map[string]struct{}, len(curByID)+len(inByID))
 	merged := make([]model.Element, 0, len(inByID)+4)
 
-	// First pass: walk incoming in order. This preserves the client's most
-	// recent intent for elements they touched.
+	// First pass: incoming order preserves client's intent.
 	for _, in := range incoming.Elements {
 		eid := in.ID
 		emitted[eid] = struct{}{}
@@ -157,26 +139,22 @@ func mergeSlideValues(incoming, current, base model.Slide, haveBase bool) (model
 
 		switch {
 		case !inCur && !inBase:
-			// Pure addition by client.
+			// Client-only addition.
 			merged = append(merged, in)
 		case !inCur && inBase:
-			// Server deleted it; client either kept it as-is (drop) or edited
-			// it (conflict — keep client's edit so they don't lose work, and
-			// flag it so they know the server's delete was overruled).
+			// Server deleted; keep client's edit if any, else honor delete.
 			if !haveBase || elementsEqual(in, bs) {
-				continue // client didn't edit, honor server delete
+				continue
 			}
 			report.ElementIDs = append(report.ElementIDs, eid)
 			merged = append(merged, in)
 		case inCur && !inBase:
-			// Both sides added an element with the same ID (or base is missing
-			// and we're seeing the same ID on both sides). Treat as conflict
-			// if they differ; otherwise just take it.
+			// Both added same ID: server wins on conflict.
 			if elementsEqual(in, cur) {
 				merged = append(merged, cur)
 			} else {
 				report.ElementIDs = append(report.ElementIDs, eid)
-				merged = append(merged, cur) // server wins for additions-with-conflict
+				merged = append(merged, cur)
 			}
 		case inCur && inBase:
 			inChanged := !elementsEqual(in, bs)
@@ -195,16 +173,15 @@ func mergeSlideValues(incoming, current, base model.Slide, haveBase bool) (model
 				merged = append(merged, in)
 			case !inChanged && curChanged:
 				merged = append(merged, cur)
-			default: // both changed
+			default:
+				// Both changed: server wins.
 				report.ElementIDs = append(report.ElementIDs, eid)
 				merged = append(merged, cur)
 			}
 		}
 	}
 
-	// Second pass: server-only elements (in current but not yet emitted).
-	// These were either added by the server, or in base+current but missing
-	// from incoming → client deleted them.
+	// Second pass: server-only or client-deleted elements.
 	for _, cur := range current.Elements {
 		eid := cur.ID
 		if _, done := emitted[eid]; done {
@@ -212,19 +189,17 @@ func mergeSlideValues(incoming, current, base model.Slide, haveBase bool) (model
 		}
 		bs, inBase := baseByID[eid]
 		if !inBase {
-			// Server-only addition. Keep.
+			// Server-only addition.
 			merged = append(merged, cur)
 			emitted[eid] = struct{}{}
 			continue
 		}
-		// In base + current, missing from incoming → client deleted.
+		// Client deleted; honor unless server also changed it.
 		if !haveBase || elementsEqual(cur, bs) {
-			// Server didn't change it after base; honor client's delete.
 			emitted[eid] = struct{}{}
 			continue
 		}
-		// Server edited it after base, and client deleted it → conflict.
-		// Keep the server's value so server-side work isn't lost.
+		// Client delete + server edit: keep server.
 		report.ElementIDs = append(report.ElementIDs, eid)
 		merged = append(merged, cur)
 		emitted[eid] = struct{}{}
@@ -286,8 +261,7 @@ func mergeBoolField(name string, in, cur, base, haveBase bool, conflicts *[]stri
 	if in == cur {
 		return cur
 	}
-	// Without a base we can't tell which side changed; keep server's value
-	// and flag the field as conflicting.
+	// No base: can't attribute change, treat as conflict.
 	if !haveBase {
 		*conflicts = append(*conflicts, name)
 		return cur
@@ -413,20 +387,20 @@ func mergeDeckValues(incoming, current, base model.Deck, haveBase bool) (model.D
 	var report ConflictReport
 	out := model.Deck{}
 
-	// --- Scalar fields ---
+	// Scalar fields.
 	out.Title = mergeStringField("title", incoming.Title, current.Title, base.Title, haveBase, &report.DeckFields)
 	out.Author = mergeStringField("author", incoming.Author, current.Author, base.Author, haveBase, &report.DeckFields)
 	out.ShowSlideNumbers = mergeBoolField("showSlideNumbers",
 		incoming.ShowSlideNumbers, current.ShowSlideNumbers, base.ShowSlideNumbers,
 		haveBase, &report.DeckFields)
 
-	// Canvas, Theme, Transition: treat as opaque structs via JSON equality.
+	// Opaque structs compared by JSON equality.
 	out.Canvas = mergeJSONField("canvas", incoming.Canvas, current.Canvas, base.Canvas, haveBase, &report.DeckFields)
 	out.Theme = mergeJSONField("theme", incoming.Theme, current.Theme, base.Theme, haveBase, &report.DeckFields)
 	out.Transition = mergeTransitionField(incoming.Transition, current.Transition, base.Transition,
 		haveBase, &report.DeckFields)
 
-	// --- Slides list: membership + order ---
+	// Slides list: membership + order.
 	merged, slideConflict := mergeSlidesList(incoming.Slides, current.Slides, base.Slides, haveBase)
 	out.Slides = merged
 	if slideConflict {
@@ -444,8 +418,7 @@ func mergeSlidesList(incoming, current, base []string, haveBase bool) ([]string,
 	curSet := setOf(current)
 	baseSet := setOf(base)
 
-	// Membership: the kept set = everything in incoming or current, minus
-	// anything explicitly deleted by either side relative to base.
+	// Kept = union of incoming/current minus either-side deletes vs base.
 	clientDeleted := make(map[string]bool)
 	serverDeleted := make(map[string]bool)
 	if haveBase {
@@ -457,7 +430,7 @@ func mergeSlidesList(incoming, current, base []string, haveBase bool) ([]string,
 				serverDeleted[id] = true
 			}
 			if !inSet[id] && !curSet[id] {
-				// Both sides agree it's gone; no entry needed.
+				// Both agree it's gone.
 			}
 		}
 	}
@@ -474,14 +447,12 @@ func mergeSlidesList(incoming, current, base []string, haveBase bool) ([]string,
 		}
 	}
 
-	// Order: filter each input to the kept set, then decide which order to use.
+	// Filter each side to the kept set before deciding order.
 	inOrdered := filterOrder(incoming, keep)
 	curOrdered := filterOrder(current, keep)
 
 	if !haveBase {
-		// Two-way: prefer incoming order; append current-only ids in current's
-		// order. Flag a conflict if both have the same set of ids but in a
-		// different order.
+		// Two-way: prefer incoming; conflict if same set, different order.
 		merged, _ := unionOrder(inOrdered, curOrdered)
 		conflict := stringSetEqual(inSet, curSet) && !stringSliceEqual(inOrdered, curOrdered)
 		return merged, conflict
@@ -493,13 +464,11 @@ func mergeSlidesList(incoming, current, base []string, haveBase bool) ([]string,
 
 	switch {
 	case !curReordered && !inReordered:
-		// Neither side reordered relative to base; produce an order that
-		// honors both sets of additions.
+		// Neither reordered; merge additions.
 		merged, _ := unionOrder(inOrdered, curOrdered)
 		return merged, false
 	case !curReordered && inReordered:
-		// Only client reordered; trust it. Append server-only additions
-		// (those not in incoming) at the end in current's order.
+		// Only client reordered; trust client.
 		merged, _ := unionOrder(inOrdered, curOrdered)
 		return merged, false
 	case curReordered && !inReordered:
@@ -507,7 +476,7 @@ func mergeSlidesList(incoming, current, base []string, haveBase bool) ([]string,
 		merged, _ := unionOrder(curOrdered, inOrdered)
 		return merged, false
 	default:
-		// Both reordered → take server, flag conflict.
+		// Both reordered: server wins, flag conflict.
 		merged, _ := unionOrder(curOrdered, inOrdered)
 		return merged, true
 	}
