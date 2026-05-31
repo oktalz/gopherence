@@ -463,31 +463,75 @@ async function uploadFile(file, targetPath = '') {
 
 // ---------- Asset picker modal ----------
 //
-// openAssetPicker({mode}) — mode: 'pick' returns a path string or null;
+// openAssetPicker({mode, source}) — mode: 'pick' returns a path string or null;
 // mode: 'manage' resolves to null (browser only). Single instance, the modal
 // element lives in editor.html.
+//
+// `source` abstracts where the listing comes from so the same modal serves both
+// the deck's curated assets/ dir (default, fully manageable) and the read-only
+// tmp/context dirs that back dynamic code elements. A source supplies:
+//   list()              → async, returns [{ name, path, isImage }] (dirs end "/")
+//   previewURL(item)    → image src for the tile, or null for a type icon
+//   resolveValue(item)  → the string a pick resolves to
+//   manage              → show upload / new-folder / rename / delete affordances
+//   pickTitle, emptyMsg → modal title (pick mode) and empty-grid text
+const ASSETS_SOURCE = {
+  manage: true,
+  pickTitle: 'Pick an asset',
+  emptyMsg: 'No assets yet — upload one above or drop files here.',
+  list: () => fetch('/api/assets').then(r => r.json()),
+  previewURL: a => a.isImage ? '/' + a.path : null,
+  resolveValue: a => '/' + a.path,
+};
+
+// tmpFileSource builds a read-only picker source over one of the tmp/context
+// listing endpoints. The endpoints return entries keyed by `name` only; we
+// mirror it into `path` so the grid's selection/identity logic (shared with
+// assets) keeps working. Picks resolve to the bare relative path, which is
+// exactly what a code element's `file` field expects in tmp/context mode.
+function tmpFileSource(listFn, label) {
+  return {
+    manage: false,
+    pickTitle: 'Pick a file from ' + label,
+    emptyMsg: 'Nothing here yet — run the terminal first, then browse its output.',
+    list: async () => (await listFn()).map(f => ({ ...f, path: f.name })),
+    previewURL: () => null,   // tmp files aren't served statically; show an icon
+    resolveValue: f => f.name,
+  };
+}
+
 const assetPicker = {
   open: false,
   mode: 'manage',
   accept: null,           // 'image' to filter to images; null = all
-  selected: null,         // currently-highlighted asset path
+  selected: null,         // currently-highlighted item path (identity)
+  selectedItem: null,     // the highlighted item object (for resolveValue)
   resolve: null,
   assets: [],
   currentPath: '',
+  source: ASSETS_SOURCE,
 };
 
-function openAssetPicker({ mode = 'pick', accept = null } = {}) {
+function openAssetPicker({ mode = 'pick', accept = null, source = ASSETS_SOURCE } = {}) {
   return new Promise(resolve => {
     assetPicker.open = true;
     assetPicker.mode = mode;
     assetPicker.accept = accept;
     assetPicker.selected = null;
+    assetPicker.selectedItem = null;
     assetPicker.resolve = resolve;
+    assetPicker.source = source;
+    assetPicker.currentPath = '';   // reset navigation; sources don't share trees
     $('asset-modal').hidden = false;
-    $('asset-modal-title').textContent = mode === 'pick' ? 'Pick an asset' : 'Assets';
+    $('asset-modal-title').textContent = mode === 'pick' ? (source.pickTitle || 'Pick an asset') : 'Assets';
     $('asset-pick').hidden = mode !== 'pick';
     $('asset-pick').disabled = true;
     $('asset-cancel').textContent = mode === 'pick' ? 'Cancel' : 'Close';
+    // Management affordances only make sense for the writable assets dir.
+    $('asset-new-folder').style.display = source.manage ? '' : 'none';
+    $('asset-folder-form').style.display = 'none';   // in case it was left open
+    const up = $('asset-upload-btn');
+    if (up) up.style.display = source.manage ? '' : 'none';
     refreshAssets();
   });
 }
@@ -501,7 +545,12 @@ function closeAssetPicker(result) {
 }
 
 async function refreshAssets() {
-  const list = await fetch('/api/assets').then(r => r.json());
+  let list;
+  try {
+    list = await assetPicker.source.list();
+  } catch (_) {
+    list = [];
+  }
   assetPicker.assets = assetPicker.accept === 'image' ? list.filter(a => a.isImage) : list;
   renderAssetGrid();
 }
@@ -528,7 +577,7 @@ function renderAssetGrid() {
   }
 
   if (assetPicker.assets.length === 0) {
-    grid.innerHTML = '<div class="empty-msg">No assets yet — upload above or drop files here.</div>';
+    grid.innerHTML = `<div class="empty-msg">${escHTML(assetPicker.source.emptyMsg || 'Nothing here.')}</div>`;
     count.textContent = '';
     return;
   }
@@ -565,9 +614,10 @@ function renderAssetGrid() {
     const tile = document.createElement('div');
     tile.className = 'asset-tile' + (assetPicker.selected === a.path ? ' selected' : '');
     tile.dataset.path = a.path;
-    if (a.isImage) {
+    const preview = assetPicker.source.previewURL(a);
+    if (preview) {
       const img = document.createElement('img');
-      img.src = '/' + a.path;
+      img.src = preview;
       img.alt = a.name.substring(prefix.length);
       img.loading = 'lazy';
       tile.appendChild(img);
@@ -582,30 +632,33 @@ function renderAssetGrid() {
     nm.textContent = a.name.substring(prefix.length);
     tile.appendChild(nm);
 
-    const ren = document.createElement('button');
-    ren.className = 'rename';
-    ren.title = 'Rename';
-    ren.textContent = '✎';
-    ren.onclick = e => { e.stopPropagation(); startRenameAsset(a); };
-    tile.appendChild(ren);
+    if (assetPicker.source.manage) {
+      const ren = document.createElement('button');
+      ren.className = 'rename';
+      ren.title = 'Rename';
+      ren.textContent = '✎';
+      ren.onclick = e => { e.stopPropagation(); startRenameAsset(a); };
+      tile.appendChild(ren);
 
-    const del = document.createElement('button');
-    del.className = 'delete';
-    del.title = 'Delete';
-    del.textContent = '×';
-    del.onclick = async e => {
-      e.stopPropagation();
-      await deleteAsset(a);
-    };
-    tile.appendChild(del);
+      const del = document.createElement('button');
+      del.className = 'delete';
+      del.title = 'Delete';
+      del.textContent = '×';
+      del.onclick = async e => {
+        e.stopPropagation();
+        await deleteAsset(a);
+      };
+      tile.appendChild(del);
+    }
 
     tile.onclick = () => {
       assetPicker.selected = a.path;
+      assetPicker.selectedItem = a;
       $('asset-pick').disabled = assetPicker.mode !== 'pick';
       renderAssetGrid();
     };
     if (assetPicker.mode === 'pick') {
-      tile.ondblclick = () => closeAssetPicker('/' + a.path);
+      tile.ondblclick = () => closeAssetPicker(assetPicker.source.resolveValue(a));
     }
     grid.appendChild(tile);
   }
@@ -694,6 +747,9 @@ const af = (input, init = {}) => {
 };
 const api = {
   file:        path     => fetch('/api/file?path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not found'); return r.text(); }),
+  terminalFile: (slideId, terminalElId, path) => fetch('/api/code/terminal-file?slideId=' + encodeURIComponent(slideId) + '&terminalElId=' + encodeURIComponent(terminalElId) + '&path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not ready'); return r.text(); }),
+  terminalFiles: (slideId, terminalElId) => fetch('/api/code/terminal-files?slideId=' + encodeURIComponent(slideId) + '&terminalElId=' + encodeURIComponent(terminalElId)).then(r => { if (!r.ok) throw new Error('not ready'); return r.json(); }),
+  contextFiles: context => fetch('/api/code/context-files?context=' + encodeURIComponent(context)).then(r => { if (!r.ok) throw new Error('not ready'); return r.json(); }),
   deck:        ()       => fetch('/api/deck').then(r => r.json()),
   // putDeck / putSlide return { ok, status, body, conflicts }. With server-
   // side three-way merge in place, conflicts are surfaced via the
@@ -1080,12 +1136,12 @@ async function applyRemoteDeckChange() {
 // Stream a server-side command via SSE. Calls onLine(text, stream) for every
 // stdout/stderr line, onDone(exitCode) at end, onError(message) on transport
 // failure. Returns an AbortController so callers can cancel.
-function runTerminalCommand(command, cwd, { onLine, onDone, onError } = {}) {
+function runTerminalCommand(command, cwd, { onLine, onDone, onError, useTmp, context } = {}) {
   const ctrl = new AbortController();
   (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)('/api/terminal/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command, cwd: cwd || '' }),
+    body: JSON.stringify({ command, cwd: cwd || '', useTmp: !!useTmp, context: context || '' }),
     signal: ctrl.signal,
   }).then(async resp => {
     if (!resp.ok) {
@@ -2359,6 +2415,14 @@ function fillCode(node, el) {
   pre.appendChild(code);
   node.appendChild(pre);
 
+  // Scroll the box to its bottom on load when requested, so the tail of a long
+  // snippet is visible. Deferred a frame so Prism layout settles first. Mirrors
+  // wireScrollToEnd in the viewer.
+  const scrollEnd = () => {
+    if (!c.scrollToEnd) return;
+    requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
+  };
+
   if (c.dynamic && c.file) {
     code.textContent = 'Loading...';
     api.file(c.file).then(text => {
@@ -2375,12 +2439,14 @@ function fillCode(node, el) {
         code.textContent = '';
       }
       if (window.Prism) Prism.highlightElement(code);
+      scrollEnd();
     }).catch(e => {
       code.textContent = 'Error reading file: ' + e.message;
     });
   } else {
     code.textContent = c.source || '';
     if (window.Prism) Prism.highlightElement(code);
+    scrollEnd();
   }
 }
 
@@ -4417,6 +4483,14 @@ function deckSettingsHTML(d) {
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label><input type="checkbox" id="d-show-num" ${d.showSlideNumbers ? 'checked' : ''}> Show slide numbers</label>
     </div></div>
+    <div class="row" style="margin-top:6px"><div style="flex:1">
+      <label><input type="checkbox" id="d-tc-persist" ${(d.tempContext == null || d.tempContext.persistent) ? 'checked' : ''}> Reuse the same <code>slides-&lt;id&gt;</code> tmp folder across restarts</label>
+      <div class="empty-msg">Affects terminal runs that use <em>useTmp</em> with a named shared context. When on, the deck remembers the folder id in <code>deck.json</code> so context files survive a server stop/start. When off, every boot picks a fresh throwaway folder.</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
+        <button type="button" id="d-tc-reset">Reset tmp context</button>
+        <span id="d-tc-status" class="empty-msg" style="margin:0">${d.tempContext && d.tempContext.id ? 'current id: ' + escHTML(d.tempContext.id) : 'no folder allocated yet'}</span>
+      </div>
+    </div></div>
     <h4 style="margin-top:12px">Default transition</h4>
     <div class="empty-msg">Used for slides set to "Default (deck)". A per-slide transition still overrides this.</div>
     <div class="row"><div style="flex:1">
@@ -4562,6 +4636,48 @@ function wireDeckSettings() {
   wireSelectArrows('d-theme-code', 'd-theme-code-prev', 'd-theme-code-next');
   $('d-canvas-size').onchange = () => rescaleCanvasFromPicker(d);
   $('d-show-num').onchange = () => { d.showSlideNumbers = $('d-show-num').checked; markDirty(); };
+  $('d-tc-persist').onchange = () => {
+    // Preserve the existing id when toggling so flipping back on still
+    // points at the same folder. Strip the wrapper entirely when the user
+    // turns it on without a prior setting — the helper on the server
+    // treats nil as "persistent: true" so we match that representation.
+    const checked = $('d-tc-persist').checked;
+    if (checked) {
+      if (d.tempContext) d.tempContext.persistent = true;
+      else delete d.tempContext;
+    } else {
+      d.tempContext = d.tempContext || {};
+      d.tempContext.persistent = false;
+    }
+    markDirty();
+  };
+  $('d-tc-reset').onclick = async () => {
+    const btn = $('d-tc-reset');
+    const status = $('d-tc-status');
+    if (!confirm('Wipe the shared tmp folder and allocate a new one? Any files left behind by previous terminal runs in named contexts will be deleted.')) return;
+    btn.disabled = true;
+    try {
+      const resp = await af('/api/deck/temp-context/reset', { method: 'POST' });
+      if (!resp.ok) {
+        status.textContent = 'reset failed: ' + (await resp.text() || resp.status);
+        return;
+      }
+      const j = await resp.json();
+      if (j.id) {
+        // Reflect the new id in-memory so re-rendering the panel shows it
+        // without needing a deck refetch.
+        d.tempContext = d.tempContext || { persistent: true };
+        d.tempContext.id = j.id;
+        status.textContent = 'current id: ' + j.id;
+      } else {
+        status.textContent = 'reset (ephemeral mode — next run picks a fresh folder)';
+      }
+    } catch (e) {
+      status.textContent = 'reset failed: ' + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
 
   $('d-tr-type').onchange = () => {
     const type = $('d-tr-type').value;
@@ -5289,13 +5405,20 @@ function contentEditorHTML(el) {
         <label><input type="checkbox" id="c-edit" ${c.editable ? 'checked' : ''}> Editable in viewer</label>
       </div>
       <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-scroll-end" ${c.scrollToEnd ? 'checked' : ''}> Scroll to end on load (show last lines)</label>
+      </div>
+      <div style="margin-top:6px">
         <label><input type="checkbox" id="c-dyn" ${c.dynamic ? 'checked' : ''}> Dynamic source (load from file)</label>
       </div>
       <div id="c-dyn-opts" style="display:${c.dynamic ? 'block' : 'none'}; padding: 8px; background: #333; margin-top:4px; border-radius: 4px;">
-        <label>File path</label>
+        <label>Source from terminal (reads from that terminal's /tmp dir)</label>
+        ${terminalElementPickerHTML('c-from-term-id', c.fromTerminalId || '')}
+        <label style="margin-top:6px">Source from shared context (overrides the picker above; reads from the named tmp context any terminal populated)</label>
+        <input type="text" id="c-from-context" value="${escAttr(c.fromContext || '')}" placeholder="e.g. demo  —  letters/digits/._- only">
+        <label style="margin-top:6px">File path${(c.fromTerminalId || c.fromContext) ? ' (relative to tmp dir / context dir)' : ''}</label>
         <div class="inline-pick">
           <input type="text" id="c-file" value="${escAttr(c.file || '')}" placeholder="e.g. main.go">
-          <button id="c-file-browse" type="button" title="Pick file">Browse…</button>
+          <button id="c-file-browse" type="button" title="${(c.fromTerminalId || c.fromContext) ? 'Browse the tmp / context dir' : 'Pick from assets/'}">Browse…</button>
         </div>
         <div class="grid-2" style="margin-top:4px">
           <div><label>Start line</label><input type="number" id="c-start" value="${c.startLine || 1}" min="1"></div>
@@ -5450,6 +5573,13 @@ function contentEditorHTML(el) {
       </div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-show-exit" ${c.showExitCode ? 'checked' : ''}> Show exit code</label>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-usetmp" ${c.useTmp ? 'checked' : ''}> Run in fresh <code>/tmp/slides-&lt;id&gt;</code> (cwd is relative to it)</label>
+      </div>
+      <div style="margin-top:6px">
+        <label>Shared context (optional, with useTmp): terminals with the same name share one dir under the global tmp root</label>
+        <input type="text" id="c-tmpctx" value="${escAttr(c.context || '')}" placeholder="e.g. demo  —  letters/digits/._- only">
       </div>
       <label style="margin-top:6px">Run button position</label>
       <div class="btn-group" id="c-runh-grp">
@@ -5962,6 +6092,83 @@ function renderActionsPanel() {
   wireSlideActionsInspector(sl);
 }
 
+// wirePanelResize gives the rail (slide thumbnails) and inspector (right
+// properties pane) draggable edges so authors can size them to taste. The
+// chosen widths persist to localStorage so each browser remembers its layout
+// across reloads. Bounds keep either side from squeezing the canvas to
+// nothing.
+function wirePanelResize() {
+  const app = document.querySelector('.app');
+  if (!app) return;
+  const RAIL_KEY = 'slides:editor:railW';
+  const INSP_KEY = 'slides:editor:inspectorW';
+  const apply = (cssVar, lsKey) => {
+    const v = parseInt(localStorage.getItem(lsKey) || '', 10);
+    if (Number.isFinite(v) && v > 0) app.style.setProperty(cssVar, v + 'px');
+  };
+  try { apply('--rail-w',     RAIL_KEY); } catch {}
+  try { apply('--inspector-w', INSP_KEY); } catch {}
+
+  function attach(handleId, cssVar, lsKey, min, max, fromLeft) {
+    const handle = document.getElementById(handleId);
+    if (!handle) return;
+    handle.addEventListener('mousedown', e => {
+      e.preventDefault();
+      handle.classList.add('dragging');
+      const startX = e.clientX;
+      const startW = parseInt(getComputedStyle(app).getPropertyValue(cssVar), 10) || 0;
+      const onMove = ev => {
+        const dx = ev.clientX - startX;
+        let w = fromLeft ? startW + dx : startW - dx;
+        if (w < min) w = min;
+        if (w > max) w = max;
+        app.style.setProperty(cssVar, w + 'px');
+        // The grid's 1fr canvas column resizes automatically, but the slide
+        // preview inside is scaled via transform: scale() set by fitCanvas.
+        // Recompute it live so the slide stays centered and uses every pixel
+        // the user just freed up (or gives back the space they took).
+        if (typeof fitCanvas === 'function') fitCanvas();
+      };
+      const onUp = () => {
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        handle.classList.remove('dragging');
+        const w = parseInt(getComputedStyle(app).getPropertyValue(cssVar), 10);
+        if (Number.isFinite(w) && w > 0) {
+          try { localStorage.setItem(lsKey, String(w)); } catch {}
+        }
+      };
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
+    // Double-click resets to the CSS default (clears the override).
+    handle.addEventListener('dblclick', () => {
+      app.style.removeProperty(cssVar);
+      try { localStorage.removeItem(lsKey); } catch {}
+      if (typeof fitCanvas === 'function') fitCanvas();
+    });
+  }
+
+  attach('rail-handle',      '--rail-w',      RAIL_KEY, 140, 600, true);
+  attach('inspector-handle', '--inspector-w', INSP_KEY, 200, 800, false);
+
+  // Rail thumbnails scale their inner .slide-canvas via a transform set once
+  // by fitThumb at render time. When the rail itself changes width (handle
+  // drag, double-click reset, window resize) the scale is stale until the
+  // rail re-renders. A ResizeObserver on the rail re-fits every visible
+  // thumb in place, no rebuild required.
+  if (typeof ResizeObserver === 'function') {
+    const rail = document.querySelector('.rail');
+    if (rail) {
+      const ro = new ResizeObserver(() => {
+        if (typeof fitThumb !== 'function') return;
+        document.querySelectorAll('#rail-list .thumb-frame').forEach(fitThumb);
+      });
+      ro.observe(rail);
+    }
+  }
+}
+
 function initActionsPanel() {
   wireActionsPanelChrome();
   renderActionsPanel();
@@ -5991,17 +6198,9 @@ function wireKbPanelChrome() {
   panel.dataset.wired = '1';
 
   const saved = loadKbPanelState() || {};
-  const w = clampInt(saved.w, 280, Math.max(280, window.innerWidth - 40), 360);
-  const h = clampInt(saved.h, 200, Math.max(200, window.innerHeight - 40), 360);
-  const defX = Math.max(16, window.innerWidth - w - 16);
-  const defY = 80;
-  const x = clampInt(saved.x, 0, Math.max(0, window.innerWidth - 60), defX);
-  const y = clampInt(saved.y, 0, Math.max(0, window.innerHeight - 60), defY);
-  Object.assign(panel.style, {
-    left: x + 'px', top: y + 'px',
-    right: 'auto', bottom: 'auto',
-    width: w + 'px', height: h + 'px',
-  });
+  // Keybindings opens fullscreen — matching the Deck panel. Drag/resize
+  // still work during the session, but every open re-snaps to the viewport.
+  fitKbPanelToViewport(panel);
   if (saved.open) panel.hidden = false;
 
   function persist() {
@@ -6064,10 +6263,42 @@ function wireKbPanelChrome() {
   if (toggle) {
     toggle.onclick = () => {
       panel.hidden = !panel.hidden;
-      if (!panel.hidden) renderKbPanel();
+      if (!panel.hidden) {
+        fitKbPanelToViewport(panel);
+        renderKbPanel();
+      }
       persist();
     };
   }
+
+  // Keep the panel filling the viewport when the window resizes while it's
+  // open, unless the user has dragged/resized away from fullscreen.
+  window.addEventListener('resize', () => {
+    if (panel.hidden) return;
+    if (kbPanelIsFullscreen(panel)) fitKbPanelToViewport(panel);
+  });
+}
+
+// fitKbPanelToViewport snaps the keybindings panel to fill the whole window.
+// Called on init, on toggle-open, and on viewport resize when the panel
+// hasn't been manually moved.
+function fitKbPanelToViewport(panel) {
+  Object.assign(panel.style, {
+    left: '0px', top: '0px',
+    right: 'auto', bottom: 'auto',
+    width:  window.innerWidth  + 'px',
+    height: window.innerHeight + 'px',
+  });
+}
+
+// kbPanelIsFullscreen reports whether the panel still occupies the whole
+// viewport. Dragging or resizing breaks this, and that's the signal we use
+// to stop auto-resizing on window resize.
+function kbPanelIsFullscreen(panel) {
+  const r = panel.getBoundingClientRect();
+  return r.left <= 1 && r.top <= 1 &&
+         Math.abs(r.width  - window.innerWidth)  <= 2 &&
+         Math.abs(r.height - window.innerHeight) <= 2;
 }
 
 const KB_LABELS = { next: 'Next slide', prev: 'Previous slide', run: 'Run', menu: 'Open menu' };
@@ -7275,6 +7506,7 @@ function wireElementInspector(el) {
       };
       wireSelectArrows('c-theme', 'c-theme-prev', 'c-theme-next');
       $('c-edit').onchange = () => { el.content.editable = $('c-edit').checked; markDirty(); renderCanvas(); };
+      $('c-scroll-end').onchange = () => { el.content.scrollToEnd = $('c-scroll-end').checked; markDirty(); renderCanvas(); };
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
       $('c-dyn').onchange = () => {
         el.content.dynamic = $('c-dyn').checked;
@@ -7284,13 +7516,37 @@ function wireElementInspector(el) {
       };
       $('c-file').oninput = () => { el.content.file = $('c-file').value; markDirty(); renderCanvas(); };
       $('c-file-browse').onclick = async () => {
-        const picked = await openAssetPicker({ mode: 'pick' });
+        // In tmp/context mode the path is relative to a terminal run's tmp dir
+        // or a named context dir, so browse those listings instead of assets/.
+        // Context takes precedence over a terminal binding (mirrors the render
+        // side). Picks come back as bare relative paths — no asset prefix.
+        let source = null;
+        const slideID = state.currentSlide && state.currentSlide.id;
+        if (el.content.fromContext) {
+          const ctx = el.content.fromContext;
+          source = tmpFileSource(() => api.contextFiles(ctx), `context “${ctx}”`);
+        } else if (el.content.fromTerminalId && slideID) {
+          const tid = el.content.fromTerminalId;
+          source = tmpFileSource(() => api.terminalFiles(slideID, tid), 'the terminal run');
+        }
+        const picked = await openAssetPicker(source ? { mode: 'pick', source } : { mode: 'pick' });
         if (picked) {
-          el.content.file = stripAssetPrefix(picked);
+          el.content.file = source ? picked : stripAssetPrefix(picked);
           $('c-file').value = el.content.file;
           commitDirty(); renderCanvas();
         }
       };
+      $('c-from-term-id').onchange = () => {
+        const v = $('c-from-term-id').value;
+        if (v) el.content.fromTerminalId = v; else delete el.content.fromTerminalId;
+        markDirty(); renderCanvas(); renderInspector();
+      };
+      $('c-from-context').oninput = () => {
+        const v = $('c-from-context').value.trim();
+        if (v) el.content.fromContext = v; else delete el.content.fromContext;
+        markDirty(); renderCanvas();
+      };
+      $('c-from-context').onchange = () => { renderInspector(); };
       $('c-start').oninput = () => { el.content.startLine = parseInt($('c-start').value, 10) || 1; markDirty(); renderCanvas(); };
       $('c-lines').oninput = () => { el.content.lines = parseInt($('c-lines').value, 10) || 0; markDirty(); renderCanvas(); };
       $('c-savefile').oninput = () => { el.content.saveFile = $('c-savefile').value; markDirty(); };
@@ -7362,6 +7618,8 @@ function wireElementInspector(el) {
       $('c-auto').onchange = () => { el.content.autoRun = $('c-auto').checked; markDirty(); };
       $('c-hide').onchange = () => { el.content.hideCommand = $('c-hide').checked; markDirty(); renderCanvas(); };
       $('c-show-exit').onchange = () => { el.content.showExitCode = $('c-show-exit').checked; markDirty(); };
+      $('c-usetmp').onchange = () => { el.content.useTmp = $('c-usetmp').checked; markDirty(); renderCanvas(); };
+      $('c-tmpctx').oninput = () => { el.content.context = $('c-tmpctx').value.trim(); markDirty(); renderCanvas(); };
       $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
         el.content.runButtonH = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
       });
@@ -7382,6 +7640,8 @@ function wireElementInspector(el) {
         out.style.display = 'block';
         out.textContent = '';
         runTerminalCommand(el.content.command, el.content.cwd, {
+          useTmp: !!el.content.useTmp,
+          context: el.content.context || '',
           onLine: (line, stream) => {
             const span = document.createElement('div');
             if (stream === 'stderr') span.style.color = '#ff8888';
@@ -7845,9 +8105,10 @@ function addElement(type) {
   if (w > frameW) w = Math.max(40, Math.floor(frameW * 0.8));
   if (h > frameH) h = Math.max(40, Math.floor(frameH * 0.8));
   const maxZ = owner.reduce((m, e) => Math.max(m, e.z || 0), 0);
-  // Code reads left-to-right top-to-bottom; centering it inside the box is
-  // almost never what an author wants. Other element types default to centered.
-  const defaultAlign = type === 'code'
+  // Code and terminal read left-to-right top-to-bottom; centering them
+  // inside the box is almost never what an author wants. Other element
+  // types default to centered.
+  const defaultAlign = (type === 'code' || type === 'terminal')
     ? { h: 'left', v: 'top' }
     : { h: 'center', v: 'middle' };
   const el = {
@@ -8663,7 +8924,11 @@ setInterval(() => {
   if (!dynCodes.length) return;
 
   dynCodes.forEach(el => {
-    api.file(el.content.file).then(text => {
+    const slideID = state.currentSlide && state.currentSlide.id;
+    const fetchP = el.content.fromTerminalId && slideID
+      ? api.terminalFile(slideID, el.content.fromTerminalId, el.content.file)
+      : api.file(el.content.file);
+    fetchP.then(text => {
       const node = document.querySelector(`.el[data-id="${el.id}"] code`);
       if (!node) return;
 
@@ -8697,6 +8962,7 @@ window.addEventListener('DOMContentLoaded', () => {
   if (localStorage.getItem('slides.theme') === 'light') document.body.classList.add('light');
   $('deck-title').oninput = markDirty;
   wireAssetModal();
+  wirePanelResize();
 
   // add-element menu
   const menu = $('add-menu');
@@ -8892,7 +9158,7 @@ function wireAssetModal() {
   $('asset-modal-close').onclick = () => closeAssetPicker(null);
   $('asset-cancel').onclick = () => closeAssetPicker(null);
   $('asset-pick').onclick = () => {
-    if (assetPicker.selected) closeAssetPicker('/' + assetPicker.selected);
+    if (assetPicker.selectedItem) closeAssetPicker(assetPicker.source.resolveValue(assetPicker.selectedItem));
   };
   $('asset-modal').querySelector('.modal-backdrop').onclick = () => closeAssetPicker(null);
 
@@ -8958,6 +9224,7 @@ function wireAssetModal() {
   });
   // Upload from inside the modal.
   $('asset-upload').onchange = async e => {
+    if (!assetPicker.source.manage) return;
     const files = [...e.target.files];
     e.target.value = '';
     if (!files.length) return;
@@ -8969,21 +9236,22 @@ function wireAssetModal() {
     await refreshAssets();
     if (firstPath && assetPicker.mode === 'pick') {
       assetPicker.selected = firstPath;
+      assetPicker.selectedItem = assetPicker.assets.find(a => a.path === firstPath) || null;
       $('asset-pick').disabled = false;
       renderAssetGrid();
     }
   };
-  // Drop files onto the modal body.
+  // Drop files onto the modal body (uploads — assets source only).
   const body = $('asset-grid');
   ['dragenter', 'dragover'].forEach(ev => body.addEventListener(ev, e => {
-    if (e.dataTransfer?.types?.includes('Files')) {
+    if (assetPicker.source.manage && e.dataTransfer?.types?.includes('Files')) {
       e.preventDefault();
       body.classList.add('drag-target');
     }
   }));
   ['dragleave', 'drop'].forEach(ev => body.addEventListener(ev, () => body.classList.remove('drag-target')));
   body.addEventListener('drop', async e => {
-    if (!e.dataTransfer?.files?.length) return;
+    if (!assetPicker.source.manage || !e.dataTransfer?.files?.length) return;
     e.preventDefault();
     for (const f of e.dataTransfer.files) await uploadFile(f, assetPicker.currentPath);
     await refreshAssets();
@@ -9012,6 +9280,26 @@ function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
 // Build a <select> listing every code element on the current slide. Each
 // option's value is the element's id; the label is a short preview of the
 // source plus a 6-char id chip so duplicates are still distinguishable.
+function terminalElementPickerHTML(id, selectedID) {
+  const sl = state.currentSlide;
+  const terms = sl ? sl.elements.filter(e => e.type === 'terminal') : [];
+  let opts = `<option value="" ${!selectedID ? 'selected' : ''}>(none)</option>`;
+  for (const e of terms) {
+    const c = e.content || {};
+    const cmd = (c.command || '').trim();
+    const firstLine = cmd.split('\n')[0] || '';
+    const preview = firstLine.length > 40 ? firstLine.slice(0, 40) + '…' : firstLine;
+    const shortID = (e.id || '').slice(0, 6);
+    const tag = c.useTmp ? ' [tmp]' : '';
+    const label = `${shortID}${tag} — ${preview || '(empty)'}`;
+    opts += `<option value="${escAttr(e.id)}" ${e.id === selectedID ? 'selected' : ''}>${escHTML(label)}</option>`;
+  }
+  if (selectedID && !terms.some(e => e.id === selectedID)) {
+    opts += `<option value="${escAttr(selectedID)}" selected>${escHTML(selectedID)} (not on this slide)</option>`;
+  }
+  return `<select id="${id}" style="width:100%">${opts}</select>`;
+}
+
 function codeElementPickerHTML(id, selectedID) {
   const sl = state.currentSlide;
   const codes = sl ? sl.elements.filter(e => e.type === 'code') : [];

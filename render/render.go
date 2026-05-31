@@ -156,6 +156,7 @@ func slideHTML(w io.Writer, d model.Deck, sl model.Slide, forPrint bool) {
 
 	fmt.Fprintf(w, `<div class="slide-canvas" data-slide-id="%s"%s style="width:%dpx;height:%dpx;%s">`,
 		html.EscapeString(sl.ID), actionsAttr, d.Canvas.Width, d.Canvas.Height, bg)
+	d.ActiveSlideID = sl.ID
 	for _, el := range sl.Elements {
 		renderElement(w, d, prepareElement(el))
 	}
@@ -885,12 +886,42 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 
 	source := c.Source
 	if c.Dynamic && c.File != "" {
-		// Reads confined to deck's assets/ via os.Root; kernel rejects escapes.
-		content, err := readDynamicAsset(d.Root, c.File)
-		if err == nil {
-			source = sliceLineWindow(content, c.StartLine-1, c.Lines)
+		if c.FromContext != "" {
+			// Bound to a named shared tmp context. Empty pre-run is normal — the
+			// terminal that populates the context broadcasts on finish and the
+			// client refreshes via /api/code/context-file then.
+			if d.TmpContextReader != nil {
+				content, err := d.TmpContextReader(c.FromContext, c.File)
+				if err == nil {
+					source = sliceLineWindow(content, c.StartLine-1, c.Lines)
+				} else {
+					source = ""
+				}
+			} else {
+				source = ""
+			}
+		} else if c.FromTerminalID != "" {
+			// Bound to a terminal's tmp dir. Empty pre-clone is normal — the
+			// client polls /api/code/terminal-file and fills in once a useTmp
+			// run has produced the file.
+			if d.TmpFileReader != nil {
+				content, err := d.TmpFileReader(d.ActiveSlideID, c.FromTerminalID, c.File)
+				if err == nil {
+					source = sliceLineWindow(content, c.StartLine-1, c.Lines)
+				} else {
+					source = ""
+				}
+			} else {
+				source = ""
+			}
 		} else {
-			source = fmt.Sprintf("Error reading file %s: %v", c.File, err)
+			// Reads confined to deck's assets/ via os.Root; kernel rejects escapes.
+			content, err := readDynamicAsset(d.Root, c.File)
+			if err == nil {
+				source = sliceLineWindow(content, c.StartLine-1, c.Lines)
+			} else {
+				source = fmt.Sprintf("Error reading file %s: %v", c.File, err)
+			}
 		}
 	}
 
@@ -950,6 +981,19 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 	}
 	if c.Editable {
 		_, _ = io.WriteString(b, ` data-editable="1"`)
+	}
+	if c.ScrollToEnd {
+		_, _ = io.WriteString(b, ` data-scroll-end="1"`)
+	}
+	if c.FromTerminalID != "" {
+		_, _ = io.WriteString(b, ` data-from-terminal-id="`)
+		writeEsc(b, c.FromTerminalID)
+		_, _ = io.WriteString(b, `"`)
+	}
+	if c.FromContext != "" {
+		_, _ = io.WriteString(b, ` data-from-context="`)
+		writeEsc(b, c.FromContext)
+		_, _ = io.WriteString(b, `"`)
 	}
 	_, _ = io.WriteString(b, ` style="`)
 	writeElementStyle(b, el)
@@ -1267,7 +1311,7 @@ func renderIframe(b io.Writer, el model.Element, c model.IframeContent) {
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` style="`)
 	writeElementStyle(b, el)
-	_, _ = io.WriteString(b, `position:relative;">`)
+	_, _ = io.WriteString(b, `">`)
 	if strings.TrimSpace(c.URL) == "" {
 		_, _ = io.WriteString(b, `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#888;background:#1a1a1a;font:14px system-ui;">No URL set</div></div>`)
 		return
@@ -1485,7 +1529,7 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` style="`)
 	writeElementStyle(b, el)
-	_, _ = io.WriteString(b, `position:relative;"><div class="el-terminal-box" data-el-id="`)
+	_, _ = io.WriteString(b, `"><div class="el-terminal-box" data-el-id="`)
 	writeEsc(b, el.ID)
 	_, _ = io.WriteString(b, `" data-cmd="`)
 	writeEsc(b, c.Command)
@@ -1510,6 +1554,14 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	if c.ShowExitCode {
 		_, _ = io.WriteString(b, ` data-show-exit="1"`)
 	}
+	if c.UseTmp {
+		_, _ = io.WriteString(b, ` data-use-tmp="1"`)
+	}
+	if c.Context != "" {
+		_, _ = io.WriteString(b, ` data-tmp-context="`)
+		writeEsc(b, c.Context)
+		_, _ = io.WriteString(b, `"`)
+	}
 	_, _ = io.WriteString(b, ` style="width:100%;height:100%;box-sizing:border-box;padding:16px;background:`)
 	writeEsc(b, bg)
 	_, _ = io.WriteString(b, `;color:`)
@@ -1526,7 +1578,45 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 		writeEsc(b, c.Command)
 		_, _ = io.WriteString(b, `</div>`)
 	}
-	_, _ = io.WriteString(b, `<div class="el-terminal-out"></div></div></div>`)
+	_, _ = io.WriteString(b, `<div class="el-terminal-out">`)
+	// Bake the most recent run into the HTML so print and the initial viewer
+	// render show output without waiting on a client-side fetch. The viewer's
+	// JS replay still overwrites this once /api/terminal/output answers, so
+	// later runs of the same element keep updating live.
+	if d.TerminalRunReader != nil {
+		if run, ok := d.TerminalRunReader(d.ActiveSlideID, el.ID); ok {
+			for _, ln := range run.Lines {
+				_, _ = io.WriteString(b, `<div`)
+				switch ln.Stream {
+				case "stderr":
+					_, _ = io.WriteString(b, ` style="color:#ff8888;"`)
+				case "status":
+					col := ln.Color
+					if col == "" {
+						col = "#bbb"
+					}
+					_, _ = io.WriteString(b, ` style="color:`)
+					writeEsc(b, col)
+					_, _ = io.WriteString(b, `;opacity:.85;"`)
+				}
+				_, _ = io.WriteString(b, `>`)
+				writeEsc(b, ln.Text)
+				_, _ = io.WriteString(b, `</div>`)
+			}
+			if c.ShowExitCode {
+				col := "#88ff88"
+				if run.Exit != 0 {
+					col = "#ff8888"
+				}
+				_, _ = io.WriteString(b, `<div style="color:`)
+				_, _ = io.WriteString(b, col)
+				_, _ = io.WriteString(b, `;opacity:.85;">[exit `)
+				writeInt(b, run.Exit)
+				_, _ = io.WriteString(b, `]</div>`)
+			}
+		}
+	}
+	_, _ = io.WriteString(b, `</div></div></div>`)
 }
 
 func orDef(s, def string) string {

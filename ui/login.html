@@ -60,17 +60,24 @@
   <h1 id="title">Unlock</h1>
   <p id="subtitle"></p>
 
-  <label for="user" id="user-label">Email</label>
-  <input type="text" id="user" autocomplete="username">
+  <!-- A real <form> with submit handling is what password managers
+       (KeePassXC, 1Password, Bitwarden, browser built-ins) listen for
+       to offer "save credentials". The action attribute is overridden
+       by JS but supplies a same-origin URL so the plugin can match
+       saved entries on a domain+path basis. -->
+  <form id="login-form" action="/api/passcode/verify" method="post" autocomplete="on">
+    <label for="user" id="user-label">Email</label>
+    <input type="text" id="user" name="username" autocomplete="username">
 
-  <label for="pass">Passcode</label>
-  <input type="password" id="pass" placeholder="••••••••" autocomplete="current-password">
+    <label for="pass">Passcode</label>
+    <input type="password" id="pass" name="password" placeholder="••••••••" autocomplete="current-password">
 
-  <!-- Deck-configured extra inputs (phone, ID, etc.) are injected here
-       at boot when /api/viewer/status returns a non-empty `fields`. -->
-  <div id="extra-fields"></div>
+    <!-- Deck-configured extra inputs (phone, ID, etc.) are injected here
+         at boot when /api/viewer/status returns a non-empty `fields`. -->
+    <div id="extra-fields"></div>
 
-  <button id="btn">Sign In</button>
+    <button id="btn" type="submit">Sign In</button>
+  </form>
   <div id="err"></div>
 </div>
 
@@ -118,7 +125,11 @@
       $('user-label').textContent = 'Email';
       $('user').setAttribute('type', 'email');
       $('user').setAttribute('placeholder', 'you@example.com');
-      if (status.username) $('user').value = status.username;
+      // Prefill from per-browser memory only, never from server state —
+      // the deck's .passcode.json holds the *initial* creator's email and
+      // would otherwise leak across everyone who shares the deck.
+      const remembered = localStorage.getItem('slides:lastUser') || '';
+      if (remembered) $('user').value = remembered;
       $('user').focus();
       return;
     }
@@ -143,6 +154,8 @@
       $('user').setAttribute('type', 'text');
       $('user').setAttribute('placeholder', 'username');
     }
+    const remembered = localStorage.getItem('slides:lastUser') || '';
+    if (remembered) $('user').value = remembered;
     renderExtraFields(viewerStatus.fields || []);
     $('user').focus();
   }
@@ -168,9 +181,6 @@
       inp.dataset.fieldName = f.name;
       if (f.required) inp.dataset.required = '1';
       if (f.placeholder) inp.placeholder = f.placeholder;
-      inp.addEventListener('keydown', e => {
-        if (e.key === 'Enter') submit();
-      });
       wrap.appendChild(inp);
     });
   }
@@ -211,6 +221,10 @@
       sessionStorage.setItem('slides:authToken', j.token);
       sessionStorage.setItem('slides:authCsrf',  j.csrf);
       sessionStorage.setItem('slides:authUser',  j.username || username);
+      // Remember on this browser only — used to prefill the user field on
+      // the next visit. localStorage so it survives tab close; intentionally
+      // not shared with sessionStorage (which is per-tab/session).
+      localStorage.setItem('slides:lastUser', j.username || username);
       if (j.role) sessionStorage.setItem('slides:authRole', j.role);
       const def = (FLOW === 'editor') ? '/editor' : '/';
       location.href = nextTarget(def);
@@ -219,9 +233,12 @@
     }
   }
 
-  $('btn').onclick = submit;
-  [$('user'), $('pass')].forEach(inp => {
-    inp.onkeydown = e => { if (e.key === 'Enter') submit(); };
+  // Submitting via the form (not a button onclick) is what triggers the
+  // password-manager "save?" prompt. preventDefault keeps the JS fetch
+  // flow intact while still letting the browser observe the submit.
+  $('login-form').addEventListener('submit', e => {
+    e.preventDefault();
+    submit();
   });
 
   boot();

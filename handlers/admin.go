@@ -128,6 +128,55 @@ func sanitizeAuthFields(in []model.ViewerAuthField) []model.ViewerAuthField {
 	return out
 }
 
+// changeAdminPasscode rotates the admin (editor) passcode. Body shape:
+// {oldPasscode: "...", newPasscode: "..."}. The caller must already be
+// authenticated, AND must prove possession of the current passcode — that
+// way a stolen session token alone can't lock the legitimate admin out by
+// changing the on-disk passcode.
+//
+// The stored Username is preserved across the rotation. Existing sessions
+// stay valid; if the admin wants to force a re-login on other tabs they
+// should restart the server (cleans the in-memory token map).
+func (d *deps) changeAdminPasscode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		OldPasscode string `json:"oldPasscode"`
+		NewPasscode string `json:"newPasscode"`
+	}
+	if !decodeJSON(w, r, maxBodySmall, &req) {
+		return
+	}
+	if len(req.NewPasscode) < 6 {
+		http.Error(w, "new passcode too short (min 6 chars)", http.StatusBadRequest)
+		return
+	}
+	p, set, err := d.st.ReadPasscode()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	if !set {
+		http.Error(w, "passcode not configured", http.StatusBadRequest)
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(p.Hash), []byte(req.OldPasscode)); err != nil {
+		// Match the timing-mask behavior of passcodeVerify so an attacker
+		// with a hijacked session can't distinguish wrong-old from accepted.
+		time.Sleep(150 * time.Millisecond)
+		http.Error(w, "incorrect current passcode", http.StatusUnauthorized)
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPasscode), 12)
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	if err := d.st.WritePasscode(store.Passcode{Username: p.Username, Hash: string(hash)}); err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // putViewerPasscode (re)sets the shared-mode viewer passcode. Body shape:
 // {passcode: "..."}. Bcrypt-hashed on the way in. Idempotent — calling
 // twice with the same input is fine.
@@ -339,6 +388,26 @@ var adminHTML = []byte(`<!doctype html>
       <thead><tr id="conn-head"></tr></thead>
       <tbody id="rows"></tbody>
     </table>
+  </section>
+
+  <section>
+    <h2>Admin Passcode</h2>
+    <div id="ap-err" class="err"></div>
+    <div class="mode-help" style="margin:-4px 0 12px;">Rotates the editor passcode stored in <code>.passcode.json</code>. You must enter the current passcode to confirm.</div>
+    <div class="row">
+      <label for="ap-old">Current</label>
+      <input type="password" id="ap-old" autocomplete="current-password" placeholder="current passcode">
+    </div>
+    <div class="row">
+      <label for="ap-new">New</label>
+      <input type="password" id="ap-new" autocomplete="new-password" placeholder="new passcode (min 6)">
+    </div>
+    <div class="row">
+      <label for="ap-new2">Confirm</label>
+      <input type="password" id="ap-new2" autocomplete="new-password" placeholder="repeat new passcode">
+      <button id="ap-save" class="primary">Change passcode</button>
+      <span id="ap-saved" class="ok"></span>
+    </div>
   </section>
 
   <section>
@@ -777,6 +846,28 @@ var adminHTML = []byte(`<!doctype html>
       applyModeUI(mode);
       flash('va-mode-saved', 'saved');
     } catch (e) { $('va-err').textContent = e.message; }
+  };
+
+  $('ap-save').onclick = async () => {
+    const oldPass = $('ap-old').value;
+    const newPass = $('ap-new').value;
+    const newPass2 = $('ap-new2').value;
+    $('ap-err').textContent = '';
+    if (!oldPass) { $('ap-err').textContent = 'Enter your current passcode.'; return; }
+    if (!newPass || newPass.length < 6) { $('ap-err').textContent = 'New passcode must be at least 6 characters.'; return; }
+    if (newPass !== newPass2) { $('ap-err').textContent = 'New passcode and confirmation do not match.'; return; }
+    if (newPass === oldPass) { $('ap-err').textContent = 'New passcode is the same as the current one.'; return; }
+    try {
+      const r = await SlidesAuth.authedFetch('/api/passcode/change', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oldPasscode: oldPass, newPasscode: newPass }),
+      });
+      if (!r.ok) { $('ap-err').textContent = (await r.text()) || ('HTTP ' + r.status); return; }
+      $('ap-old').value = '';
+      $('ap-new').value = '';
+      $('ap-new2').value = '';
+      flash('ap-saved', 'changed');
+    } catch (e) { $('ap-err').textContent = e.message; }
   };
 
   $('va-shared-save').onclick = async () => {

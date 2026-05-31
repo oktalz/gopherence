@@ -49,13 +49,34 @@ html, body {
 }
 
 .app {
+  /* Widths of the side panes. Defaults are the original sizes +20%. JS
+   * (wirePanelResize) reads localStorage on load and overrides these so
+   * each browser remembers the author's preferred layout. */
+  --rail-w: 264px;
+  --inspector-w: 336px;
   display: grid;
   grid-template-rows: 44px 1fr;
-  grid-template-columns: 220px 1fr 280px;
+  grid-template-columns: var(--rail-w) 5px 1fr 5px var(--inspector-w);
   grid-template-areas:
-    "toolbar toolbar toolbar"
-    "rail    canvas  inspector";
+    "toolbar toolbar      toolbar toolbar          toolbar"
+    "rail    rail-handle  canvas  inspector-handle inspector";
   height: 100vh;
+}
+
+/* Drag bars between rail/canvas and canvas/inspector. Thin neutral by
+ * default; highlight on hover and while a drag is in progress so the
+ * affordance is obvious. */
+.rail-handle, .inspector-handle {
+  background: var(--border);
+  cursor: ew-resize;
+  user-select: none;
+  transition: background 0.15s;
+}
+.rail-handle      { grid-area: rail-handle; }
+.inspector-handle { grid-area: inspector-handle; }
+.rail-handle:hover, .rail-handle.dragging,
+.inspector-handle:hover, .inspector-handle.dragging {
+  background: var(--accent, #007acc);
 }
 
 .toolbar {
@@ -616,12 +637,12 @@ html, body {
   border-left: 1px solid var(--border);
   overflow-y: auto;
   padding: 12px;
-  font-size: 13px;
+  font-size: 20px;
 }
 
 .inspector h3 {
   margin: 0 0 8px;
-  font-size: 12px;
+  font-size: 18px;
   text-transform: uppercase;
   color: var(--fg-muted);
   letter-spacing: 0.5px;
@@ -631,7 +652,7 @@ html, body {
  * Defeats the parent h3's uppercase + letter-spacing so case-sensitive IDs
  * (ULIDs, "el-1") read correctly, and uses a monospace font for clarity. */
 .inspector h3 .hdr-id {
-  font-size: 10px;
+  font-size: 15px;
   font-weight: normal;
   text-transform: none;
   letter-spacing: 0;
@@ -650,7 +671,7 @@ html, body {
 
 .inspector label {
   display: block;
-  font-size: 11px;
+  font-size: 17px;
   color: var(--fg-muted);
   margin-bottom: 2px;
 }
@@ -667,7 +688,7 @@ html, body {
   border-radius: 3px;
   padding: 4px 6px;
   font: inherit;
-  font-size: 12px;
+  font-size: 18px;
   width: 100%;
   box-sizing: border-box;
 }
@@ -763,6 +784,8 @@ html, body {
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   gap: 10px;
   align-content: start;
+  align-items: start;   /* keep tiles at their 4:3 aspect-ratio instead of
+                           stretching to fill a sparse row's height */
 }
 
 .modal-body.drag-target {
@@ -786,7 +809,13 @@ html, body {
   border-radius: 4px;
   overflow: hidden;
   cursor: pointer;
+  /* aspect-ratio only sizes the box when content is shorter than the implied
+     height; a file-icon label long enough to wrap pushes min-content past it
+     and the tile grows tall. Pin the height (and min-height:0) so the box is
+     fixed regardless of content and overflow:hidden clips the rest. */
   aspect-ratio: 4 / 3;
+  height: 105px;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -802,9 +831,12 @@ html, body {
 }
 
 .asset-tile .file-icon {
-  font-size: 36px;
+  font-size: 20px;
+  letter-spacing: 1px;
   color: #666;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+  line-height: 1;
 }
 
 .asset-tile .name {
@@ -966,17 +998,17 @@ html, body {
 }
 .actions-panel-title {
   font-weight: 700;
-  font-size: 13px;
+  font-size: 20px;
 }
 .actions-panel-count {
-  font-size: 11px;
+  font-size: 17px;
   color: var(--fg-muted);
 }
 .actions-panel-close {
   background: transparent;
   color: var(--fg);
   border: 0;
-  font-size: 18px;
+  font-size: 27px;
   line-height: 1;
   padding: 2px 6px;
   cursor: pointer;
@@ -988,14 +1020,14 @@ html, body {
   flex: 1 1 auto;
   overflow: auto;
   padding: 8px 10px;
-  font-size: 12px;
+  font-size: 18px;
 }
 /* Reuse the inspector's row / grid layouts so the action editor inside
  * the floating panel looks identical to its old in-inspector home. */
 .actions-panel-body .row { display: flex; gap: 6px; margin-top: 6px; }
 .actions-panel-body label {
   display: block;
-  font-size: 11px;
+  font-size: 17px;
   color: var(--fg-muted);
   margin-bottom: 2px;
 }
@@ -1010,7 +1042,7 @@ html, body {
   border-radius: 3px;
   padding: 4px 6px;
   font: inherit;
-  font-size: 12px;
+  font-size: 18px;
 }
 .actions-panel-body button {
   background: var(--bg-button);
@@ -1020,7 +1052,7 @@ html, body {
   padding: 4px 8px;
   cursor: pointer;
   font: inherit;
-  font-size: 12px;
+  font-size: 18px;
 }
 .actions-panel-body button:hover { background: var(--bg-button-hover); }
 .actions-panel-body .grid-2 {
@@ -1030,7 +1062,7 @@ html, body {
 }
 .actions-panel-body .empty-msg {
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 17px;
   font-style: italic;
 }
 

@@ -173,6 +173,7 @@ func Start(cfg config.Config) error {
 	if !isLoopback(cfg.Addr) {
 		log.Printf("slides: WARNING — bound to %q which is reachable beyond localhost. The terminal endpoint runs arbitrary shell on this host; only do this on a trusted network.", cfg.Addr)
 	}
+	log.Printf("slides: useTmp terminal runs are created under %s/slides-<ulid> (per-run fresh dir, or named-context subdir under one shared root; exact path is logged when a run starts)", os.TempDir())
 	addr := cfg.Addr + ":" + strconv.Itoa(cfg.Port)
 	srv := &http.Server{
 		Addr:    addr,

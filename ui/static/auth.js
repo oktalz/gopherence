@@ -91,7 +91,10 @@
   const setToken = (t, csrf, u) => {
     if (t)    sessionStorage.setItem(TOKEN_KEY, t);    else sessionStorage.removeItem(TOKEN_KEY);
     if (csrf) sessionStorage.setItem(CSRF_KEY, csrf);  else sessionStorage.removeItem(CSRF_KEY);
-    if (u)    sessionStorage.setItem(USER_KEY, u);
+    if (u) {
+      sessionStorage.setItem(USER_KEY, u);
+      localStorage.setItem('slides:lastUser', u);
+    }
   };
 
   // ---------- Modal ----------
@@ -164,7 +167,14 @@
   function showModal(state) {
     ensureModal();
     const $ = id => modalEl.querySelector('#' + id);
-    $('auth-user').value = state.username || sessionStorage.getItem(USER_KEY) || '';
+    // Prefill from this tab's active session first (re-prompt after token
+    // expiry should land on the same user), then this browser's last
+    // sign-in. Never the server's stored username — that's the deck's
+    // initial creator and is shared across every visitor.
+    $('auth-user').value = state.username
+      || sessionStorage.getItem(USER_KEY)
+      || localStorage.getItem('slides:lastUser')
+      || '';
     $('auth-pass').value = '';
     showError('');
     modalEl.style.display = 'flex';
@@ -204,7 +214,7 @@
     if (status.noAdmin) return 'no-admin';
     return new Promise(resolve => {
       modalResolve = resolve;
-      showModal({ username: status.username });
+      showModal({});
     });
   }
 

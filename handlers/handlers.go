@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -102,6 +100,29 @@ type deps struct {
 	// Per-IP rate limiter for POST /api/passcode/verify. In-memory only.
 	verifyRL *rateLimiter
 
+	// Tmp dirs created by runTerminal in useTmp mode. Each entry is an absolute
+	// path under os.TempDir(); Shutdown removes them all. Bounded only by the
+	// number of runs in a session — fine for a local dev tool.
+	//
+	// tmpCurrent is the latest tmp dir per (slideID:elID). Code elements with
+	// FromTerminalID set read from this — re-running a terminal points the
+	// code element at the freshly created dir while leaving older dirs
+	// inspectable on disk until shutdown.
+	tmpMu      sync.Mutex
+	tmpDirs    []string
+	tmpCurrent map[string]string
+	// tmpRoot is the /tmp/slides-<ID> dir that hosts every named "context"
+	// terminal run. Allocated lazily on the first useTmp+context run;
+	// subsequent runs reuse it. Empty until first use.
+	//
+	// tmpRootPersistent records whether the current tmpRoot is the deck's
+	// persistent root (ID stored in deck.json, survives restarts) or an
+	// ephemeral per-process one. Persistent roots are NOT cleaned on Shutdown
+	// (that's the whole point of persisting them); ephemeral roots go through
+	// the tmpDirs cleanup list.
+	tmpRoot           string
+	tmpRootPersistent bool
+
 	// pageGateOK tracks the set of valid `slides_page_ok` cookie values.
 	// See pageGate / issuePageGate. In-memory only — a server restart wipes
 	// every "page-load" credential, which is fine: the user re-logs in and
@@ -174,6 +195,10 @@ type TerminalEvent struct {
 	Stream  string `json:"stream,omitempty"`
 	Text    string `json:"text,omitempty"`
 	Ts      int64  `json:"ts,omitempty"`
+	// Context is the named shared tmp context this run used (if any). Carried
+	// on every kind so subscribers can refresh code elements bound to the
+	// context (data-from-context) when the run finishes.
+	Context string `json:"context,omitempty"`
 }
 
 type SlideEvent struct {
@@ -257,6 +282,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		verifyRL:       newRateLimiter(),
 		pageGateOK:     map[string]struct{}{},
 		viewerGateOK:   map[string]struct{}{},
+		tmpCurrent:     map[string]string{},
 	}
 	d.initPresence()
 
@@ -298,6 +324,10 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /api/asset/refs", d.viewerAPI(d.countAssetRefs))
 	mux.HandleFunc("GET /api/file", d.viewerAPI(d.readFile))
 	mux.HandleFunc("GET /api/terminal/output", d.viewerAPI(d.getTerminalOutput))
+	mux.HandleFunc("GET /api/code/terminal-file", d.viewerAPI(d.getTerminalFile))
+	mux.HandleFunc("GET /api/code/context-file", d.viewerAPI(d.getContextFile))
+	mux.HandleFunc("GET /api/code/terminal-files", d.viewerAPI(d.listTerminalFiles))
+	mux.HandleFunc("GET /api/code/context-files", d.viewerAPI(d.listContextFiles))
 	mux.HandleFunc("GET /api/terminal/events", d.viewerAPI(d.terminalEvents))
 	mux.HandleFunc("GET /api/slide/events", d.viewerAPI(d.slideEvents))
 	mux.HandleFunc("GET /api/slide/current", d.viewerAPI(d.slideCurrentState))
@@ -309,6 +339,10 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	// Admin: list connected sessions. Editor-only.
 	mux.HandleFunc("GET /api/admin/connections", d.auth(d.adminConnections))
 
+	// Admin self-service: rotate the editor passcode. Editor-only and
+	// requires re-proving the current passcode in the body.
+	mux.HandleFunc("POST /api/passcode/change", d.auth(d.changeAdminPasscode))
+
 	// Viewer-auth administration (editor-only).
 	mux.HandleFunc("PUT /api/deck/viewer-auth", d.auth(d.putViewerAuthMode))
 	mux.HandleFunc("POST /api/viewer/passcode", d.auth(d.putViewerPasscode))
@@ -319,6 +353,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	// Gated endpoints: anything that writes, runs code, or executes shell.
 	mux.HandleFunc("PUT /api/deck", d.auth(d.putDeck))
 	mux.HandleFunc("POST /api/deck/canvas", d.auth(d.rescaleCanvas))
+	mux.HandleFunc("POST /api/deck/temp-context/reset", d.auth(d.resetTempContext))
 	mux.HandleFunc("POST /api/slide", d.auth(d.createSlide))
 	mux.HandleFunc("PUT /api/slide", d.auth(d.putSlide))
 	mux.HandleFunc("DELETE /api/slide", d.auth(d.deleteSlide))
@@ -366,6 +401,12 @@ func (d *deps) Shutdown() {
 	if d.verifyRL != nil {
 		d.verifyRL.shutdown()
 	}
+	d.tmpMu.Lock()
+	for _, p := range d.tmpDirs {
+		_ = os.RemoveAll(p)
+	}
+	d.tmpDirs = nil
+	d.tmpMu.Unlock()
 }
 
 // auth wraps a handler so it requires a valid bearer token issued by
@@ -580,25 +621,22 @@ func csrfRequiredFor(method string) bool {
 	return true
 }
 
-// passcodeStatus reports whether the deck has a passcode and (if so) the
-// stored username. Audit-only — clients can prefill the username field.
-// When --no-admin is on, reports {set:true, noAdmin:true} so the frontend
-// skips the unlock dialog entirely.
+// passcodeStatus reports whether the deck has a passcode set. The endpoint is
+// unauthenticated, so it deliberately does not return the stored username —
+// that's the *initial* creator's email and is meaningless (and a small info
+// leak) for everyone else who shares the deck. When --no-admin is on, reports
+// {set:true, noAdmin:true} so the frontend skips the unlock dialog entirely.
 func (d *deps) passcodeStatus(w http.ResponseWriter, _ *http.Request) {
 	if d.noAdmin {
 		writeJSON(w, map[string]any{"set": true, "noAdmin": true})
 		return
 	}
-	p, set, err := d.st.ReadPasscode()
+	_, set, err := d.st.ReadPasscode()
 	if err != nil {
 		httpErr(w, err)
 		return
 	}
-	resp := map[string]any{"set": set}
-	if set {
-		resp["username"] = p.Username
-	}
-	writeJSON(w, resp)
+	writeJSON(w, map[string]any{"set": set})
 }
 
 // passcodeVerify checks the passcode and (on success) issues a session token.
@@ -856,22 +894,16 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	}
 	total := len(visibleSlides)
 
-	// ETag covers every input that changes the rendered HTML: fit, deck
-	// version, and each visible slide's (id, version). Truncated to 64 bits.
-	h := sha256.New()
-	_, _ = io.WriteString(h, fit)
-	_ = binary.Write(h, binary.LittleEndian, deck.Version)
-	var verBuf [8]byte
-	for _, sl := range visibleSlides {
-		_, _ = io.WriteString(h, sl.ID)
-		binary.LittleEndian.PutUint64(verBuf[:], uint64(sl.Version))
-		_, _ = h.Write(verBuf[:])
-	}
-	sum := h.Sum(nil)
-	if writeETagIfMatch(w, r, "print-"+hex.EncodeToString(sum[:8])) {
-		return
-	}
+	// No ETag here: the rendered HTML mixes in tmp-dir content + the latest
+	// terminal-run output, and neither bumps sl.Version, so a cache key built
+	// from versions alone would silently serve stale HTML after a run. /print
+	// is fetched at most a handful of times per session, so re-rendering is
+	// cheap relative to the staleness cost.
+	w.Header().Set("Cache-Control", "no-store")
 
+	deck.TmpFileReader = d.readTerminalFile
+	deck.TmpContextReader = d.readContextFile
+	deck.TerminalRunReader = d.readTerminalRun
 	var body strings.Builder
 	for i, sl := range visibleSlides {
 		body.WriteString(`<section class="page">`)
@@ -1839,6 +1871,176 @@ func (d *deps) restoreCode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true, "bytes": len(original)})
 }
 
+// ensureTmpRoot returns the /tmp/slides-<ID> dir that hosts every
+// named-context terminal run. Mode is driven by deck.json's TempContext:
+//
+//   - Persistent (default): ID lives in deck.json and the same dir is reused
+//     across server restarts. The first call allocates a fresh ULID, mkdirs
+//     the dir, and writes the ID back to deck.json. Subsequent boots pick
+//     that ID up and skip allocation. Not cleaned on Shutdown.
+//   - Ephemeral: every boot picks a throwaway ULID, mkdirs it, and queues it
+//     for removal on Shutdown via tmpDirs.
+//
+// If the deck setting flips between persistent and ephemeral while the
+// server is running, the next call here re-aligns by dropping the cached
+// root (without removing it from disk).
+func (d *deps) ensureTmpRoot() (string, error) {
+	deck, err := d.st.ReadDeck()
+	if err != nil {
+		return "", err
+	}
+	persistent := deck.TempContextPersistent()
+
+	d.tmpMu.Lock()
+	defer d.tmpMu.Unlock()
+
+	if persistent {
+		// Expected path is determined by the ID in deck.json (may be empty
+		// if we haven't allocated yet).
+		var expected string
+		if deck.TempContext != nil && deck.TempContext.ID != "" {
+			expected = filepath.Join(os.TempDir(), "slides-"+deck.TempContext.ID)
+		}
+		if d.tmpRoot != "" && d.tmpRootPersistent && expected != "" && d.tmpRoot == expected {
+			// Still aligned; just make sure the dir is on disk (someone may
+			// have wiped /tmp behind our back).
+			if err := os.MkdirAll(expected, 0o755); err != nil {
+				return "", err
+			}
+			return expected, nil
+		}
+		// Need to (re-)align. Drop the cached ref; we don't remove the dir
+		// here — that's the reset endpoint's job.
+		d.tmpRoot = ""
+		d.tmpRootPersistent = false
+
+		if expected == "" {
+			id := store.NewID()
+			expected = filepath.Join(os.TempDir(), "slides-"+id)
+			if deck.TempContext == nil {
+				deck.TempContext = &model.TempContext{Persistent: true}
+			}
+			deck.TempContext.ID = id
+			if _, err := d.st.WriteDeck(deck); err != nil {
+				return "", err
+			}
+			log.Printf("slides: allocated persistent tmp root for named contexts: %s (id stored in deck.json)", expected)
+		} else {
+			log.Printf("slides: reusing persistent tmp root for named contexts: %s", expected)
+		}
+		if err := os.MkdirAll(expected, 0o755); err != nil {
+			return "", err
+		}
+		d.tmpRoot = expected
+		d.tmpRootPersistent = true
+		return expected, nil
+	}
+
+	// Ephemeral.
+	if d.tmpRoot != "" && !d.tmpRootPersistent {
+		return d.tmpRoot, nil
+	}
+	d.tmpRoot = ""
+	d.tmpRootPersistent = false
+	p := filepath.Join(os.TempDir(), "slides-"+store.NewID())
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		return "", err
+	}
+	d.tmpRoot = p
+	d.tmpRootPersistent = false
+	d.tmpDirs = append(d.tmpDirs, p)
+	log.Printf("slides: allocated ephemeral shared tmp root for named contexts: %s", p)
+	return p, nil
+}
+
+// resetTempContext wipes the deck's persistent tmp root (if any) and allocates
+// a fresh one, persisting the new ID into deck.json. Used to clear named
+// context state without having to delete the dir by hand. Editor-only.
+//
+// When TempContext.Persistent is false on the deck, this just clears whatever
+// ephemeral root the running process happens to be holding so the next run
+// gets a brand-new throwaway dir.
+func (d *deps) resetTempContext(w http.ResponseWriter, r *http.Request) {
+	deck, err := d.st.ReadDeck()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	persistent := deck.TempContextPersistent()
+
+	d.tmpMu.Lock()
+	oldPath := ""
+	if deck.TempContext != nil && deck.TempContext.ID != "" {
+		oldPath = filepath.Join(os.TempDir(), "slides-"+deck.TempContext.ID)
+	}
+	// Also wipe the cached ephemeral root if that's what we're holding; the
+	// next ensureTmpRoot will allocate a new one. We don't RemoveAll it here
+	// because shutdown already covers it (it's on d.tmpDirs).
+	d.tmpRoot = ""
+	d.tmpRootPersistent = false
+	d.tmpMu.Unlock()
+
+	// Wipe the persistent dir on disk before assigning a new ID. Best-effort:
+	// if it doesn't exist (e.g. /tmp got cleared) that's fine.
+	if oldPath != "" {
+		_ = os.RemoveAll(oldPath)
+	}
+
+	resp := map[string]any{"ok": true, "persistent": persistent}
+	if persistent {
+		if deck.TempContext == nil {
+			deck.TempContext = &model.TempContext{Persistent: true}
+		}
+		deck.TempContext.ID = store.NewID()
+		newPath := filepath.Join(os.TempDir(), "slides-"+deck.TempContext.ID)
+		if err := os.MkdirAll(newPath, 0o755); err != nil {
+			httpErr(w, err)
+			return
+		}
+		updated, err := d.st.WriteDeck(deck)
+		if err != nil {
+			httpErr(w, err)
+			return
+		}
+		d.tmpMu.Lock()
+		d.tmpRoot = newPath
+		d.tmpRootPersistent = true
+		d.tmpMu.Unlock()
+		log.Printf("slides: reset persistent tmp root for named contexts: %s", newPath)
+		resp["id"] = updated.TempContext.ID
+		resp["path"] = newPath
+		// Fan out so other editor tabs refresh their deck and pick up the
+		// new ID without needing a manual reload.
+		d.notifyDeck(r, "deck", "")
+	} else {
+		log.Printf("slides: reset ephemeral tmp root for named contexts (next run allocates a fresh dir)")
+	}
+	writeJSON(w, resp)
+}
+
+// validContextName allows only filename-safe characters so a context name
+// can be used directly as a subdirectory under the shared tmp root.
+func validContextName(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '.' || r == '_' || r == '-':
+		default:
+			return false
+		}
+	}
+	// Reject "." and ".." since those have special meaning in path joins.
+	if s == "." || s == ".." {
+		return false
+	}
+	return true
+}
+
 // runTerminal executes a shell command and streams stdout+stderr to the client
 // over Server-Sent Events. Each output line becomes a `data:` event; on exit
 // the server emits an `event: done` frame with the exit code.
@@ -1846,11 +2048,22 @@ func (d *deps) restoreCode(w http.ResponseWriter, r *http.Request) {
 // SECURITY: this runs arbitrary shell on the host. The slides server is a
 // local dev tool; do not expose it to untrusted networks.
 func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
+	// A client disconnecting mid-run can make the response writer panic on the
+	// next write/flush. safeFlush handles the common flush case; this recover is
+	// the backstop for any other write-after-close so one dropped viewer can
+	// never take down the server for everyone else.
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("slides: terminal run aborted (client gone?): %v", rec)
+		}
+	}()
 	var req struct {
 		Command string `json:"command"`
 		Cwd     string `json:"cwd"`
 		SlideID string `json:"slideId"`
 		ElID    string `json:"elId"`
+		UseTmp  bool   `json:"useTmp"`
+		Context string `json:"context"`
 	}
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
@@ -1870,9 +2083,57 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	// Confine shell FS to <deck>/assets via os.Root; kernel rejects escapes.
-	// Dir is absolute (sh/v3 requires that) but all file ops go through root.
-	root := d.st.AssetsRoot()
+	// Confine shell FS to either <deck>/assets or a fresh per-run tmp dir, via
+	// os.Root; kernel rejects escapes. Dir is absolute (sh/v3 requires that)
+	// but all built-in file ops go through root. External binaries (go, git,
+	// sh, …) are spawned as normal OS processes and are unaffected by the
+	// root — they inherit workDir as cwd.
+	var root *os.Root
+	if req.UseTmp {
+		var tmpPath string
+		if req.Context != "" {
+			if !validContextName(req.Context) {
+				sseWrite(w, flusher, "error", "invalid context name (allowed: letters, digits, dot, dash, underscore; max 64 chars)")
+				return
+			}
+			rootDir, err := d.ensureTmpRoot()
+			if err != nil {
+				sseWrite(w, flusher, "error", "tmp dir: "+err.Error())
+				return
+			}
+			tmpPath = filepath.Join(rootDir, req.Context)
+		} else {
+			tmpPath = filepath.Join(os.TempDir(), "slides-"+store.NewID())
+		}
+		if err := os.MkdirAll(tmpPath, 0o755); err != nil {
+			sseWrite(w, flusher, "error", "tmp dir: "+err.Error())
+			return
+		}
+		r2, err := os.OpenRoot(tmpPath)
+		if err != nil {
+			if req.Context == "" {
+				_ = os.RemoveAll(tmpPath)
+			}
+			sseWrite(w, flusher, "error", "tmp dir: "+err.Error())
+			return
+		}
+		defer r2.Close()
+		d.tmpMu.Lock()
+		// Non-context dirs go on the cleanup list individually. Context dirs
+		// live inside d.tmpRoot, which is already on the list, so we skip
+		// them here to avoid duplicate RemoveAll on shutdown.
+		if req.Context == "" {
+			d.tmpDirs = append(d.tmpDirs, tmpPath)
+		}
+		if req.SlideID != "" && req.ElID != "" {
+			d.tmpCurrent[req.SlideID+":"+req.ElID] = tmpPath
+		}
+		d.tmpMu.Unlock()
+		log.Printf("slides: useTmp run slide=%s el=%s ctx=%q cwd=%s -> %s", req.SlideID, req.ElID, req.Context, req.Cwd, tmpPath)
+		root = r2
+	} else {
+		root = d.st.AssetsRoot()
+	}
 	workDir := root.Name()
 	if req.Cwd != "" {
 		clean := filepath.Clean(filepath.ToSlash(req.Cwd))
@@ -1906,6 +2167,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 				ElID:    req.ElID,
 				Stream:  stream,
 				Text:    line,
+				Context: req.Context,
 			})
 		}
 	}
@@ -1915,6 +2177,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 			SlideID: req.SlideID,
 			ElID:    req.ElID,
 			Ts:      time.Now().UnixMilli(),
+			Context: req.Context,
 		})
 	}
 
@@ -1922,7 +2185,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		sseWriteJSON(w, flusher, "stderr", map[string]string{"line": "parse error: " + err.Error()})
 		capture("stderr", "parse error: "+err.Error())
-		d.persistRun(req.SlideID, req.ElID, captured, 2)
+		d.persistRun(req.SlideID, req.ElID, req.Context, captured, 2)
 		sseWriteJSON(w, flusher, "done", map[string]int{"code": 2})
 		return
 	}
@@ -1942,7 +2205,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		sseWriteJSON(w, flusher, "stderr", map[string]string{"line": "init error: " + err.Error()})
 		capture("stderr", "init error: "+err.Error())
-		d.persistRun(req.SlideID, req.ElID, captured, 2)
+		d.persistRun(req.SlideID, req.ElID, req.Context, captured, 2)
 		sseWriteJSON(w, flusher, "done", map[string]int{"code": 2})
 		return
 	}
@@ -1970,14 +2233,283 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	stdoutW.flush()
 	stderrW.flush()
-	d.persistRun(req.SlideID, req.ElID, captured, exitCode)
+	d.persistRun(req.SlideID, req.ElID, req.Context, captured, exitCode)
 	sseWriteJSON(w, flusher, "done", map[string]int{"code": exitCode})
+}
+
+// readTerminalFile resolves a path under the most recent useTmp run for the
+// given (slide, terminal-element) pair and returns its bytes. Returns
+// os.ErrNotExist if no run has happened yet or the file isn't there. Path is
+// validated and read through an os.Root so symlink escapes and "../" are
+// rejected by the kernel.
+func (d *deps) readTerminalFile(slideID, terminalElID, path string) ([]byte, error) {
+	d.tmpMu.Lock()
+	tmpPath := d.tmpCurrent[slideID+":"+terminalElID]
+	d.tmpMu.Unlock()
+	if tmpPath == "" {
+		return nil, os.ErrNotExist
+	}
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if clean == "" || clean == "." || clean == ".." ||
+		strings.HasPrefix(clean, "../") || filepath.IsAbs(clean) {
+		return nil, fs.ErrInvalid
+	}
+	root, err := os.OpenRoot(tmpPath)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return root.ReadFile(clean)
+}
+
+// readTerminalRun is the render-side bridge into the in-memory runs cache.
+// Returns the latest captured run for (slideID, elID) in the render package's
+// neutral shape so render/ doesn't need to import handlers.
+func (d *deps) readTerminalRun(slideID, elID string) (model.TerminalRunOutput, bool) {
+	if slideID == "" || elID == "" {
+		return model.TerminalRunOutput{}, false
+	}
+	d.runMu.RLock()
+	run, ok := d.runs[slideID+":"+elID]
+	d.runMu.RUnlock()
+	if !ok {
+		return model.TerminalRunOutput{}, false
+	}
+	out := model.TerminalRunOutput{Exit: run.Exit, Lines: make([]model.TerminalRunLine, len(run.Lines))}
+	for i, ln := range run.Lines {
+		out.Lines[i] = model.TerminalRunLine{Stream: ln.Stream, Text: ln.Text, Color: ln.Color}
+	}
+	return out, true
+}
+
+// readContextFile resolves a path under the named shared tmp context (created
+// by useTmp+context terminal runs) and returns its bytes. Returns
+// os.ErrNotExist when no run has populated the context yet. Path safety is
+// enforced via os.Root the same way readTerminalFile is.
+func (d *deps) readContextFile(context, path string) ([]byte, error) {
+	if !validContextName(context) {
+		return nil, fs.ErrInvalid
+	}
+	d.tmpMu.Lock()
+	root := d.tmpRoot
+	d.tmpMu.Unlock()
+	if root == "" {
+		return nil, os.ErrNotExist
+	}
+	ctxPath := filepath.Join(root, context)
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if clean == "" || clean == "." || clean == ".." ||
+		strings.HasPrefix(clean, "../") || filepath.IsAbs(clean) {
+		return nil, fs.ErrInvalid
+	}
+	r2, err := os.OpenRoot(ctxPath)
+	if err != nil {
+		return nil, err
+	}
+	defer r2.Close()
+	return r2.ReadFile(clean)
+}
+
+// getContextFile is the HTTP face of readContextFile. Viewer-gated so any
+// audience tab can fetch the file when a fromContext code element refreshes.
+func (d *deps) getContextFile(w http.ResponseWriter, r *http.Request) {
+	context := r.URL.Query().Get("context")
+	path := r.URL.Query().Get("path")
+	if context == "" || path == "" {
+		http.Error(w, "missing context or path", http.StatusBadRequest)
+		return
+	}
+	b, err := d.readContextFile(context, path)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
+}
+
+// getTerminalFile is the HTTP face of readTerminalFile. Public (viewer-gated)
+// because dynamic code elements pointing at a terminal need to refresh as the
+// audience watches a run finish. Returns 404 when the tmp dir doesn't exist
+// yet (i.e. before the first run), letting the client display empty content.
+func (d *deps) getTerminalFile(w http.ResponseWriter, r *http.Request) {
+	slideID := r.URL.Query().Get("slideId")
+	terminalElID := r.URL.Query().Get("terminalElId")
+	path := r.URL.Query().Get("path")
+	if slideID == "" || terminalElID == "" || path == "" {
+		http.Error(w, "missing slideId, terminalElId, or path", http.StatusBadRequest)
+		return
+	}
+	b, err := d.readTerminalFile(slideID, terminalElID, path)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
+}
+
+// dynamicFile is one entry in a tmp/context directory listing. Shape mirrors
+// /api/assets closely enough that the editor's asset picker can render it: Name
+// is the path relative to the listing root, with directories suffixed "/".
+type dynamicFile struct {
+	Name    string `json:"name"`
+	Size    int64  `json:"size"`
+	ModTime int64  `json:"modTime"`
+	IsImage bool   `json:"isImage"`
+}
+
+// maxDynamicFiles bounds how many entries a tmp/context listing returns. Unlike
+// the curated assets dir, these roots hold the output of arbitrary terminal
+// commands (build caches, clones, node_modules…), so an unbounded walk could be
+// huge. The walk stops once the cap is hit; authors who need a deeper file just
+// type its path by hand.
+const maxDynamicFiles = 5000
+
+// listRootFiles lists the tree under dir through an os.Root — so symlink
+// escapes and "../" are kernel-rejected the same way readTerminalFile /
+// readContextFile are — returning files and directories flattened with slash
+// separators (dirs suffixed "/"). A missing dir is reported as an empty
+// listing, not an error: tmp roots don't exist until the first run populates
+// them.
+//
+// The traversal is breadth-first on purpose. A depth-first walk that simply
+// stops at maxDynamicFiles can be entirely consumed by one early, enormous
+// subtree (a .git or node_modules dir sorts ahead of everything), so its
+// sibling top-level entries never get listed and the picker's root view comes
+// up missing the very dirs the author wants. Breadth-first guarantees every
+// shallow entry is captured before the cap bites; truncation then only ever
+// drops the deepest leaves, never a root-level sibling.
+func listRootFiles(dir string) ([]dynamicFile, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []dynamicFile{}, nil
+		}
+		return nil, err
+	}
+	defer root.Close()
+	fsys := root.FS()
+
+	out := []dynamicFile{}
+	queue := []string{"."}
+	for len(queue) > 0 && len(out) < maxDynamicFiles {
+		cur := queue[0]
+		queue = queue[1:]
+		entries, err := fs.ReadDir(fsys, cur)
+		if err != nil {
+			// Unreadable dir (perms, races): skip its contents, keep going.
+			continue
+		}
+		for _, e := range entries {
+			if len(out) >= maxDynamicFiles {
+				break
+			}
+			rel := e.Name()
+			if cur != "." {
+				rel = cur + "/" + e.Name()
+			}
+			rel = filepath.ToSlash(rel)
+			name := rel
+			if e.IsDir() {
+				name += "/"
+				queue = append(queue, rel) // descend later, after this level
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			out = append(out, dynamicFile{
+				Name:    name,
+				Size:    info.Size(),
+				ModTime: info.ModTime().Unix(),
+				IsImage: isImageExt(e.Name()),
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// listTerminalFiles lists the files produced by the most recent useTmp run for
+// the given (slide, terminal-element) pair. The HTTP face of the same tmp dir
+// readTerminalFile reads from; powers the editor's "Browse…" picker for code
+// elements bound to a terminal. Returns an empty list (not 404) before the
+// first run so the picker can say "nothing here yet" rather than erroring.
+func (d *deps) listTerminalFiles(w http.ResponseWriter, r *http.Request) {
+	slideID := r.URL.Query().Get("slideId")
+	terminalElID := r.URL.Query().Get("terminalElId")
+	if slideID == "" || terminalElID == "" {
+		http.Error(w, "missing slideId or terminalElId", http.StatusBadRequest)
+		return
+	}
+	d.tmpMu.Lock()
+	tmpPath := d.tmpCurrent[slideID+":"+terminalElID]
+	d.tmpMu.Unlock()
+	if tmpPath == "" {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, []dynamicFile{})
+		return
+	}
+	out, err := listRootFiles(tmpPath)
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, out)
+}
+
+// listContextFiles lists the files under a named shared tmp context. Companion
+// to readContextFile / the "Browse…" picker for fromContext code elements.
+func (d *deps) listContextFiles(w http.ResponseWriter, r *http.Request) {
+	context := r.URL.Query().Get("context")
+	if !validContextName(context) {
+		http.Error(w, "invalid context", http.StatusBadRequest)
+		return
+	}
+	root := d.contextRootForList()
+	if root == "" {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, []dynamicFile{})
+		return
+	}
+	out, err := listRootFiles(filepath.Join(root, context))
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, out)
+}
+
+// contextRootForList resolves the shared tmp root for a read-only listing
+// without the allocate-and-persist side effects of ensureTmpRoot. If a root is
+// already cached this session it's used directly; otherwise, for a persistent
+// context, the path is derived from the ID in deck.json so files survive a
+// server restart and stay browsable (listRootFiles tolerates it not existing).
+// Returns "" when nothing is resolvable yet (ephemeral context, no run).
+func (d *deps) contextRootForList() string {
+	d.tmpMu.Lock()
+	root := d.tmpRoot
+	d.tmpMu.Unlock()
+	if root != "" {
+		return root
+	}
+	deck, err := d.st.ReadDeck()
+	if err != nil || !deck.TempContextPersistent() ||
+		deck.TempContext == nil || deck.TempContext.ID == "" {
+		return ""
+	}
+	return filepath.Join(os.TempDir(), "slides-"+deck.TempContext.ID)
 }
 
 // persistRun stores the most recent completed run in the in-memory cache and
 // notifies every SSE subscriber so other viewers can replay it. Skips when no
 // slide/element id was provided (e.g. editor "Test run" — local-only).
-func (d *deps) persistRun(slideID, elID string, lines []TerminalLine, exit int) {
+func (d *deps) persistRun(slideID, elID, context string, lines []TerminalLine, exit int) {
 	if slideID == "" || elID == "" {
 		return
 	}
@@ -1992,7 +2524,7 @@ func (d *deps) persistRun(slideID, elID string, lines []TerminalLine, exit int) 
 	d.runMu.Lock()
 	d.runs[key] = run
 	d.runMu.Unlock()
-	d.broadcast(TerminalEvent{Kind: "run", SlideID: slideID, ElID: elID, Ts: run.Ts})
+	d.broadcast(TerminalEvent{Kind: "run", SlideID: slideID, ElID: elID, Ts: run.Ts, Context: context})
 }
 
 func (d *deps) broadcast(ev TerminalEvent) {
@@ -2317,6 +2849,21 @@ func (s *sseLineWriter) emit(line string) {
 	}
 }
 
+// safeFlush flushes f but swallows the panic the net/http response writer can
+// raise once the client connection is torn down (a nil internal bufio.Writer →
+// SIGSEGV). Without this guard a viewer closing its tab mid terminal-run would
+// crash the whole server. Returns false if the connection looks dead so callers
+// can stop writing.
+func safeFlush(f http.Flusher) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	f.Flush()
+	return true
+}
+
 func sseWrite(w http.ResponseWriter, f http.Flusher, event, data string) {
 	if event != "" {
 		fmt.Fprintf(w, "event: %s\n", event)
@@ -2325,7 +2872,7 @@ func sseWrite(w http.ResponseWriter, f http.Flusher, event, data string) {
 		fmt.Fprintf(w, "data: %s\n", line)
 	}
 	fmt.Fprint(w, "\n")
-	f.Flush()
+	safeFlush(f)
 }
 
 func sseWriteJSON(w http.ResponseWriter, f http.Flusher, event string, payload any) {
@@ -2337,7 +2884,7 @@ func sseWriteJSON(w http.ResponseWriter, f http.Flusher, event string, payload a
 		fmt.Fprintf(w, "event: %s\n", event)
 	}
 	fmt.Fprintf(w, "data: %s\n\n", b)
-	f.Flush()
+	safeFlush(f)
 }
 
 func (d *deps) renderSlide(w http.ResponseWriter, r *http.Request) {
@@ -2358,12 +2905,28 @@ func (d *deps) renderSlide(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("live") == "1" {
 		mode = "live"
 	}
-	// Deck.Version captures theme changes that affect HTML beyond sl.Version.
-	tag := fmt.Sprintf("s-%s-v%d-d%d-%s", sl.ID, sl.Version, deck.Version, mode)
-	if writeETagIfMatch(w, r, tag) {
-		return
+	// Caching policy:
+	//   - mode=live: served to the viewer and mixes in tmp-dir content + the
+	//     latest terminal-run output, neither of which bumps sl.Version. ETag
+	//     would silently serve stale HTML after a terminal run, so we mark
+	//     no-store and skip the ETag entirely.
+	//   - mode=print (thumbnails for the menu overlay): we still bake the
+	//     same dynamic content, but thumbnails are tiny previews where a
+	//     slightly-stale paint is fine and the deck-wide menu open fires
+	//     N parallel requests where 304s pay off. Keep ETag here.
+	if mode == "live" {
+		w.Header().Set("Cache-Control", "no-store")
+	} else {
+		// Deck.Version captures theme changes that affect HTML beyond sl.Version.
+		tag := fmt.Sprintf("s-%s-v%d-d%d-%s", sl.ID, sl.Version, deck.Version, mode)
+		if writeETagIfMatch(w, r, tag) {
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	deck.TmpFileReader = d.readTerminalFile
+	deck.TmpContextReader = d.readContextFile
+	deck.TerminalRunReader = d.readTerminalRun
 	if mode == "live" {
 		_, _ = io.WriteString(w, render.Slide(deck, sl))
 		return

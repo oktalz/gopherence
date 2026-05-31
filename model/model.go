@@ -33,9 +33,54 @@ type Deck struct {
 	// pre-feature behavior is preserved for every existing deck.
 	ViewerAuth *ViewerAuth `json:"viewerAuth,omitempty"`
 
+	// TempContext controls the shared /tmp/slides-<ID> root used by named
+	// useTmp+context terminal runs. Zero value (nil) is the default: persistent
+	// across server restarts so named contexts survive a stop/start cycle.
+	// Setting Persistent=false makes each process boot allocate a fresh
+	// ephemeral root (pre-feature behavior).
+	TempContext *TempContext `json:"tempContext,omitempty"`
+
 	// Root is the local filesystem path to the deck directory. It is populated
 	// at runtime and never persisted to JSON.
 	Root string `json:"-"`
+
+	// ActiveSlideID is set by the renderer before each slide is processed so
+	// element renderers (notably code elements linked to a terminal's tmp dir)
+	// can identify which slide they're being rendered for. Not persisted.
+	ActiveSlideID string `json:"-"`
+
+	// TmpFileReader, when non-nil, reads a file from the most recent useTmp
+	// run for the (slideID, terminalElID) pair. Used by renderCode when a code
+	// element sets FromTerminalID. Returns (nil, error) when there's no tmp
+	// dir yet (e.g. first render before any run). Not persisted.
+	TmpFileReader func(slideID, terminalElID, path string) ([]byte, error) `json:"-"`
+	// TmpContextReader, when non-nil, reads a file from a named shared tmp
+	// context. Used by renderCode when a code element sets FromContext. Returns
+	// (nil, error) when the context dir doesn't exist yet. Not persisted.
+	TmpContextReader func(context, path string) ([]byte, error) `json:"-"`
+	// TerminalRunReader, when non-nil, returns the persisted output of the
+	// most recent run for a (slideID, terminalElID) pair. Used by
+	// renderTerminal so print and the initial viewer render include the run
+	// output without waiting for client-side JS. Returns (_, false) when no
+	// run has been recorded yet. Not persisted.
+	TerminalRunReader func(slideID, terminalElID string) (TerminalRunOutput, bool) `json:"-"`
+}
+
+// TerminalRunLine is one captured line of a previously-run terminal element.
+// Mirrors the handler-side TerminalLine so render/ can stay free of the
+// handlers package dependency.
+type TerminalRunLine struct {
+	Stream string // "stdout" | "stderr" | "status"
+	Text   string
+	Color  string // only set for "status" lines
+}
+
+// TerminalRunOutput is the result of the most recent run for a terminal
+// element. ShowExit follows the element's content setting and is applied by
+// the renderer (not stored here).
+type TerminalRunOutput struct {
+	Lines []TerminalRunLine
+	Exit  int
 }
 
 type Canvas struct {
@@ -92,6 +137,29 @@ func (d Deck) ViewerAuthMode() string {
 		return ViewerAuthOff
 	}
 	return d.ViewerAuth.Mode
+}
+
+// TempContext is the deck-level setting that controls the shared tmp root for
+// named-context terminal runs (useTmp + context). When Persistent is true the
+// server reuses /tmp/slides-<ID> across restarts, so named contexts keep their
+// files. When false, every process boot picks a fresh throwaway ID and the
+// dir is wiped on shutdown.
+//
+// ID is the ULID slug used in the directory name. It is generated lazily by
+// the server on first use under persistent mode and written back into deck.json
+// so subsequent boots find the same dir. Empty when no persistent root has
+// been allocated yet.
+type TempContext struct {
+	Persistent bool   `json:"persistent"`
+	ID         string `json:"id,omitempty"`
+}
+
+// TempContextPersistent reports whether the deck wants the shared tmp root to
+// survive server restarts. Defaults to true so existing decks (no field set)
+// and freshly-created decks both get the more useful behavior; flip the field
+// off explicitly to opt out.
+func (d Deck) TempContextPersistent() bool {
+	return d.TempContext == nil || d.TempContext.Persistent
 }
 
 func DefaultCanvas() Canvas {
@@ -375,10 +443,26 @@ type CodeContent struct {
 	Background string `json:"background,omitempty"`
 	Editable   bool   `json:"editable,omitempty"`
 	Dynamic    bool   `json:"dynamic,omitempty"`
-	File       string `json:"file,omitempty"`
+	// ScrollToEnd, when true, scrolls the rendered code box to its bottom on
+	// load so the tail of a long snippet (e.g. the interesting part of a big
+	// Go example) is visible without manual scrolling. The box still scrolls
+	// freely afterwards.
+	ScrollToEnd bool   `json:"scrollToEnd,omitempty"`
+	File        string `json:"file,omitempty"`
 	StartLine  int    `json:"startLine,omitempty"`
 	Lines      int    `json:"lines,omitempty"`
 	SaveFile   string `json:"saveFile,omitempty"`
+	// FromTerminalID, when set, makes File resolve under the per-(slide,
+	// terminal) tmp dir created by that terminal's most recent useTmp run,
+	// instead of <deck>/assets. The content is empty until the linked terminal
+	// has produced files (e.g. via `git clone`). Requires Dynamic=true.
+	FromTerminalID string `json:"fromTerminalId,omitempty"`
+	// FromContext, when set, makes File resolve under the named shared tmp
+	// context dir (the same name a terminal element uses with useTmp). Lets
+	// one slide's terminal clone or generate files and another slide's code
+	// element display them. Takes precedence over FromTerminalID. Requires
+	// Dynamic=true.
+	FromContext string `json:"fromContext,omitempty"`
 }
 
 type EmbedContent struct {
@@ -837,4 +921,16 @@ type TerminalContent struct {
 	// prompt line is suppressed — the linked code element already shows it.
 	CommandFromCodeID string `json:"commandFromCodeId,omitempty"`
 	ShowExitCode      bool   `json:"showExitCode,omitempty"`
+	// UseTmp routes the run into a fresh /tmp/slides-<ULID> directory created
+	// per invocation, rooted via os.Root the same way assets-mode is. The
+	// directory is removed on server shutdown. Cwd, when set, is then
+	// interpreted relative to that tmp dir.
+	UseTmp bool `json:"useTmp,omitempty"`
+	// Context, when non-empty and combined with UseTmp, makes the run share a
+	// named directory with every other terminal using the same name. All named
+	// contexts live inside one process-global /tmp/slides-<ULID>, so slides
+	// can hand state to each other (e.g. one slide clones a repo, the next
+	// inspects it). Without a context, UseTmp still creates a fresh per-run
+	// dir.
+	Context string `json:"context,omitempty"`
 }
