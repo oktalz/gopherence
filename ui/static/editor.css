@@ -309,7 +309,9 @@ html, body {
 
 .thumb-frame {
   width: 100%;
-  aspect-ratio: 16 / 9;
+  /* Default 16:9; overridden per-deck via --thumb-aspect so non-16:9 canvases
+   * (4:3, A4, 21:9, …) get the right thumbnail box. */
+  aspect-ratio: var(--thumb-aspect, 16 / 9);
   position: relative;
   /* See .canvas-scaler — same reason: ensure negative-z elements stay above
    * the slide background in thumbnails. */

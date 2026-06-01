@@ -19,6 +19,31 @@ var (
 	reTableSep   = regexp.MustCompile(`^\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$`)
 )
 
+// taskBox renders a CSS-drawn task-list checkbox. A native
+// <input type=checkbox disabled> ignores accent-color (browsers force the
+// disabled-gray style), so we draw the box ourselves: a 1em square that
+// inherits color via currentColor and a U+1F5D9 CANCELLATION X glyph when
+// checked. Sized in em so it scales with the font. Must stay byte-identical to
+// taskBoxJS() in ui/static/markdown.js.
+func taskBox(checked bool) string {
+	// The box is itself the flex centering context; the glyph is a bare child
+	// (no positioned inner span), so flex centers it exactly. line-height:1 and
+	// a 0.85em glyph keep the X clear of the border.
+	const box = "display:inline-flex; align-items:center; justify-content:center;" +
+		" box-sizing:border-box; width:1em; height:1em; line-height:1;" +
+		" font-size:0.85em; vertical-align:-0.05em; margin-right:0.4em; flex:none;" +
+		" text-indent:0; overflow:hidden;" +
+		" border:0.12em solid currentColor; border-radius:0.18em;"
+	// Emoji glyphs carry descender padding, so the X reads slightly low; nudge
+	// it up. Horizontal centering stays with flex.
+	mark := ""
+	if checked {
+		const tick = "position:relative; top:-0.12em;"
+		mark = "<span style=\"" + tick + "\">🗙</span>"
+	}
+	return "<span style=\"" + box + "\">" + mark + "</span>"
+}
+
 func renderMarkdown(s string) string {
 	lines := strings.Split(s, "\n")
 	var htmlOut strings.Builder
@@ -104,17 +129,14 @@ func renderMarkdown(s string) string {
 				inUl = true
 			}
 			spaces := len(m[1])
-			padStr := "24px"
+			padStr := "48px"
 			if spaces >= 4 {
-				padStr = "72px"
+				padStr = "144px"
 			} else if spaces >= 2 {
-				padStr = "48px"
+				padStr = "96px"
 			}
-			checked := ""
-			if m[3] == "x" || m[3] == "X" {
-				checked = ` checked="checked"`
-			}
-			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:none; padding-left:1.6em; text-indent:-1.6em;\"><input type=\"checkbox\" disabled" + checked + " style=\"width:1em; height:1em; vertical-align:-0.15em; margin-right:0.4em;\"> " + renderInlineMarkdown(m[4]) + "</li>")
+			checked := m[3] == "x" || m[3] == "X"
+			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:none; padding-left:1.6em; text-indent:-1.6em;\">" + taskBox(checked) + " " + renderInlineMarkdown(m[4]) + "</li>")
 			continue
 		}
 
@@ -134,7 +156,10 @@ func renderMarkdown(s string) string {
 				padStr = "72px"
 				style = "circle"
 			}
-			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:" + style + "; list-style-position:outside;\">" + renderInlineMarkdown(m[3]) + "</li>")
+			// list-style-position:inside draws the marker inside the <li> content
+			// box (so the element's overflow:hidden can't clip the first-level
+			// disc); padding-left + text-indent restore the hanging indent.
+			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:" + style + "; list-style-position:inside; padding-left:1.1em; text-indent:-1.1em;\">" + renderInlineMarkdown(m[3]) + "</li>")
 			continue
 		}
 

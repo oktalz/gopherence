@@ -1326,6 +1326,12 @@ function renderRail() {
   // We schedule the repaint on the next microtask so renderRail finishes
   // first; renderPresenceRailDots is idempotent.
   queueMicrotask(() => { try { renderPresenceRailDots(); } catch {} });
+  // fitThumb during the loop below runs before this batch of thumbs has its
+  // final laid-out width (clientWidth can be 0 on first paint / load), so its
+  // scale is skipped or stale. Re-fit every frame once layout has settled.
+  requestAnimationFrame(() => {
+    document.querySelectorAll('#rail-list .thumb-frame').forEach(fitThumb);
+  });
   state.slideIDs.forEach((id, i) => {
     const t = document.createElement('div');
     const hidden = !!state.slideHidden[id];
@@ -1391,7 +1397,12 @@ function fitThumb(frame) {
   const inner = frame.querySelector('.slide-canvas');
   if (!inner) return;
   const cw = state.deck.canvas.width;
-  const fw = frame.clientWidth || 200;
+  const fw = frame.clientWidth;
+  // clientWidth is 0 until the frame is laid out (first paint on load, or
+  // while the rail is mid-animation). Applying a scale from a bogus width
+  // leaves the thumbnail mis-sized; skip and let the deferred re-fit in
+  // renderRail / the rail ResizeObserver catch it once layout settles.
+  if (!fw) return;
   inner.style.transform = `scale(${fw / cw})`;
 }
 
@@ -8787,6 +8798,9 @@ async function deleteSlide(id) {
 function fitCanvas() {
   if (!state.deck) return;
   const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
+  // Keep the rail thumbnails' box at the deck's aspect ratio (not a fixed
+  // 16:9) so 4:3 / A4 / 21:9 decks render thumbnails without letterboxing.
+  document.documentElement.style.setProperty('--thumb-aspect', `${cw} / ${ch}`);
   const scaler = $('canvas-scaler');
   scaler.style.width = cw + 'px';
   scaler.style.height = ch + 'px';

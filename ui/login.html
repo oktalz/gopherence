@@ -76,6 +76,17 @@
          at boot when /api/viewer/status returns a non-empty `fields`. -->
     <div id="extra-fields"></div>
 
+    <!-- "Remember password" is shown only on a loopback origin (localhost /
+         127.0.0.1). Storing a passcode in localStorage is plaintext-at-rest
+         on the machine; we restrict that convenience to the local dev host
+         where the operator already owns the box. Hidden entirely elsewhere. -->
+    <label id="remember-row" style="display:none; flex-direction:row; align-items:center;
+           text-transform:none; letter-spacing:normal; cursor:pointer; margin-bottom:16px;
+           color:#aaa; font-size:13px;">
+      <input type="checkbox" id="remember" style="width:auto; margin:0 8px 0 0;">
+      Remember password on this device
+    </label>
+
     <button id="btn" type="submit">Sign In</button>
   </form>
   <div id="err"></div>
@@ -83,6 +94,16 @@
 
 <script>
   const $ = id => document.getElementById(id);
+
+  // Only offer to persist the passcode on a loopback origin. localStorage is
+  // plaintext-at-rest, so we limit the convenience to localhost/127.0.0.1 where
+  // the operator already controls the machine. The key is namespaced per flow
+  // (editor vs viewer) so the two don't overwrite each other.
+  function isLoopback() {
+    const h = location.hostname;
+    return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+  }
+  const PASS_KEY = () => 'slides:rememberPass:' + FLOW;
 
   // Where to send the user after a successful sign-in. Honour ?next=… when
   // present (so /presenter and /editor each return to themselves), but only
@@ -130,6 +151,7 @@
       // would otherwise leak across everyone who shares the deck.
       const remembered = localStorage.getItem('slides:lastUser') || '';
       if (remembered) $('user').value = remembered;
+      applyRememberedPass();
       $('user').focus();
       return;
     }
@@ -157,7 +179,21 @@
     const remembered = localStorage.getItem('slides:lastUser') || '';
     if (remembered) $('user').value = remembered;
     renderExtraFields(viewerStatus.fields || []);
+    applyRememberedPass();
     $('user').focus();
+  }
+
+  // Reveal the "remember" row on loopback and prefill the passcode from a
+  // prior opt-in. The checkbox reflects whether a stored passcode exists, so
+  // unchecking + signing in clears it (handled at submit).
+  function applyRememberedPass() {
+    if (!isLoopback()) return;
+    $('remember-row').style.display = 'flex';
+    const saved = localStorage.getItem(PASS_KEY());
+    if (saved !== null) {
+      $('pass').value = saved;
+      $('remember').checked = true;
+    }
   }
 
   // renderExtraFields paints the deck-configured login extras directly
@@ -225,6 +261,12 @@
       // the next visit. localStorage so it survives tab close; intentionally
       // not shared with sessionStorage (which is per-tab/session).
       localStorage.setItem('slides:lastUser', j.username || username);
+      // Loopback-only passcode persistence: store on opt-in, clear on opt-out.
+      // Only ever touched on a verified sign-in, so we never cache a bad code.
+      if (isLoopback()) {
+        if ($('remember').checked) localStorage.setItem(PASS_KEY(), passcode);
+        else localStorage.removeItem(PASS_KEY());
+      }
       if (j.role) sessionStorage.setItem('slides:authRole', j.role);
       const def = (FLOW === 'editor') ? '/editor' : '/';
       location.href = nextTarget(def);

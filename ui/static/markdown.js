@@ -7,6 +7,26 @@
 // updating the server-side renderer in lockstep.
 
 (function (global) {
+  // CSS-drawn task-list checkbox. A native <input type=checkbox disabled>
+  // ignores accent-color (browsers force the disabled-gray style), so we draw
+  // the box ourselves: a 1em square that inherits color via currentColor and a
+  // U+1F5D9 CANCELLATION X glyph when checked. Sized in em so it scales with
+  // the font. Must stay byte-identical to taskBox() in render/markdown.go.
+  function taskBoxJS(checked) {
+    // The box is itself the flex centering context; the glyph is a bare child
+    // (no positioned inner span), so flex centers it exactly. line-height:1 and
+    // a 0.85em glyph keep the X clear of the border.
+    const box = 'display:inline-flex; align-items:center; justify-content:center;'
+      + ' box-sizing:border-box; width:1em; height:1em; line-height:1;'
+      + ' font-size:0.85em; vertical-align:-0.05em; margin-right:0.4em; flex:none;'
+      + ' text-indent:0; overflow:hidden;'
+      + ' border:0.12em solid currentColor; border-radius:0.18em;';
+    // Emoji glyphs carry descender padding, so the X reads slightly low; nudge
+    // it up. Horizontal centering stays with flex.
+    const tick = 'position:relative; top:-0.12em;';
+    return `<span style="${box}">${checked ? `<span style="${tick}">🗙</span>` : ''}</span>`;
+  }
+
   function inlineMd(s) {
     const lines = String(s).split('\n');
     let htmlOut = '';
@@ -77,11 +97,11 @@
       if (m) {
         if (!inUl) { closeBlocks(); htmlOut += '<ul style="margin:0; padding:0;">'; inUl = true; }
         const spaces = m[1].length;
-        let padStr = '24px';
-        if (spaces >= 4) { padStr = '72px'; }
-        else if (spaces >= 2) { padStr = '48px'; }
-        const checked = (m[3].toLowerCase() === 'x') ? ' checked="checked"' : '';
-        htmlOut += `<li style="margin-left:${padStr}; list-style-type:none; padding-left:1.6em; text-indent:-1.6em;"><input type="checkbox" disabled${checked} style="width:1em; height:1em; vertical-align:-0.15em; margin-right:0.4em;"> ${renderInlineJS(m[4])}</li>`;
+        let padStr = '48px';
+        if (spaces >= 4) { padStr = '144px'; }
+        else if (spaces >= 2) { padStr = '96px'; }
+        const isChecked = (m[3].toLowerCase() === 'x');
+        htmlOut += `<li style="margin-left:${padStr}; list-style-type:none; padding-left:1.6em; text-indent:-1.6em;">${taskBoxJS(isChecked)} ${renderInlineJS(m[4])}</li>`;
         continue;
       }
 
@@ -93,7 +113,10 @@
         let style = 'disc';
         if (spaces >= 4) { padStr = '96px'; style = 'square'; }
         else if (spaces >= 2) { padStr = '72px'; style = 'circle'; }
-        htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:outside;">${renderInlineJS(m[3])}</li>`;
+        // list-style-position:inside draws the marker inside the <li> content
+        // box (so the element's overflow:hidden can't clip the first-level
+        // disc); padding-left + text-indent restore the hanging indent.
+        htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:inside; padding-left:1.1em; text-indent:-1.1em;">${renderInlineJS(m[3])}</li>`;
         continue;
       }
 
