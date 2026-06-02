@@ -489,6 +489,15 @@ html, body {
 }
 .handle.rot:active { cursor: grabbing; }
 
+/* Line endpoint handles: round, draggable; turn green when bound to a shape. */
+.handle.line-end {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  cursor: move;
+}
+.handle.line-end.bound { background: #4caf50; border-color: #2c7a30; }
+
 .handle-line {
   position: absolute;
   width: 1px;
@@ -530,6 +539,50 @@ html, body {
 }
 
 .add-menu-list button:hover { background: var(--bg-button-hover); }
+
+/* Shape quick-pick: a wrapping grid of preview thumbnails instead of a list. */
+.add-menu-list.shape-picker {
+  flex-direction: row;
+  flex-wrap: wrap;
+  width: 244px;
+  padding: 6px;
+  gap: 4px;
+}
+.add-menu-list.shape-picker button {
+  width: 44px;
+  height: 44px;
+  padding: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-button);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+}
+.add-menu-list.shape-picker button:hover {
+  background: var(--bg-button-hover);
+  border-color: var(--accent);
+}
+.add-menu-list.shape-picker button svg { width: 100%; height: 100%; display: block; }
+
+/* Table size picker: hover the grid to choose rows × columns. */
+.add-menu-list.table-picker {
+  flex-direction: column;
+  width: auto;
+  padding: 8px;
+  gap: 6px;
+}
+.table-grid { display: grid; gap: 2px; }
+.table-grid .tg-cell {
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  border-radius: 2px;
+  cursor: pointer;
+}
+.table-grid .tg-cell.on { background: var(--accent); border-color: var(--accent); }
+.table-picker .tg-label { text-align: center; font-size: 12px; color: var(--fg-muted); }
 
 .canvas-toolbar {
   position: absolute;
@@ -585,6 +638,9 @@ html, body {
   grid-template-columns: 1fr 1fr;
   gap: 6px;
 }
+
+/* Layout / Transform grids center their field labels over the inputs. */
+.inspector .grid-centered label { display: block; text-align: center; }
 
 /* Cross layout for the 4-side Padding inputs:
  *      [   Top   ]
@@ -698,6 +754,30 @@ html, body {
 .inspector textarea { min-height: 60px; resize: vertical; }
 
 .inspector input[type=color] { padding: 0; height: 28px; cursor: pointer; }
+
+/* Numeric / font-size field flanked by − / + stepper buttons. Shared by the
+ * element inspector and the deck panel, so it's unscoped. */
+.stepper { display: flex; align-items: stretch; gap: 2px; }
+.stepper input { flex: 1; min-width: 0; text-align: center; padding-left: 2px; padding-right: 2px; }
+/* Hide the native number spinner — the − / + buttons replace it. */
+.stepper input[type=number] { -moz-appearance: textfield; }
+.stepper input[type=number]::-webkit-outer-spin-button,
+.stepper input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.stepper .stepper-btn {
+  flex: 0 0 auto;
+  width: 20px;
+  background: var(--bg-input);
+  color: var(--fg);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0;
+  user-select: none;
+}
+.stepper .stepper-btn:hover { background: var(--bg-hover); }
+.stepper .stepper-btn:active { background: var(--accent); border-color: var(--accent); color: #fff; }
 
 .inspector .empty-msg {
   color: var(--fg-dim);

@@ -48,13 +48,10 @@
       <div class="add-menu" id="add-menu">
         <button id="btn-add-el">+ Element</button>
         <div class="add-menu-list">
-          <button data-add="text">Text</button>
-          <button data-add="image">Image</button>
           <button data-add="gif">GIF</button>
           <button data-add="video">Video</button>
           <button data-add="audio">Audio</button>
           <button data-add="tts">TTS</button>
-          <button data-add="shape">Shape</button>
           <button data-add="code">Code</button>
           <button data-add="embed">Embed</button>
           <button data-add="iframe">Iframe</button>
@@ -64,8 +61,20 @@
           <button data-add="math">Math</button>
           <button data-add="qrcode">QR Code</button>
           <button data-add="container">Container</button>
-          <button data-add="table">Table</button>
           <button data-add="chart">Chart</button>
+        </div>
+      </div>
+      <button class="quick-add" data-add="text" title="Add text">Text</button>
+      <button class="quick-add" data-add="image" title="Add image">Image</button>
+      <div class="add-menu" id="shape-menu">
+        <button id="btn-add-shape" class="quick-add">Shape ▾</button>
+        <div class="add-menu-list shape-picker" id="shape-picker-list"></div>
+      </div>
+      <div class="add-menu" id="table-menu">
+        <button id="btn-add-table" class="quick-add">Table ▾</button>
+        <div class="add-menu-list table-picker" id="table-picker">
+          <div class="table-grid" id="table-grid"></div>
+          <div class="tg-label" id="table-grid-label">Pick size</div>
         </div>
       </div>
       <div class="align-bar" id="align-bar">

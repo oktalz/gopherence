@@ -759,6 +759,13 @@ var shapePolygons = map[string]string{
 // heartPath is a heart shape rendered in viewBox="0 0 100 100".
 const heartPath = "M50,90 C50,90 10,60 10,35 C10,18 22,8 35,8 C42,8 47,12 50,18 C53,12 58,8 65,8 C78,8 90,18 90,35 C90,60 50,90 50,90 Z"
 
+// writeLineMarker writes an SVG arrowhead <marker>. Sized in strokeWidth units
+// so it scales with the line weight; mirrors fillLine() in editor.js.
+func writeLineMarker(b io.Writer, id, orient, stroke string) {
+	fmt.Fprintf(b, `<marker id="%s" markerWidth="4" markerHeight="4" refX="3.5" refY="2" orient="%s" markerUnits="strokeWidth"><path d="M0,0 L4,2 L0,4 z" fill="%s"/></marker>`,
+		id, orient, html.EscapeString(stroke))
+}
+
 func renderShape(b io.Writer, el model.Element, c model.ShapeContent) {
 	_, _ = io.WriteString(b, `<div class="el el-shape"`)
 	writeAnimAttrs(b, el)
@@ -781,12 +788,39 @@ func renderShape(b io.Writer, el model.Element, c model.ShapeContent) {
 		writeInt(b, c.StrokeWidth)
 		_, _ = io.WriteString(b, `"/></svg>`)
 	case "line":
-		// No fill area; image (if any) ignored.
-		_, _ = io.WriteString(b, `<svg width="100%" height="100%" preserveAspectRatio="none"><line x1="0" y1="50%" x2="100%" y2="50%" stroke="`)
-		writeEsc(b, orDef(c.Stroke, "#000"))
-		_, _ = io.WriteString(b, `" stroke-width="`)
-		writeInt(b, orInt(c.StrokeWidth, 2))
-		_, _ = io.WriteString(b, `"/></svg>`)
+		// 1-D line drawn between its two endpoints. Local coords = endpoint −
+		// box origin; the editor bakes the padded bounding box into
+		// Position/Size and resolves any bindings before saving, so we just
+		// draw. Image/fill have no meaning (no interior area).
+		if c.From != nil && c.To != nil {
+			x1 := c.From.X - float64(el.Position.X)
+			y1 := c.From.Y - float64(el.Position.Y)
+			x2 := c.To.X - float64(el.Position.X)
+			y2 := c.To.Y - float64(el.Position.Y)
+			sw := orInt(c.StrokeWidth, 6)
+			strokeC := orDef(c.Stroke, "#000")
+			mid := html.EscapeString(el.ID)
+			fmt.Fprintf(b, `<svg width="100%%" height="100%%" viewBox="0 0 %d %d" preserveAspectRatio="none" style="overflow:visible">`, el.Size.W, el.Size.H)
+			if c.StartArrow || c.EndArrow {
+				_, _ = io.WriteString(b, `<defs>`)
+				if c.StartArrow {
+					writeLineMarker(b, "ln-"+mid+"-s", "auto-start-reverse", strokeC)
+				}
+				if c.EndArrow {
+					writeLineMarker(b, "ln-"+mid+"-e", "auto", strokeC)
+				}
+				_, _ = io.WriteString(b, `</defs>`)
+			}
+			fmt.Fprintf(b, `<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="%s" stroke-width="%d" stroke-linecap="round"`,
+				x1, y1, x2, y2, html.EscapeString(strokeC), sw)
+			if c.StartArrow {
+				fmt.Fprintf(b, ` marker-start="url(#ln-%s-s)"`, mid)
+			}
+			if c.EndArrow {
+				fmt.Fprintf(b, ` marker-end="url(#ln-%s-e)"`, mid)
+			}
+			_, _ = io.WriteString(b, `/></svg>`)
+		}
 	case "heart":
 		_, _ = io.WriteString(b, `<svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">`)
 		_, _ = io.WriteString(b, defs)

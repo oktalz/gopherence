@@ -96,10 +96,78 @@ function normalizeFontSize(s) {
   return s;
 }
 
+// stepFontSize nudges a font-size value up or down (dir = +1 / -1), keeping
+// whatever unit the value already carries. Step is unit-aware: 2px, 0.125 for
+// rem/em, 1 otherwise. A blank/non-numeric value seeds from the theme default
+// so the first click produces a concrete size.
+function stepFontSize(s, dir) {
+  s = normalizeFontSize(String(s == null ? '' : s).trim());
+  const m = s.match(/^(-?[\d.]+)(.*)$/);
+  let num, unit;
+  if (m) { num = parseFloat(m[1]); unit = (m[2] || 'px').trim() || 'px'; }
+  else { num = parseFloat(themeFontSize('')) || 64; unit = 'px'; }
+  const step = unit === 'px' ? 2 : (unit === 'rem' || unit === 'em' ? 0.125 : 1);
+  num = Math.max(0, +(num + dir * step).toFixed(3));
+  return num + unit;
+}
+
+// fontSizeInputHTML renders a font-size text field flanked by − / + stepper
+// buttons. Pair it with wireFontSizeInput(id, ...), which wires the buttons by
+// the `${id}-dec` / `${id}-inc` convention.
+function fontSizeInputHTML(id, value, placeholder) {
+  return `<div class="stepper">`
+    + `<button type="button" class="stepper-btn" id="${id}-dec" title="Smaller" tabindex="-1">−</button>`
+    + `<input type="text" id="${id}" value="${escAttr(value || '')}" placeholder="${escAttr(placeholder || '')}">`
+    + `<button type="button" class="stepper-btn" id="${id}-inc" title="Larger" tabindex="-1">+</button>`
+    + `</div>`;
+}
+
+// numStepperHTML renders a <input type=number> flanked by − / + buttons. Wire
+// it with wireNumSteppers(), which drives the buttons by stepping the input and
+// re-dispatching its native 'input' event — so the field's existing oninput
+// handler (lock-ratio, padding-link, etc.) runs unchanged. `opts` may carry
+// `step` and `min`, mirrored onto the input.
+function numStepperHTML(id, value, opts = {}) {
+  const attrs = [`type="number"`, `id="${id}"`, `value="${escAttr(String(value))}"`];
+  if (opts.step != null) attrs.push(`step="${opts.step}"`);
+  if (opts.min != null)  attrs.push(`min="${opts.min}"`);
+  return `<div class="stepper">`
+    + `<button type="button" class="stepper-btn" id="${id}-dec" title="Decrease" tabindex="-1">−</button>`
+    + `<input ${attrs.join(' ')}>`
+    + `<button type="button" class="stepper-btn" id="${id}-inc" title="Increase" tabindex="-1">+</button>`
+    + `</div>`;
+}
+
+// wireNumSteppers wires the − / + buttons of every numeric stepper under `root`
+// (default: document). Each click nudges the input by its `step` (default 1),
+// clamps to `min` when set, then fires a bubbling 'input' event so whatever
+// handler the field already has does the real work. Float drift is avoided by
+// rounding to the step's decimal places.
+function wireNumSteppers(root) {
+  (root || document).querySelectorAll('.stepper input[type=number]').forEach(inp => {
+    const dec = $(inp.id + '-dec'), inc = $(inp.id + '-inc');
+    if (!dec && !inc) return;
+    const step = parseFloat(inp.step) || 1;
+    const hasMin = inp.min !== '' && inp.min != null;
+    const min = parseFloat(inp.min);
+    const dp = (String(step).split('.')[1] || '').length;
+    const bump = dir => {
+      let v = (parseFloat(inp.value) || 0) + dir * step;
+      v = +v.toFixed(dp);
+      if (hasMin && v < min) v = min;
+      inp.value = String(v);
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    if (dec) dec.onclick = () => bump(-1);
+    if (inc) inc.onclick = () => bump(1);
+  });
+}
+
 // wireFontSizeInput attaches input + change handlers to a font-size field so
 // the user can type either "64" or "64px" and the persisted value always
 // includes a unit. `setter(normalizedValue)` is called on every input event;
-// the input value is rewritten on blur once the user has stopped typing.
+// the input value is rewritten on blur once the user has stopped typing. If the
+// field was rendered via fontSizeInputHTML, the − / + buttons are wired too.
 function wireFontSizeInput(id, setter) {
   const inp = $(id);
   if (!inp) return;
@@ -111,6 +179,14 @@ function wireFontSizeInput(id, setter) {
     if (v !== inp.value) inp.value = v;
     setter(v);
   };
+  const bump = dir => {
+    const v = stepFontSize(inp.value, dir);
+    inp.value = v;
+    setter(v);
+  };
+  const dec = $(id + '-dec'), inc = $(id + '-inc');
+  if (dec) dec.onclick = () => bump(-1);
+  if (inc) inc.onclick = () => bump(1);
 }
 
 // ---------- Container helpers ----------
@@ -1547,6 +1623,9 @@ function renderCanvas(skipFit) {
   empty.style.display = 'none';
   scaler.style.display = 'block';
   const sl = state.currentSlide;
+  // Resolve bound line endpoints to their targets' current anchor points so
+  // connectors track shapes during drag/resize (this runs every repaint).
+  reflowLines();
   scaler.style.background = sl.background?.color || '#ffffff';
   if (sl.background?.image) {
     scaler.style.backgroundImage = `url('${assetDisplayURL(sl.background.image)}')`;
@@ -2304,8 +2383,239 @@ const SHAPE_POLYGONS = {
 };
 const HEART_PATH = 'M50,90 C50,90 10,60 10,35 C10,18 22,8 35,8 C42,8 47,12 50,18 C53,12 58,8 65,8 C78,8 90,18 90,35 C90,60 50,90 50,90 Z';
 
+// Shared list of shape variants — used by the shape inspector dropdown and the
+// toolbar's Shape quick-pick menu so they never drift apart.
+const SHAPE_TYPES = [
+  ['rect', 'Rectangle'], ['ellipse', 'Ellipse'], ['line', 'Line'],
+  ['triangle', 'Triangle'], ['diamond', 'Diamond'],
+  ['pentagon', 'Pentagon'], ['hexagon', 'Hexagon'], ['octagon', 'Octagon'],
+  ['star', 'Star'], ['heart', 'Heart'],
+  ['arrow-right', 'Arrow →'], ['arrow-left', 'Arrow ←'],
+  ['arrow-up', 'Arrow ↑'], ['arrow-down', 'Arrow ↓'],
+  ['chevron-right', 'Chevron'], ['cross', 'Cross/Plus'],
+  ['parallelogram', 'Parallelogram'], ['trapezoid', 'Trapezoid'],
+];
+
+// shapePreviewSVG returns inline SVG markup for a shape thumbnail. Mirrors
+// fillShape() so the picker preview matches the shape that gets created.
+function shapePreviewSVG(shape, fill = '#3366ff') {
+  const open = '<svg viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet">';
+  if (shape === 'ellipse') return `${open}<ellipse cx="50" cy="50" rx="48" ry="48" fill="${fill}"/></svg>`;
+  if (shape === 'line')    return `${open}<line x1="6" y1="50" x2="94" y2="50" stroke="${fill}" stroke-width="10" stroke-linecap="round"/></svg>`;
+  if (shape === 'heart')   return `${open}<path d="${HEART_PATH}" fill="${fill}"/></svg>`;
+  if (SHAPE_POLYGONS[shape]) return `${open}<polygon points="${SHAPE_POLYGONS[shape]}" fill="${fill}"/></svg>`;
+  return `${open}<rect x="3" y="3" width="94" height="94" rx="12" fill="${fill}"/></svg>`;
+}
+
+// ───────────────────────── Line shape geometry ──────────────────────────────
+//
+// A line is a `shape` element whose real geometry is the two endpoints in
+// content.from / content.to (owner-local coords). Element position/size are
+// kept in sync as the padded bounding box so selection, z-order and save work
+// like any other element; transform is forced to identity. See model.go.
+
+function isLine(el) {
+  return !!el && el.type === 'shape' && el.content && el.content.shape === 'line';
+}
+
+// Padding around the endpoint bbox so stroke caps and arrowheads aren't clipped
+// by the element box (which has overflow:hidden). Must match render.go's effect
+// (the editor bakes this into the saved box; the renderer just reads it).
+function lineMargin(c) {
+  const sw = c.strokeWidth || 6;
+  return Math.ceil(sw / 2) + ((c.startArrow || c.endArrow) ? 4 * sw : 2);
+}
+
+// recomputeLineBox derives element.position/size from the endpoints and resets
+// the transform. Call after any change to from/to, stroke width, or arrows.
+function recomputeLineBox(el) {
+  const c = el.content;
+  if (!c || !c.from || !c.to) return;
+  const M = lineMargin(c);
+  const minX = Math.min(c.from.x, c.to.x), minY = Math.min(c.from.y, c.to.y);
+  const maxX = Math.max(c.from.x, c.to.x), maxY = Math.max(c.from.y, c.to.y);
+  el.position = { x: Math.round(minX - M), y: Math.round(minY - M) };
+  el.size = {
+    w: Math.max(1, Math.round(maxX - minX + 2 * M)),
+    h: Math.max(1, Math.round(maxY - minY + 2 * M)),
+  };
+  el.transform = { scale: { x: 1, y: 1 }, rotate: 0, skew: { x: 0, y: 0 } };
+}
+
+// lineLocalPoints returns the endpoints relative to the element box top-left
+// (the coordinate space the line SVG draws in).
+function lineLocalPoints(el) {
+  const c = el.content, p = el.position;
+  return { x1: c.from.x - p.x, y1: c.from.y - p.y, x2: c.to.x - p.x, y2: c.to.y - p.y };
+}
+
+// elementAnchorPoints returns the snap targets a line endpoint can bind to, in
+// the element's owner-local space. The points lie on the element's actual
+// outline, not its bounding box: polygons expose their vertices + edge
+// midpoints, ellipses expose points on the curve, and rectangular elements
+// (rect shapes, text, image, table, …) expose the 8 box points. The center
+// ("c") is always available. Anchor names are stable for a given shape so a
+// stored bind re-resolves to the same point after a move/resize.
+//
+// If the target is rotated, the points are rotated about its center (matching
+// the CSS transform-origin:center) so anchors track the visible outline.
+function elementAnchorPoints(el) {
+  const p = visiblePos(el), s = visibleSize(el);
+  const x = p.x, y = p.y, w = s.w, h = s.h;
+  const deg = (el.transform && el.transform.rotate) || 0;
+  const cx = x + w / 2, cy = y + h / 2;
+  const cos = Math.cos(deg * Math.PI / 180), sin = Math.sin(deg * Math.PI / 180);
+  const pts = {};
+  const add = (name, fx, fy) => {       // fx,fy in 0..1 of the unrotated box
+    let px = x + fx * w, py = y + fy * h;
+    if (deg) {
+      const ox = px - cx, oy = py - cy;
+      px = cx + ox * cos - oy * sin;
+      py = cy + ox * sin + oy * cos;
+    }
+    pts[name] = { x: px, y: py };
+  };
+  add('c', 0.5, 0.5);
+
+  if (el.type === 'shape' && el.content) {
+    const shape = el.content.shape;
+    if (shape === 'ellipse') {
+      // Points on the ellipse every 22.5°. The 8 cardinal/diagonal positions
+      // keep their familiar names (so old binds resolve); the in-between points
+      // are named p<deg>.
+      const named = { 0: 'e', 45: 'se', 90: 's', 135: 'sw', 180: 'w', 225: 'nw', 270: 'n', 315: 'ne' };
+      for (let a = 0; a < 360; a += 22.5) {
+        const r = a * Math.PI / 180;
+        add(named[a] || ('p' + a), 0.5 + 0.5 * Math.cos(r), 0.5 + 0.5 * Math.sin(r));
+      }
+      return pts;
+    }
+    if (shape === 'heart') {
+      // A few characteristic points on the heart outline (viewBox 0..100).
+      add('s', 0.50, 0.90); add('nw', 0.275, 0.13); add('ne', 0.725, 0.13);
+      add('w', 0.10, 0.35); add('e', 0.90, 0.35);
+      return pts;
+    }
+    const poly = SHAPE_POLYGONS[shape];
+    if (poly) {
+      const verts = poly.trim().split(/\s+/).map(pair => pair.split(',').map(Number));
+      for (let i = 0; i < verts.length; i++) {
+        const [vx, vy] = verts[i];
+        const [nx, ny] = verts[(i + 1) % verts.length];
+        add('v' + i, vx / 100, vy / 100);                          // vertex
+        add('a' + i, (vx * 3 + nx) / 400, (vy * 3 + ny) / 400);    // 25% along edge
+        add('m' + i, (vx + nx) / 200, (vy + ny) / 200);            // edge midpoint
+        add('b' + i, (vx + nx * 3) / 400, (vy + ny * 3) / 400);    // 75% along edge
+      }
+      return pts;
+    }
+    // rect / rounded-rect / unknown → fall through to box anchors.
+  }
+  add('nw', 0, 0);   add('n', 0.5, 0);   add('ne', 1, 0);
+  add('w', 0, 0.5);                       add('e', 1, 0.5);
+  add('sw', 0, 1);   add('s', 0.5, 1);   add('se', 1, 1);
+  // Quarter points along each edge (between the midpoint and the corners).
+  add('n1', 0.25, 0); add('n3', 0.75, 0);
+  add('s1', 0.25, 1); add('s3', 0.75, 1);
+  add('w1', 0, 0.25); add('w3', 0, 0.75);
+  add('e1', 1, 0.25); add('e3', 1, 0.75);
+  return pts;
+}
+
+// reflowLines resolves every bound line endpoint to its target's live anchor
+// point, then re-fits the line box. Called at the top of renderCanvas so bound
+// lines follow their shapes during drag/resize. Bindings resolve within the
+// same owner array; a missing target drops the bind (line stays put).
+function reflowLines() {
+  const sl = state.currentSlide;
+  if (!sl) return;
+  const owners = [sl.elements];
+  for (const e of sl.elements) {
+    if (e.type === 'container') owners.push(containerChildren(e));
+    else if (e.type === 'table') for (const cc of tableContainerCells(e)) owners.push(cc.elements);
+  }
+  for (const owner of owners) {
+    for (const el of owner) {
+      if (!isLine(el)) continue;
+      for (const key of ['from', 'to']) {
+        const pt = el.content[key];
+        if (!pt || !pt.bind) continue;
+        const target = owner.find(t => t.id === pt.bind.elementId && t.id !== el.id);
+        if (!target) { delete pt.bind; continue; }
+        const a = elementAnchorPoints(target)[pt.bind.anchor];
+        if (a) { pt.x = a.x; pt.y = a.y; }
+      }
+      recomputeLineBox(el);
+    }
+  }
+}
+
+// initLineContent turns a shape element into a line between two points, setting
+// sensible line defaults and clearing box-shape fields. Used on creation and
+// when the inspector switches an existing shape to "line".
+function initLineContent(el, fromPt, toPt) {
+  const c = el.content;
+  c.shape = 'line';
+  if (!c.stroke) c.stroke = '#3366ff';
+  if (!c.strokeWidth) c.strokeWidth = 6;
+  c.from = { x: Math.round(fromPt.x), y: Math.round(fromPt.y) };
+  c.to   = { x: Math.round(toPt.x),   y: Math.round(toPt.y) };
+  delete c.fill; delete c.radius; delete c.image; delete c.imageFit;
+  el.lockRatio = false;
+  recomputeLineBox(el);
+}
+
+// nudgeEl moves an element by a delta for arrow-key nudging: lines translate
+// their endpoints (via moveElementBy); other elements shift their base position
+// directly (preserving the long-standing nudge behavior).
+function nudgeEl(el, dx, dy) {
+  if (isLine(el)) moveElementBy(el, dx, dy);
+  else { el.position.x += dx; el.position.y += dy; }
+}
+
+// moveElementBy translates an element. Lines move both endpoints (and detach
+// any bindings, since the user is repositioning the whole line by hand); other
+// elements move their visible position.
+function moveElementBy(el, dx, dy) {
+  if (isLine(el)) {
+    const c = el.content;
+    if (c.from) { c.from.x += dx; c.from.y += dy; delete c.from.bind; }
+    if (c.to)   { c.to.x += dx;   c.to.y += dy;   delete c.to.bind; }
+    recomputeLineBox(el);
+  } else {
+    const p = visiblePos(el);
+    writeVisiblePos(el, p.x + dx, p.y + dy);
+  }
+}
+
+// fillLine draws a line shape from its endpoints (local coords) with optional
+// arrowheads. The SVG markup matches render.go's line output so the editor and
+// viewer/print render identically.
+function fillLine(node, el) {
+  const c = el.content || {};
+  if (!c.from || !c.to) return;
+  const { x1, y1, x2, y2 } = lineLocalPoints(el);
+  const w = el.size.w, h = el.size.h;
+  const stroke = c.stroke || '#000';
+  const sw = c.strokeWidth || 6;
+  const uid = 'ln-' + (el.id || 'x');
+  // Arrowhead: a small triangle sized in strokeWidth units, so it scales with
+  // the line weight. lineMargin() reserves room for it in the element box.
+  const marker = (id, orient) =>
+    `<marker id="${id}" markerWidth="4" markerHeight="4" refX="3.5" refY="2" orient="${orient}" markerUnits="strokeWidth"><path d="M0,0 L4,2 L0,4 z" fill="${stroke}"/></marker>`;
+  let defs = '', mStart = '', mEnd = '';
+  if (c.startArrow) { defs += marker(uid + '-s', 'auto-start-reverse'); mStart = ` marker-start="url(#${uid}-s)"`; }
+  if (c.endArrow)   { defs += marker(uid + '-e', 'auto');               mEnd   = ` marker-end="url(#${uid}-e)"`; }
+  node.innerHTML =
+    `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="overflow:visible;pointer-events:none">`
+    + (defs ? `<defs>${defs}</defs>` : '')
+    + `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="${sw}" stroke-linecap="round"${mStart}${mEnd}/>`
+    + `</svg>`;
+}
+
 function fillShape(node, el) {
   const c = el.content || {};
+  if (c.shape === 'line') { fillLine(node, el); return; }
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('width', '100%');
   svg.setAttribute('height', '100%');
@@ -2915,75 +3225,132 @@ function snapPosition(el, nx, ny) {
   // expressed in the dragged element's own frame, since `nx`/`ny` are in that
   // frame.)
   const owner = findElementAndOwner(el.id);
-  let xLines, yLines, peers;
+  let cw, ch, peers;
   if (owner && owner.container) {
     const csz = visibleSize(owner.container);
-    xLines = [0, csz.w / 2, csz.w];
-    yLines = [0, csz.h / 2, csz.h];
-    peers = owner.owner;
+    cw = csz.w; ch = csz.h; peers = owner.owner;
   } else if (owner && owner.cellRef) {
     const rect = cellRectInCanvas(owner.cellRef.tableID, owner.cellRef.row, owner.cellRef.col);
-    const cw = rect ? rect.w : 0, ch = rect ? rect.h : 0;
-    xLines = [0, cw / 2, cw];
-    yLines = [0, ch / 2, ch];
-    peers = owner.owner;
+    cw = rect ? rect.w : 0; ch = rect ? rect.h : 0; peers = owner.owner;
   } else {
-    const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
-    xLines = [0, cw / 2, cw];
-    yLines = [0, ch / 2, ch];
-    peers = sl.elements;
+    cw = state.deck.canvas.width; ch = state.deck.canvas.height; peers = sl.elements;
   }
+
+  const xLines = [0, cw / 2, cw];
+  const yLines = [0, ch / 2, ch];
+  // Peer rectangles (local frame), used both for edge lines and spacing gaps.
+  const rects = [];
   for (const o of peers) {
     if (o.id === el.id) continue;
     if (o.transform && (o.transform.rotate || 0) !== 0) continue; // skip rotated for sanity
     const op = visiblePos(o), os = visibleSize(o);
     xLines.push(op.x, op.x + os.w / 2, op.x + os.w);
     yLines.push(op.y, op.y + os.h / 2, op.y + os.h);
+    rects.push({ left: op.x, top: op.y, right: op.x + os.w, bottom: op.y + os.h, w: os.w, h: os.h });
   }
 
-  // For each candidate target line, see which side of `el` snaps to it.
-  const candidatesX = [
-    { side: 'l', val: nx },
-    { side: 'c', val: nx + w / 2 },
-    { side: 'r', val: nx + w },
-  ];
-  const candidatesY = [
-    { side: 't', val: ny },
-    { side: 'm', val: ny + h / 2 },
-    { side: 'b', val: ny + h },
-  ];
+  // Convert local-frame coords back to canvas-absolute for drawing.
+  const parentOrigin = parentOriginInCanvas(owner);
+  const offX = parentOrigin.x, offY = parentOrigin.y;
 
-  let bestX = null, bestDx = SNAP_DIST + 1;
-  for (const c of candidatesX) {
+  // Build candidates per axis. Each candidate is { coord, dist, guides }, where
+  // `coord` is the proposed nx (axis 'x') or ny (axis 'y') and `dist` is the
+  // distance from the un-snapped value. Edge/center alignment and equal-spacing
+  // distribution compete on the same footing; the closest within tolerance wins.
+  const candX = [], candY = [];
+
+  // --- edge / center alignment ---
+  for (const c of [{ v: nx }, { v: nx + w / 2 }, { v: nx + w }]) {
     for (const ln of xLines) {
-      const d = Math.abs(c.val - ln);
-      if (d < bestDx) { bestDx = d; bestX = { c, ln }; }
+      candX.push({ coord: nx + (ln - c.v), dist: Math.abs(ln - c.v), guides: [{ axis: 'x', at: ln + offX }] });
     }
   }
-  let bestY = null, bestDy = SNAP_DIST + 1;
-  for (const c of candidatesY) {
+  for (const c of [{ v: ny }, { v: ny + h / 2 }, { v: ny + h }]) {
     for (const ln of yLines) {
-      const d = Math.abs(c.val - ln);
-      if (d < bestDy) { bestDy = d; bestY = { c, ln }; }
+      candY.push({ coord: ny + (ln - c.v), dist: Math.abs(ln - c.v), guides: [{ axis: 'y', at: ln + offY }] });
     }
   }
+
+  // --- equal-spacing distribution ---
+  pushSpacingCandidates('x', candX, nx, ny, w, h, rects, offX, offY);
+  pushSpacingCandidates('y', candY, nx, ny, w, h, rects, offX, offY);
+
+  let bestX = null;
+  for (const c of candX) if (c.dist <= SNAP_DIST && (!bestX || c.dist < bestX.dist)) bestX = c;
+  let bestY = null;
+  for (const c of candY) if (c.dist <= SNAP_DIST && (!bestY || c.dist < bestY.dist)) bestY = c;
 
   const guides = [];
-  // Convert local-frame snap-line coords back to canvas-absolute for drawing.
-  const parentOrigin = parentOriginInCanvas(owner);
-  const offX = parentOrigin.x;
-  const offY = parentOrigin.y;
-  if (bestX && bestDx <= SNAP_DIST) {
-    const shift = bestX.ln - bestX.c.val;
-    nx += shift;
-    guides.push({ axis: 'x', at: bestX.ln + offX });
-  }
-  if (bestY && bestDy <= SNAP_DIST) {
-    const shift = bestY.ln - bestY.c.val;
-    ny += shift;
-    guides.push({ axis: 'y', at: bestY.ln + offY });
-  }
+  if (bestX) { nx = bestX.coord; guides.push(...bestX.guides); }
+  if (bestY) { ny = bestY.coord; guides.push(...bestY.guides); }
   return { x: Math.round(nx), y: Math.round(ny), guides };
+}
+
+// Add equal-spacing snap candidates for one axis. The dragged element snaps so
+// that the gap it forms with a neighbour matches an existing gap between two
+// peers that share the same row (axis 'x') or column (axis 'y') — i.e. peers
+// whose perpendicular interval overlaps the dragged element's. Each candidate
+// carries gap-measurement guides: the reference gap plus the newly-equal gap.
+function pushSpacingCandidates(axis, out, nx, ny, w, h, rects, offX, offY) {
+  const isX = axis === 'x';
+  const dragNear = isX ? nx : ny;                 // leading edge along the axis
+  const size = isX ? w : h;
+  const perpA = isX ? ny : nx;                    // dragged perpendicular interval
+  const perpB = isX ? ny + h : nx + w;
+
+  // Peers sharing the band (perpendicular overlap with the dragged element).
+  const band = rects.filter(r => {
+    const a = isX ? r.top : r.left;
+    const b = isX ? r.bottom : r.right;
+    return a < perpB && perpA < b;
+  }).map(r => ({
+    near: isX ? r.left : r.top,
+    far:  isX ? r.right : r.bottom,
+    pa:   isX ? r.top : r.left,                   // perpendicular interval (for drawing)
+    pb:   isX ? r.bottom : r.right,
+  }));
+  if (band.length < 2) return;                    // need a reference pair
+  band.sort((p, q) => p.near - q.near);
+
+  // Existing gaps between consecutive band peers.
+  const gaps = [];
+  for (let i = 0; i < band.length - 1; i++) {
+    const g = band[i + 1].near - band[i].far;
+    if (g > 0) gaps.push({ g, a: band[i], b: band[i + 1] });
+  }
+
+  // A gap-bar guide between axis coords `s`..`e` at perpendicular position `p`.
+  const drawPerp = (isX ? ny + h / 2 : nx + w / 2);
+  const mkGap = (s, e, p) => isX
+    ? { type: 'gap', axis: 'x', y: p + offY, x1: s + offX, x2: e + offX }
+    : { type: 'gap', axis: 'y', x: p + offX, y1: s + offY, y2: e + offY };
+  const refPerpOf = (ref) => (Math.max(ref.a.pa, ref.b.pa) + Math.min(ref.a.pb, ref.b.pb)) / 2;
+
+  // Match each existing gap by placing the dragged element just before/after a
+  // band peer with the same gap.
+  for (const ref of gaps) {
+    const G = ref.g, rp = refPerpOf(ref);
+    for (const p of band) {
+      const after = p.far + G;                    // dragged.near = after
+      out.push({ coord: after, dist: Math.abs(after - dragNear),
+        guides: [mkGap(ref.a.far, ref.b.near, rp), mkGap(p.far, after, drawPerp)] });
+      const before = p.near - G - size;           // dragged.far = p.near - G
+      out.push({ coord: before, dist: Math.abs(before - dragNear),
+        guides: [mkGap(ref.a.far, ref.b.near, rp), mkGap(before + size, p.near, drawPerp)] });
+    }
+  }
+
+  // Centered between a consecutive pair: equal gap on both sides.
+  for (let i = 0; i < band.length - 1; i++) {
+    const a = band[i], b = band[i + 1];
+    const free = b.near - a.far;
+    if (free <= size) continue;
+    const gap = (free - size) / 2;
+    const coord = a.far + gap;
+    const p = (Math.max(a.pa, b.pa) + Math.min(a.pb, b.pb)) / 2;
+    out.push({ coord, dist: Math.abs(coord - dragNear),
+      guides: [mkGap(a.far, coord, p), mkGap(coord + size, b.near, p)] });
+  }
 }
 
 function drawGuides(guides) {
@@ -2992,6 +3359,7 @@ function drawGuides(guides) {
   layer.innerHTML = '';
   const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
   for (const g of guides) {
+    if (g.type === 'gap') { drawGapGuide(layer, g); continue; }
     const ln = document.createElement('div');
     ln.style.position = 'absolute';
     ln.style.background = '#ff3366';
@@ -3008,6 +3376,52 @@ function drawGuides(guides) {
     }
     layer.appendChild(ln);
   }
+}
+
+// A gap-measurement guide: a thin bar spanning the gap with end caps and a px
+// label, used to show equal spacing during distribution snapping.
+function drawGapGuide(layer, g) {
+  const PINK = '#ff3366', CAP = 7;
+  const seg = (left, top, width, height) => {
+    const d = document.createElement('div');
+    d.style.position = 'absolute';
+    d.style.background = PINK;
+    d.style.left = left + 'px';
+    d.style.top = top + 'px';
+    d.style.width = width + 'px';
+    d.style.height = height + 'px';
+    layer.appendChild(d);
+  };
+  if (g.axis === 'x') {
+    const x1 = Math.min(g.x1, g.x2), x2 = Math.max(g.x1, g.x2);
+    seg(x1, g.y, x2 - x1, 1);
+    seg(x1, g.y - CAP, 1, CAP * 2);
+    seg(x2, g.y - CAP, 1, CAP * 2);
+    addGapLabel(layer, (x1 + x2) / 2, g.y, Math.round(x2 - x1));
+  } else {
+    const y1 = Math.min(g.y1, g.y2), y2 = Math.max(g.y1, g.y2);
+    seg(g.x, y1, 1, y2 - y1);
+    seg(g.x - CAP, y1, CAP * 2, 1);
+    seg(g.x - CAP, y2, CAP * 2, 1);
+    addGapLabel(layer, g.x, (y1 + y2) / 2, Math.round(y2 - y1));
+  }
+}
+
+function addGapLabel(layer, cx, cy, px) {
+  const t = document.createElement('div');
+  t.textContent = px + 'px';
+  t.style.position = 'absolute';
+  t.style.left = cx + 'px';
+  t.style.top = cy + 'px';
+  t.style.transform = 'translate(-50%, -160%)';
+  t.style.background = '#ff3366';
+  t.style.color = '#fff';
+  t.style.font = '600 16px system-ui, sans-serif';
+  t.style.lineHeight = '1';
+  t.style.padding = '2px 5px';
+  t.style.borderRadius = '4px';
+  t.style.whiteSpace = 'nowrap';
+  layer.appendChild(t);
 }
 
 // ---------- Selection / drag / resize / rotate ----------
@@ -3067,6 +3481,8 @@ function writeVisibleSize(el, w, h) {
 }
 
 function buildHandles(el, offset) {
+  // Lines get two endpoint handles instead of the 8 box handles + rotate.
+  if (isLine(el)) return buildLineHandles(el, offset);
   const wrap = document.createElement('div');
   const p = visiblePos(el);
   const sz = visibleSize(el);
@@ -3105,6 +3521,83 @@ function buildHandles(el, offset) {
   r.addEventListener('mousedown', e => startRotate(e, el));
   wrap.appendChild(r);
   return wrap;
+}
+
+// buildLineHandles places one handle at each endpoint of a line. The wrapper is
+// not rotated/scaled (lines have identity transform); handles sit at absolute
+// canvas coords. A bound endpoint gets a distinct class for visual feedback.
+function buildLineHandles(el, offset) {
+  const wrap = document.createElement('div');
+  wrap.style.position = 'absolute';
+  wrap.style.left = '0';
+  wrap.style.top = '0';
+  wrap.style.pointerEvents = 'none';
+  wrap.style.zIndex = 9998;
+  const ox = offset ? offset.x : 0;
+  const oy = offset ? offset.y : 0;
+  const c = el.content;
+  for (const which of ['from', 'to']) {
+    const pt = c[which];
+    if (!pt) continue;
+    const h = document.createElement('div');
+    h.className = 'handle line-end' + (pt.bind ? ' bound' : '');
+    h.style.left = (pt.x + ox - 6) + 'px';
+    h.style.top  = (pt.y + oy - 6) + 'px';
+    h.addEventListener('mousedown', e => startLineEndpointDrag(e, el, which));
+    wrap.appendChild(h);
+  }
+  return wrap;
+}
+
+// startLineEndpointDrag drags one endpoint of a line. The endpoint snaps to the
+// nearest anchor point of a sibling element within LINE_SNAP_DIST and binds to
+// it; otherwise the bind is cleared and the point follows the cursor.
+const LINE_SNAP_DIST = 12;
+function startLineEndpointDrag(ev, el, which) {
+  ev.stopPropagation();
+  ev.preventDefault();
+  pushHistory();
+  const scaler = $('canvas-scaler');
+  const pt = el.content[which];
+  // Siblings in the same owner are candidate bind targets (exclude self).
+  // Endpoints are in owner-local coords, so convert the canvas-space mouse
+  // position by the owner's origin (0,0 for slide-root, parent box for nested).
+  const r0 = findElementAndOwner(el.id);
+  const origin = r0 ? parentOriginInCanvas(r0) : { x: 0, y: 0 };
+  const siblings = (r0 ? r0.owner : (state.currentSlide ? state.currentSlide.elements : []))
+    .filter(s => s.id !== el.id && !isLine(s));
+
+  function move(e) {
+    const rect = scaler.getBoundingClientRect();
+    let x = (e.clientX - rect.left) / state.scale - origin.x;
+    let y = (e.clientY - rect.top)  / state.scale - origin.y;
+    let bind = null;
+    if (!e.altKey) {
+      let best = LINE_SNAP_DIST;
+      for (const s of siblings) {
+        const anchors = elementAnchorPoints(s);
+        for (const name in anchors) {
+          const a = anchors[name];
+          const d = Math.hypot(a.x - x, a.y - y);
+          if (d < best) { best = d; x = a.x; y = a.y; bind = { elementId: s.id, anchor: name }; }
+        }
+      }
+    }
+    pt.x = Math.round(x);
+    pt.y = Math.round(y);
+    if (bind) pt.bind = bind; else delete pt.bind;
+    recomputeLineBox(el);
+    renderCanvas(true);
+    syncInspectorGeom(el);
+  }
+  function up() {
+    document.removeEventListener('mousemove', move);
+    document.removeEventListener('mouseup', up);
+    commitDirty();
+    renderInspector();
+  }
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
 }
 
 // ─── Action ghosts (A4) ──────────────────────────────────────────────────
@@ -3743,7 +4236,14 @@ function startDrag(ev, el) {
     const shiftY = ny - primaryOrig.y;
     for (const g of group) {
       const o = originals.find(o => o.id === g.id);
-      writeVisiblePos(g, o.x + shiftX, o.y + shiftY);
+      const targetX = o.x + shiftX, targetY = o.y + shiftY;
+      if (isLine(g)) {
+        // Move the line by the delta from its current box origin (endpoints are
+        // the source of truth; this also detaches any bindings).
+        moveElementBy(g, targetX - g.position.x, targetY - g.position.y);
+      } else {
+        writeVisiblePos(g, targetX, targetY);
+      }
     }
     renderCanvas(true);
     drawGuides(guidesToDraw);
@@ -3934,7 +4434,27 @@ function startTextEdit(ev, el) {
 
 // ---------- Inspector ----------
 
+// Show each align/distribute/group button only when its action can do
+// something for the current selection. Align works on 1+ (1 = align to
+// canvas); distribute needs 3+ to be meaningful; group needs 2+; ungroup
+// needs a grouped element in the selection.
+function updateAlignBar() {
+  const bar = $('align-bar');
+  if (!bar) return;
+  const sl = state.currentSlide;
+  const sel = sl ? sl.elements.filter(e => state.selectedIDs.has(e.id)) : [];
+  const n = sel.length;
+  const show = (el, on) => { if (el) el.style.display = on ? '' : 'none'; };
+  bar.querySelectorAll('button[data-align]').forEach(b => {
+    const isDist = b.dataset.align === 'dist-h' || b.dataset.align === 'dist-v';
+    show(b, isDist ? n >= 3 : n >= 1);
+  });
+  show($('btn-group'), n >= 2);
+  show($('btn-ungroup'), sel.some(e => e.groupId));
+}
+
 function renderInspector() {
+  updateAlignBar();
   const ins = $('inspector');
   if (!state.currentSlide) {
     ins.innerHTML = '<div class="empty-msg">No slide selected.</div>';
@@ -3989,6 +4509,7 @@ function renderInspector() {
     ins.innerHTML = slideInspectorHTML(sl);
     wireSlideInspector(sl);
   }
+  wireNumSteppers(ins);
 }
 
 function cellInspectorHTML(tableEl, ec) {
@@ -4059,7 +4580,7 @@ function cellInspectorHTML(tableEl, ec) {
     </div>
 
     <div class="grid-2" style="margin-top:8px">
-      <div><label>Font size</label><input type="text" id="cell-fs" value="${escAttr(cell.fontSize || '')}" placeholder="default"></div>
+      <div><label>Font size</label>${fontSizeInputHTML('cell-fs', cell.fontSize, 'default')}</div>
       <div><label>Text color</label>${colorPickerHTML('cell-col', cell.color || '', 'Default')}</div>
     </div>
     <div style="margin-top:8px">
@@ -4466,7 +4987,7 @@ function deckSettingsHTML(d) {
       </div>
       <div>
         <label>Default font size</label>
-        <input type="text" id="d-theme-fs" value="${escAttr(d.theme?.fontSize || '')}" placeholder="64px">
+        ${fontSizeInputHTML('d-theme-fs', d.theme?.fontSize, '64px')}
       </div>
     </div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
@@ -4622,14 +5143,11 @@ function wireDeckSettings() {
   wireFontFamilyPicker('d-theme-ff', val => {
     d.theme = d.theme || {}; d.theme.fontFamily = val; markDirty(); renderCanvas();
   });
-  $('d-theme-fs').oninput = () => {
-    const raw = $('d-theme-fs').value;
-    const v = normalizeFontSize(raw);
+  wireFontSizeInput('d-theme-fs', v => {
     d.theme = d.theme || {};
     if (v) d.theme.fontSize = v; else delete d.theme.fontSize;
-    if (v && v !== raw) $('d-theme-fs').value = v;
     markDirty(); renderCanvas();
-  };
+  });
   $('d-theme-customcss').oninput = () => {
     d.theme = d.theme || {};
     const v = $('d-theme-customcss').value;
@@ -4753,20 +5271,24 @@ function clickActionEditorHTML(el) {
 function elementInspectorHTML(el) {
   const t = el.transform || {};
   const al = el.align || {};
+  // Lines are 1-D: their geometry is the endpoints (edited in Content), so the
+  // box Layout, lock-ratio, Transform, Align, and Padding sections don't apply.
+  const line = isLine(el);
   return `
     <h3>${cap(el.type)} element <span class="hdr-id" title="Element ID">${escHTML(el.id || '')}</span></h3>
     <h3 style="margin-top:6px">Content</h3>
     ${contentEditorHTML(el)}
+    ${line ? '' : `
     <h3 style="margin-top:12px">Layout</h3>
-    <div class="grid-2">
-      <div><label>X</label><input type="number" id="i-x" value="${el.position.x}"></div>
-      <div><label>Y</label><input type="number" id="i-y" value="${el.position.y}"></div>
-      <div><label>W</label><input type="number" id="i-w" value="${el.size.w}"></div>
-      <div><label>H</label><input type="number" id="i-h" value="${el.size.h}"></div>
+    <div class="grid-2 grid-centered">
+      <div><label>X</label>${numStepperHTML('i-x', el.position.x)}</div>
+      <div><label>Y</label>${numStepperHTML('i-y', el.position.y)}</div>
+      <div><label>W</label>${numStepperHTML('i-w', el.size.w, { min: 1 })}</div>
+      <div><label>H</label>${numStepperHTML('i-h', el.size.h, { min: 1 })}</div>
     </div>
     <div style="margin-top:6px">
       <label><input type="checkbox" id="i-lock-ratio" ${el.lockRatio ? 'checked' : ''}> Lock w/h ratio (resize only)</label>
-    </div>
+    </div>`}
     <div style="margin-top:6px">
       <label><input type="checkbox" id="i-lock-pos" ${el.lockPosition ? 'checked' : ''}> Lock position (drag/arrow keys)</label>
     </div>
@@ -4774,14 +5296,15 @@ function elementInspectorHTML(el) {
       <label>Opacity (${Math.round((el.opacity !== undefined && el.opacity !== null ? el.opacity : 1) * 100)}%)</label>
       <input type="range" id="i-op" min="0" max="1" step="0.05" value="${el.opacity !== undefined && el.opacity !== null ? el.opacity : 1}" style="width:100%">
     </div>
+    ${line ? '' : `
     <h3 style="margin-top:12px">Transform</h3>
-    <div class="grid-3">
-      <div><label>Scale X</label><input type="number" step="0.1" id="i-sx" value="${t.scale?.x || 1}"></div>
-      <div><label>Scale Y</label><input type="number" step="0.1" id="i-sy" value="${t.scale?.y || 1}"></div>
-      <div><label>Rotate°</label><input type="number" id="i-rot" value="${t.rotate || 0}"></div>
-      <div><label>Skew X°</label><input type="number" id="i-skx" value="${t.skew?.x || 0}"></div>
-      <div><label>Skew Y°</label><input type="number" id="i-sky" value="${t.skew?.y || 0}"></div>
-      <div><label>Z</label><input type="number" id="i-z" value="${el.z || 0}"></div>
+    <div class="grid-2 grid-centered">
+      <div><label>Scale X</label>${numStepperHTML('i-sx', t.scale?.x || 1, { step: 0.1 })}</div>
+      <div><label>Scale Y</label>${numStepperHTML('i-sy', t.scale?.y || 1, { step: 0.1 })}</div>
+      <div><label>Skew X°</label>${numStepperHTML('i-skx', t.skew?.x || 0)}</div>
+      <div><label>Skew Y°</label>${numStepperHTML('i-sky', t.skew?.y || 0)}</div>
+      <div><label>Rotate°</label>${numStepperHTML('i-rot', t.rotate || 0)}</div>
+      <div><label>Z</label>${numStepperHTML('i-z', el.z || 0)}</div>
     </div>
     <h3 style="margin-top:12px">Align</h3>
     <label>Horizontal</label>
@@ -4799,22 +5322,22 @@ function elementInspectorHTML(el) {
     <h3 style="margin-top:12px">Padding</h3>
     <div class="pad-cross">
       <div class="pad-cell pad-top">
-        <label>Top</label><input type="number" id="i-pt" value="${el.padding?.top || 0}">
+        <label>Top</label>${numStepperHTML('i-pt', el.padding?.top || 0, { min: 0 })}
       </div>
       <div class="pad-cell pad-left">
-        <label>Left</label><input type="number" id="i-pl" value="${el.padding?.left || 0}">
+        <label>Left</label>${numStepperHTML('i-pl', el.padding?.left || 0, { min: 0 })}
       </div>
       <div class="pad-cell pad-mid"></div>
       <div class="pad-cell pad-right">
-        <label>Right</label><input type="number" id="i-pr" value="${el.padding?.right || 0}">
+        <label>Right</label>${numStepperHTML('i-pr', el.padding?.right || 0, { min: 0 })}
       </div>
       <div class="pad-cell pad-bottom">
-        <label>Bottom</label><input type="number" id="i-pb" value="${el.padding?.bottom || 0}">
+        <label>Bottom</label>${numStepperHTML('i-pb', el.padding?.bottom || 0, { min: 0 })}
       </div>
     </div>
     <div style="margin-top:6px">
       <label><input type="checkbox" id="i-pad-link"> Link all sides</label>
-    </div>
+    </div>`}
     <h3 style="margin-top:12px">Custom CSS</h3>
     <textarea id="i-css" rows="3" spellcheck="false"
       placeholder="border: 2px solid #f0f; box-shadow: 0 0 12px #000;"
@@ -5194,7 +5717,7 @@ function contentEditorHTML(el) {
       </label>
       <textarea id="c-md" style="margin-top:4px;overflow:hidden;resize:none;">${escHTML(c.markdown || '')}</textarea>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 64px"></div>
+        <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, 'e.g. 64px')}</div>
         <div><label>Color</label>${colorPickerHTML('c-col', c.color || '#222222')}</div>
       </div>
       <div style="margin-top:6px">
@@ -5351,19 +5874,34 @@ function contentEditorHTML(el) {
       </div>
     `;
     case 'shape': {
-      const shapes = [
-        ['rect', 'Rect'], ['ellipse', 'Ellipse'], ['line', 'Line'],
-        ['triangle', 'Triangle'], ['diamond', 'Diamond'],
-        ['pentagon', 'Pentagon'], ['hexagon', 'Hexagon'], ['octagon', 'Octagon'],
-        ['star', 'Star'], ['heart', 'Heart'],
-        ['arrow-right', 'Arrow →'], ['arrow-left', 'Arrow ←'],
-        ['arrow-up', 'Arrow ↑'], ['arrow-down', 'Arrow ↓'],
-        ['chevron-right', 'Chevron'], ['cross', 'Cross/Plus'],
-        ['parallelogram', 'Parallelogram'], ['trapezoid', 'Trapezoid'],
-      ];
       const cur = c.shape || 'rect';
-      const opts = shapes.map(([v, l]) =>
+      const opts = SHAPE_TYPES.map(([v, l]) =>
         `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`).join('');
+      // Lines are 1-D: stroke + two endpoints + optional arrowheads. No fill,
+      // radius, or image (no interior area).
+      if (cur === 'line') {
+        const f = c.from || { x: 0, y: 0 }, t = c.to || { x: 0, y: 0 };
+        return `
+        <label>Shape</label>
+        <select id="c-shape-sel">${opts}</select>
+        <div class="grid-2" style="margin-top:6px">
+          <div><label>Stroke</label>${colorPickerHTML('c-stroke', c.stroke || '#3366ff')}</div>
+          <div><label>Stroke W</label>${numStepperHTML('c-sw', c.strokeWidth || 6, { min: 1 })}</div>
+        </div>
+        <h3 style="margin-top:12px">Endpoints</h3>
+        <div class="grid-2 grid-centered">
+          <div><label>From X</label>${numStepperHTML('c-x1', Math.round(f.x))}</div>
+          <div><label>From Y</label>${numStepperHTML('c-y1', Math.round(f.y))}</div>
+          <div><label>To X</label>${numStepperHTML('c-x2', Math.round(t.x))}</div>
+          <div><label>To Y</label>${numStepperHTML('c-y2', Math.round(t.y))}</div>
+        </div>
+        <div class="grid-2" style="margin-top:6px">
+          <div><label><input type="checkbox" id="c-arrow-start" ${c.startArrow ? 'checked' : ''}> Start arrow</label></div>
+          <div><label><input type="checkbox" id="c-arrow-end" ${c.endArrow ? 'checked' : ''}> End arrow</label></div>
+        </div>
+        <p class="muted" style="font-size:12px;margin-top:6px">Drag an endpoint onto a shape to attach it; the line then follows that shape.</p>
+        `;
+      }
       const hasImg = !!c.image;
       return `
         <label>Shape</label>
@@ -5409,7 +5947,7 @@ function contentEditorHTML(el) {
         </div>
       </div></div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="64px"></div>
+        <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, '64px')}</div>
         <div style="grid-column: 1 / -1"><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
       </div>
       <div style="margin-top:6px">
@@ -5512,7 +6050,7 @@ function contentEditorHTML(el) {
       <textarea id="c-latex" style="min-height:120px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escHTML(c.latex || '')}</textarea>
       <label style="margin-top:6px"><input type="checkbox" id="c-display" ${c.displayMode ? 'checked' : ''}> Display mode (block style)</label>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="(default 64px)"></div>
+        <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, '(default 64px)')}</div>
         <div><label>Color</label>${colorPickerHTML('c-col', c.color || '', '(inherits)', '', mathEffectiveColor())}</div>
       </div>
       <div style="margin-top:6px">
@@ -5551,7 +6089,7 @@ function contentEditorHTML(el) {
       <label style="margin-top:6px">Link Text (markdown)</label>
       <input type="text" id="c-text" value="${escAttr(c.text || '')}">
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="e.g. 64px"></div>
+        <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, 'e.g. 64px')}</div>
         <div><label>Color</label>${colorPickerHTML('c-col', c.color || '#222222')}</div>
       </div>
       <div style="margin-top:6px">
@@ -5572,10 +6110,8 @@ function contentEditorHTML(el) {
       <textarea id="c-cmd" style="min-height:80px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" ${c.commandFromCodeId ? 'disabled' : ''}>${escHTML(c.command || '')}</textarea>
       <label style="margin-top:6px">Read command from code element (live; ignores the textarea above when set)</label>
       ${codeElementPickerHTML('c-cmdfrom-id', c.commandFromCodeId || '')}
-      <div class="grid-2" style="margin-top:6px">
-        <div><label>Working dir (relative to deck)</label><input type="text" id="c-cwd" value="${escAttr(c.cwd || '')}" placeholder="."></div>
-        <div><label>Prompt</label><input type="text" id="c-prompt" value="${escAttr(c.prompt || '$ ')}"></div>
-      </div>
+      <div style="margin-top:6px"><label>Working dir (relative to deck)</label><input type="text" id="c-cwd" value="${escAttr(c.cwd || '')}" placeholder="."></div>
+      <div style="margin-top:6px"><label>Prompt</label><input type="text" id="c-prompt" value="${escAttr(c.prompt || '$ ')}"></div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-auto" ${c.autoRun ? 'checked' : ''}> Auto-run on viewer</label>
       </div>
@@ -5599,11 +6135,11 @@ function contentEditorHTML(el) {
         <button data-v="right"  ${(!c.runButtonH || c.runButtonH === 'right') ? 'class=active' : ''}>Right</button>
       </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Run font size</label><input type="text" id="c-runfs" value="${escAttr(c.runFontSize || '')}" placeholder="14px (button)"></div>
+        <div><label>Run font size</label>${fontSizeInputHTML('c-runfs', c.runFontSize, '14px (button)')}</div>
         <div><label>Run font family</label>${fontFamilyPickerHTML('c-runff', c.runFontFamily)}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font size</label><input type="text" id="c-fs" value="${escAttr(c.fontSize || '')}" placeholder="64px"></div>
+        <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, '64px')}</div>
         <div><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
@@ -5795,7 +6331,7 @@ function contentEditorHTML(el) {
         <div><label>Text color</label>${colorPickerHTML('c-chart-fg', style.color || '', 'theme')}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
-        <div><label>Font size</label><input type="text" id="c-chart-fs" value="${escAttr(style.fontSize || '')}" placeholder="auto"></div>
+        <div><label>Font size</label>${fontSizeInputHTML('c-chart-fs', style.fontSize, 'auto')}</div>
         <div></div>
       </div>
       `;
@@ -5830,7 +6366,7 @@ function contentEditorHTML(el) {
       </div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Cell padding</label><input type="number" id="c-tbl-pad" min="0" value="${pad}"></div>
-        <div><label>Font size</label><input type="text" id="c-tbl-fs" value="${escAttr(c.fontSize || '')}" placeholder="64px"></div>
+        <div><label>Font size</label>${fontSizeInputHTML('c-tbl-fs', c.fontSize, '64px')}</div>
       </div>
       <div style="margin-top:6px">
         <label>Font family</label>
@@ -7155,10 +7691,11 @@ function wireElementInspector(el) {
     };
   }
 
-  $('i-h-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
+  // Align/Padding controls are absent for lines (1-D) — guard their wiring.
+  if ($('i-h-grp')) $('i-h-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
     el.align.h = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
   });
-  $('i-v-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
+  if ($('i-v-grp')) $('i-v-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
     el.align.v = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
   });
 
@@ -7457,7 +7994,38 @@ function wireElementInspector(el) {
       break;
     }
     case 'shape':
-      $('c-shape-sel').onchange = () => { el.content.shape = $('c-shape-sel').value; markDirty(); renderCanvas(); renderInspector(); };
+      // Shape switcher: seed line endpoints from the current box diagonal when
+      // switching to "line"; otherwise just set the variant.
+      $('c-shape-sel').onchange = () => {
+        const next = $('c-shape-sel').value;
+        if (next === 'line' && el.content.shape !== 'line') {
+          const p = el.position, s = el.size;
+          initLineContent(el, { x: p.x, y: p.y + s.h / 2 }, { x: p.x + s.w, y: p.y + s.h / 2 });
+        } else {
+          el.content.shape = next;
+          if (next !== 'line') el.lockRatio = true;
+        }
+        markDirty(); renderCanvas(); renderInspector();
+      };
+      if (el.content.shape === 'line') {
+        wireColorPicker('c-stroke', val => { el.content.stroke = val; markDirty(); renderCanvas(); });
+        const setEnd = (which, axis, id) => {
+          $(id).oninput = () => {
+            const v = parseFloat($(id).value) || 0;
+            if (!el.content[which]) el.content[which] = { x: 0, y: 0 };
+            el.content[which][axis] = v;
+            delete el.content[which].bind;   // manual edit detaches this end
+            recomputeLineBox(el);
+            markDirty(); renderCanvas();
+          };
+        };
+        setEnd('from', 'x', 'c-x1'); setEnd('from', 'y', 'c-y1');
+        setEnd('to',   'x', 'c-x2'); setEnd('to',   'y', 'c-y2');
+        $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 1; recomputeLineBox(el); markDirty(); renderCanvas(); };
+        $('c-arrow-start').onchange = () => { el.content.startArrow = $('c-arrow-start').checked; recomputeLineBox(el); markDirty(); renderCanvas(); };
+        $('c-arrow-end').onchange   = () => { el.content.endArrow   = $('c-arrow-end').checked;   recomputeLineBox(el); markDirty(); renderCanvas(); };
+        break;
+      }
       wireColorPicker('c-fill', val => { el.content.fill = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-stroke', val => { el.content.stroke = val; markDirty(); renderCanvas(); });
       $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 0; markDirty(); renderCanvas(); };
@@ -8070,7 +8638,7 @@ function wireElementInspector(el) {
 
 // ---------- Add element ----------
 
-function addElement(type) {
+function addElement(type, opts) {
   const sl = state.currentSlide;
   if (!sl) return;
 
@@ -8113,6 +8681,15 @@ function addElement(type) {
   if (type === 'audio') { w = 600; h = 80; }                    // skinny control bar
   if (type === 'tts')   { w = 80;  h = 80; }                    // round play button
   if (type === 'chart')   { w = 900; h = 600; }                 // give axes room
+  // Tables fill their box (table height = 100%), so the box must be tall enough
+  // for every row or the extra rows get clipped. Size to the row/column count;
+  // the clamp below keeps it inside the canvas.
+  if (type === 'table') {
+    const tr = (opts && opts.rows) || 2;
+    const tc = (opts && opts.cols) || 2;
+    w = tc * 400;
+    h = tr * 100;
+  }
   if (w > frameW) w = Math.max(40, Math.floor(frameW * 0.8));
   if (h > frameH) h = Math.max(40, Math.floor(frameH * 0.8));
   const maxZ = owner.reduce((m, e) => Math.max(m, e.z || 0), 0);
@@ -8132,6 +8709,23 @@ function addElement(type) {
     z: maxZ + 1,
     content: defaultContent(type),
   };
+  // Shapes default to a locked w/h ratio so dragging a corner keeps them
+  // square/proportional (the default shape is a 320×320 square). An explicit
+  // shape variant from the toolbar quick-pick overrides the rect default.
+  // Lines are the exception: they're 1-D (endpoints, no ratio) — see below.
+  if (type === 'shape') {
+    if (opts && opts.shape) el.content.shape = opts.shape;
+    if (el.content.shape === 'line') {
+      const cx = frameW / 2, cy = frameH / 2;
+      initLineContent(el, { x: cx - 200, y: cy }, { x: cx + 200, y: cy });
+    } else {
+      el.lockRatio = true;
+    }
+  }
+  // A size from the toolbar table picker overrides the 2×2 default.
+  if (type === 'table' && opts && opts.rows && opts.cols) {
+    el.content = makeTableContent(opts.rows, opts.cols);
+  }
   owner.push(el);
   selectOnly(id);
   markDirty();
@@ -8178,17 +8772,7 @@ function defaultContent(type) {
       children: [],
       clipOverflow: true,
     };
-    case 'table': return {
-      rows: [
-        { cells: [{ markdown: 'Header A' }, { markdown: 'Header B' }] },
-        { cells: [{ markdown: 'Cell 1' }, { markdown: 'Cell 2' }] },
-      ],
-      columns: [{ width: null }, { width: null }],
-      headerRow: true,
-      cellPadding: 8,
-      color: '#222',
-      border: { color: '#cccccc', width: 0 },
-    };
+    case 'table': return makeTableContent(2, 2);
     case 'chart': return {
       type: 'bar',
       title: '',
@@ -8201,6 +8785,24 @@ function defaultContent(type) {
     };
   }
   return {};
+}
+
+// makeTableContent builds a rows×cols table with placeholder text in each cell:
+// the first row reads "Header N", body rows read "Cell N" (N = column). Used by
+// defaultContent() and the toolbar's table size picker.
+function makeTableContent(rows, cols) {
+  return {
+    rows: Array.from({ length: rows }, (_, r) => ({
+      cells: Array.from({ length: cols }, (_, c) => ({
+        markdown: r === 0 ? `Header ${c + 1}` : `Cell ${c + 1}`,
+      })),
+    })),
+    columns: Array.from({ length: cols }, () => ({ width: null })),
+    headerRow: true,
+    cellPadding: 8,
+    color: '#222',
+    border: { color: '#cccccc', width: 0 },
+  };
 }
 
 // ---------- Save / dirty ----------
@@ -8906,10 +9508,10 @@ function onKeyDown(e) {
     const movable = group.filter(g => !g.lockPosition);
     let handled = true;
     switch (e.key) {
-      case 'ArrowLeft':  movable.forEach(g => g.position.x -= step); break;
-      case 'ArrowRight': movable.forEach(g => g.position.x += step); break;
-      case 'ArrowUp':    movable.forEach(g => g.position.y -= step); break;
-      case 'ArrowDown':  movable.forEach(g => g.position.y += step); break;
+      case 'ArrowLeft':  movable.forEach(g => nudgeEl(g, -step, 0)); break;
+      case 'ArrowRight': movable.forEach(g => nudgeEl(g,  step, 0)); break;
+      case 'ArrowUp':    movable.forEach(g => nudgeEl(g, 0, -step)); break;
+      case 'ArrowDown':  movable.forEach(g => nudgeEl(g, 0,  step)); break;
       case 'Delete':
       case 'Backspace':
         removeElementsByID(state.selectedIDs);
@@ -8978,16 +9580,59 @@ window.addEventListener('DOMContentLoaded', () => {
   wireAssetModal();
   wirePanelResize();
 
-  // add-element menu
+  // add-element menu + toolbar quick-add buttons (Text / Image / Shape / Table)
   const menu = $('add-menu');
-  $('btn-add-el').onclick = e => {
-    e.stopPropagation();
-    menu.classList.toggle('open');
-  };
-  document.addEventListener('click', () => menu.classList.remove('open'));
+  // Close every open toolbar dropdown; toggle opens one exclusively.
+  const closeAddMenus = () =>
+    document.querySelectorAll('.canvas-toolbar .add-menu.open').forEach(m => m.classList.remove('open'));
+  const toggleMenu = m => { const open = m.classList.contains('open'); closeAddMenus(); if (!open) m.classList.add('open'); };
+  $('btn-add-el').onclick = e => { e.stopPropagation(); toggleMenu(menu); };
   menu.querySelectorAll('[data-add]').forEach(b => {
-    b.onclick = () => { addElement(b.dataset.add); menu.classList.remove('open'); };
+    b.onclick = () => { addElement(b.dataset.add); closeAddMenus(); };
   });
+  // Quick-add buttons sit directly in the toolbar (not inside a dropdown).
+  document.querySelectorAll('.canvas-toolbar > .quick-add[data-add]').forEach(b => {
+    b.onclick = () => addElement(b.dataset.add);
+  });
+  // Shape quick-pick: a grid of shape-preview thumbnails; clicking one creates
+  // a shape element of that variant immediately.
+  const shapeMenu = $('shape-menu');
+  const shapeList = $('shape-picker-list');
+  shapeList.innerHTML = SHAPE_TYPES.map(([v, label]) =>
+    `<button type="button" data-shape="${v}" title="${escAttr(label)}">${shapePreviewSVG(v)}</button>`).join('');
+  $('btn-add-shape').onclick = e => { e.stopPropagation(); toggleMenu(shapeMenu); };
+  shapeList.querySelectorAll('[data-shape]').forEach(b => {
+    b.onclick = () => { addElement('shape', { shape: b.dataset.shape }); closeAddMenus(); };
+  });
+  // Table size picker: hover the grid to choose rows × columns, click to insert.
+  const tableMenu = $('table-menu');
+  const TG_COLS = 10, TG_ROWS = 8;
+  const tgrid = $('table-grid');
+  const tglabel = $('table-grid-label');
+  tgrid.style.gridTemplateColumns = `repeat(${TG_COLS}, 16px)`;
+  let tgHTML = '';
+  for (let r = 1; r <= TG_ROWS; r++)
+    for (let c = 1; c <= TG_COLS; c++)
+      tgHTML += `<div class="tg-cell" data-r="${r}" data-c="${c}"></div>`;
+  tgrid.innerHTML = tgHTML;
+  const tgCells = tgrid.querySelectorAll('.tg-cell');
+  const tgHighlight = (r, c) => {
+    tgCells.forEach(cell => cell.classList.toggle('on', +cell.dataset.r <= r && +cell.dataset.c <= c));
+    tglabel.textContent = r && c ? `${c} × ${r}` : 'Pick size';
+  };
+  tgrid.addEventListener('mouseover', e => {
+    const cell = e.target.closest('.tg-cell');
+    if (cell) tgHighlight(+cell.dataset.r, +cell.dataset.c);
+  });
+  tgrid.addEventListener('mouseleave', () => tgHighlight(0, 0));
+  tgrid.addEventListener('click', e => {
+    const cell = e.target.closest('.tg-cell');
+    if (!cell) return;
+    addElement('table', { rows: +cell.dataset.r, cols: +cell.dataset.c });
+    closeAddMenus();
+  });
+  $('btn-add-table').onclick = e => { e.stopPropagation(); tgHighlight(0, 0); toggleMenu(tableMenu); };
+  document.addEventListener('click', closeAddMenus);
   $('align-bar').querySelectorAll('button[data-align]').forEach(b => {
     b.onclick = () => alignSelection(b.dataset.align);
   });

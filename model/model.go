@@ -432,6 +432,32 @@ type ShapeContent struct {
 	// still drawn on top. Ignored for shape="line" (no fill area).
 	Image    string `json:"image,omitempty"`
 	ImageFit string `json:"imageFit,omitempty"` // "" / "cover" / "contain" — defaults to cover
+
+	// Line-only geometry (shape="line"). A line is a 1-D primitive defined by
+	// two endpoints in owner-local coordinates (same space as Element.Position).
+	// The editor keeps Element.Position/Size in sync as the padded bounding box
+	// of From/To, so the rest of the system treats a line like any other box.
+	// An endpoint may be bound to an anchor on a sibling element; the editor
+	// resolves bindings and persists the resolved coordinates, so the renderer
+	// only needs From/To.
+	From       *LinePoint `json:"from,omitempty"`
+	To         *LinePoint `json:"to,omitempty"`
+	StartArrow bool       `json:"startArrow,omitempty"`
+	EndArrow   bool       `json:"endArrow,omitempty"`
+}
+
+// LinePoint is one endpoint of a line shape, in owner-local canvas pixels.
+type LinePoint struct {
+	X    float64   `json:"x"`
+	Y    float64   `json:"y"`
+	Bind *LineBind `json:"bind,omitempty"`
+}
+
+// LineBind attaches a line endpoint to an anchor on a sibling element. Anchor
+// is one of: c, n, e, s, w, ne, nw, se, sw.
+type LineBind struct {
+	ElementID string `json:"elementId"`
+	Anchor    string `json:"anchor"`
 }
 
 type CodeContent struct {
