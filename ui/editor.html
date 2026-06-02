@@ -31,6 +31,16 @@
     <a href="/presenter" target="_blank">Presenter</a>
     <a href="/view" target="_blank">View</a>
     <a href="/print" target="_blank">Print</a>
+    <div class="export-menu" id="export-menu">
+      <button id="btn-export" title="Export the deck">Export ▾</button>
+      <div class="export-menu-list">
+        <button data-export="pdf" title="Download a PDF of the whole deck">PDF — whole deck</button>
+        <button data-export="pdf-range" title="Download a PDF of selected slides">PDF — page range…</button>
+        <button data-export="png-current" title="Download a PNG of the current slide">PNG — current slide</button>
+        <button data-export="png" title="Download one PNG image per slide (.zip)">PNG — all slides (.zip)</button>
+        <button data-export="html" title="Download a self-contained, offline HTML bundle (.zip)">HTML bundle (.zip)</button>
+      </div>
+    </div>
     <a href="/admin" target="_blank">Admin</a>
   </div>
 
@@ -192,6 +202,30 @@
     <div class="modal-foot">
       <span class="spacer"></span>
       <button id="email-ok" class="primary">Continue</button>
+    </div>
+  </div>
+</div>
+
+<div id="range-modal" class="modal" hidden style="z-index: 10001;">
+  <div class="modal-backdrop"></div>
+  <div class="modal-card" style="max-width: 420px; margin-top: 15vh;">
+    <div class="modal-head">
+      <span>Export PDF — page range</span>
+    </div>
+    <div class="modal-body">
+      <p style="margin: 0 0 16px; color: var(--fg-muted, #888); font-size: 13px;">
+        Choose which slides to export, by their position in the deck (visible slides only).
+        Examples: <code>2-5</code>, <code>1,3,7-9</code>. Leave blank for the whole deck.
+      </p>
+      <label for="range-input" style="display:block; font-size:11px; text-transform:uppercase; letter-spacing:0.5px; color:var(--fg-muted, #888); margin-bottom:6px;">Slides</label>
+      <input id="range-input" type="text" placeholder="e.g. 2-5, 1,3,7-9"
+             style="width:100%; box-sizing:border-box; padding:8px; font:inherit; font-size:14px;">
+      <div id="range-err" style="color:#ff8080; font-size:13px; min-height:18px; margin-top:8px;"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="spacer"></span>
+      <button id="range-cancel">Cancel</button>
+      <button id="range-ok" class="primary">Export</button>
     </div>
   </div>
 </div>

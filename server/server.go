@@ -142,7 +142,11 @@ func Start(cfg config.Config) error {
 	}
 
 	mux := http.NewServeMux()
-	shutdown := handlers.Register(mux, st, handlers.Options{NoAdmin: cfg.NoAdmin})
+	// Loopback address the PDF exporter points its headless browser at. Built
+	// from the configured port (not cfg.Addr, which may be 0.0.0.0 or a public
+	// interface) so export works regardless of the bind address.
+	localAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
+	shutdown := handlers.Register(mux, st, handlers.Options{NoAdmin: cfg.NoAdmin, LocalAddr: localAddr})
 	rootHandler := handlers.SecurityHeaders(mux)
 
 	// Optional pprof listener; set SLIDES_PPROF_ADDR to enable.

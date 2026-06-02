@@ -27,6 +27,13 @@ var DefaultFavicon []byte
 //go:embed static
 var staticFS embed.FS
 
+// StaticFS returns the embedded ui/static tree rooted at its top level (so
+// "viewer.css", "prism/loader.js", etc. are valid names). Used by the HTML
+// bundle exporter to copy every asset the offline viewer needs.
+func StaticFS() (fs.FS, error) {
+	return fs.Sub(staticFS, "static")
+}
+
 func ServeStatic(w http.ResponseWriter, r *http.Request) {
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {

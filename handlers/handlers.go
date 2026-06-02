@@ -36,6 +36,12 @@ type Options struct {
 	// served as if the caller were authenticated. Intended for local trusted
 	// use only; the server logs a loud warning when this is on.
 	NoAdmin bool
+
+	// LocalAddr is the loopback host:port the PDF exporter points its headless
+	// browser at (e.g. "127.0.0.1:8080"). Empty disables nothing — the handler
+	// falls back to the request's own Host — but setting it makes export work
+	// correctly when the deck is also served through a reverse-http tunnel.
+	LocalAddr string
 }
 
 type deps struct {
@@ -136,6 +142,23 @@ type deps struct {
 	// effect of /api/passcode/verify, so an editor can read the deck too).
 	viewerGateMu sync.RWMutex
 	viewerGateOK map[string]struct{}
+
+	// exportTokens are short-lived, loopback-only credentials minted by
+	// /api/export/pdf so the headless browser it spawns can load
+	// /print?for=pdf even when viewer-auth is on. Value is the expiry time.
+	// In-memory only; GC'd lazily on use.
+	exportMu     sync.Mutex
+	exportTokens map[string]time.Time
+
+	// pdfSem bounds concurrent PDF renders — each one forks a browser, so an
+	// impatient double-click shouldn't fork-bomb the host. Buffered cap is the
+	// max in-flight; a full channel returns 503 busy.
+	pdfSem chan struct{}
+
+	// localAddr is the loopback host:port the headless browser uses to reach
+	// this server for PDF export. Set from the configured listen port at
+	// Register time so it's correct even behind a reverse-http tunnel.
+	localAddr string
 }
 
 type authToken struct {
@@ -283,6 +306,9 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		pageGateOK:     map[string]struct{}{},
 		viewerGateOK:   map[string]struct{}{},
 		tmpCurrent:     map[string]string{},
+		exportTokens:   map[string]time.Time{},
+		pdfSem:         make(chan struct{}, 2),
+		localAddr:      opts.LocalAddr,
 	}
 	d.initPresence()
 
@@ -293,7 +319,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 
 	mux.HandleFunc("GET /{$}", d.viewerPageGate(d.serveViewer))
 	mux.HandleFunc("GET /view", d.viewerPageGate(d.serveViewer))
-	mux.HandleFunc("GET /print", d.viewerPageGate(d.servePrint))
+	mux.HandleFunc("GET /print", d.printGate(d.servePrint))
 	mux.HandleFunc("GET /presenter", d.pageGate(d.servePresenter))
 	mux.HandleFunc("GET /admin", d.pageGate(d.serveAdmin))
 	mux.HandleFunc("GET /login", d.serveLogin)
@@ -368,6 +394,9 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("POST /api/code/save", d.auth(d.saveCode))
 	mux.HandleFunc("POST /api/code/splice", d.auth(d.spliceCode))
 	mux.HandleFunc("POST /api/code/restore", d.auth(d.restoreCode))
+	mux.HandleFunc("GET /api/export/pdf", d.auth(d.exportPDF))
+	mux.HandleFunc("GET /api/export/html", d.auth(d.exportHTML))
+	mux.HandleFunc("GET /api/export/png", d.auth(d.exportPNG))
 
 	return d.Shutdown
 }
@@ -857,6 +886,19 @@ func (d *deps) servePresenter(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(ui.Presenter)
 }
 
+// printReadyScript signals when async client renderers (fonts, mermaid, KaTeX,
+// charts, QR) have settled, so the headless PDF/PNG exporters can capture a
+// stable page. It sets window.__printReady and a data-print-ready attribute
+// after fonts load plus two animation frames. Shared by the for=pdf and
+// for=png print modes.
+const printReadyScript = `<script>(function(){` +
+	`var done=function(){window.__printReady=true;` +
+	`document.documentElement.setAttribute('data-print-ready','1');};` +
+	`var f=(document.fonts&&document.fonts.ready)?document.fonts.ready:Promise.resolve();` +
+	`f.then(function(){return new Promise(function(r){` +
+	`requestAnimationFrame(function(){requestAnimationFrame(r);});});}).then(done);` +
+	`})();</script>`
+
 func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
@@ -880,6 +922,36 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	}
 	cw, ch := deck.Canvas.Width, deck.Canvas.Height
 
+	// for=pdf mode: the headless PDF exporter loads this. We fix the @page size
+	// to the deck's aspect ratio (so the PDF keeps whatever ratio the deck was
+	// authored in, never paper-fitted), suppress on-screen chrome, and emit a
+	// readiness sentinel for a future CDP-driven exporter. See export/pdf and
+	// PLAN-pdf.md.
+	forPDF := r.URL.Query().Get("for") == "pdf"
+	forPNG := r.URL.Query().Get("for") == "png"
+	pdfHead, pdfScript := "", ""
+	if forPDF {
+		wIn, hIn := pdfPageInches(cw, ch)
+		// `size` overrides the template's `@page { size: auto }` (later in
+		// source wins). The .page sizing for print already comes from the
+		// template's @media print block.
+		pdfHead = fmt.Sprintf(
+			"<style>@page{size:%.3fin %.3fin;margin:0}"+
+				"html,body{background:#fff}.toolbar{display:none!important}</style>",
+			wIn, hIn)
+		pdfScript = printReadyScript
+	}
+	if forPNG {
+		// Screenshot mode: the per-slide PNG exporter loads this with a single
+		// slide selected (range=N) and a window sized to the canvas. Strip the
+		// on-screen paper chrome (margin/shadow) and toolbar so the captured PNG
+		// is exactly the slide, with no letterbox border.
+		pdfHead = "<style>html,body{background:#fff;margin:0;padding:0}" +
+			".toolbar{display:none!important}" +
+			".page{margin:0!important;box-shadow:none!important}</style>"
+		pdfScript = printReadyScript
+	}
+
 	visibleSlides := make([]model.Slide, 0, len(deck.Slides))
 	for _, id := range deck.Slides {
 		sl, err := d.st.ReadSlide(id)
@@ -893,6 +965,23 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		visibleSlides = append(visibleSlides, sl)
 	}
 	total := len(visibleSlides)
+
+	// Optional 1-based page-range filter (used by the ranged PDF/PNG exports and
+	// ad-hoc print). Page numbers stay anchored to each slide's position in the
+	// full deck, so "page 3" reads 3 even when only a subset is printed.
+	nums := make([]int, len(visibleSlides))
+	for i := range visibleSlides {
+		nums[i] = i + 1
+	}
+	if sel := parseSlideRange(r.URL.Query().Get("range"), total); len(sel) > 0 {
+		fs := make([]model.Slide, 0, len(sel))
+		fn := make([]int, 0, len(sel))
+		for _, n := range sel {
+			fs = append(fs, visibleSlides[n-1])
+			fn = append(fn, n)
+		}
+		visibleSlides, nums = fs, fn
+	}
 
 	// No ETag here: the rendered HTML mixes in tmp-dir content + the latest
 	// terminal-run output, and neither bumps sl.Version, so a cache key built
@@ -917,7 +1006,7 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		body.WriteString(`</div>`)
 		body.WriteString(`</foreignObject></svg>`)
 		if deck.ShowSlideNumbers {
-			fmt.Fprintf(&body, `<div class="page-num">%d / %d</div>`, i+1, total)
+			fmt.Fprintf(&body, `<div class="page-num">%d / %d</div>`, nums[i], total)
 		}
 		body.WriteString(`</section>`)
 	}
@@ -963,11 +1052,33 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, htmlEscape(outsideColor))
 		case "OUTSIDE_CUSTOM_CSS":
 			_, _ = io.WriteString(w, htmlEscape(outsideCSS))
+		case "PDF_HEAD":
+			_, _ = io.WriteString(w, pdfHead)
+		case "PDF_SCRIPT":
+			_, _ = io.WriteString(w, pdfScript)
 		default:
 			return false
 		}
 		return true
 	})
+}
+
+// pdfPageInches maps a canvas (w×h px) to a physical PDF page size in inches
+// that preserves the exact aspect ratio. The longer side is anchored to a
+// fixed maximum (the de-facto 16:9 slide width of 13.333") so pages stay a
+// sensible physical size; PDF text/vectors are resolution-independent so this
+// doesn't cost sharpness. The deck's ratio — 16:9, 16:10, 4:3, A4-shaped,
+// whatever — is what comes out.
+func pdfPageInches(cw, ch int) (float64, float64) {
+	const maxIn = 13.333
+	if cw <= 0 || ch <= 0 {
+		return maxIn, maxIn * 9.0 / 16.0
+	}
+	w, h := float64(cw), float64(ch)
+	if cw >= ch {
+		return maxIn, maxIn * h / w
+	}
+	return maxIn * w / h, maxIn
 }
 
 // serveFavicon serves /favicon.{svg,ico,png}. It first looks for a deck-provided

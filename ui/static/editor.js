@@ -821,6 +821,80 @@ const af = (input, init = {}) => {
   const next = { ...init, headers };
   return window.SlidesAuth ? SlidesAuth.authedFetch(input, next) : fetch(input, next);
 };
+// downloadExport hits an authed editor-gated export endpoint, then triggers a
+// browser download of the returned blob. On a non-2xx we surface the server's
+// message (e.g. "Chrome not installed") rather than failing blankly.
+async function downloadExport(endpoint, btnId, label, fallbackName) {
+  const btn = $(btnId);
+  const prev = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = label + '…'; }
+  try {
+    const r = await af(endpoint);
+    if (!r.ok) {
+      const msg = await r.text().catch(() => '');
+      alert(label + ' export failed (' + r.status + ').\n\n' + (msg || 'See server logs.'));
+      return;
+    }
+    const blob = await r.blob();
+    const cd = r.headers.get('Content-Disposition') || '';
+    const m = /filename="?([^"]+)"?/.exec(cd);
+    const name = (m && m[1]) || fallbackName;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    alert(label + ' export failed: ' + (e && e.message || e));
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = prev; }
+  }
+}
+
+// currentVisibleIndex returns the 1-based position of the current slide among
+// the *visible* (non-hidden) slides — the same numbering the server's /print
+// and export range use. Returns 0 when there is no current slide or it's hidden
+// (a hidden slide has no page in the export).
+function currentVisibleIndex() {
+  let n = 0;
+  for (const id of state.slideIDs) {
+    if (state.slideHidden[id]) continue;
+    n++;
+    if (id === state.currentID) return n;
+  }
+  return 0;
+}
+
+// Export actions. All share the single toolbar "Export" button as their busy
+// indicator (downloadExport disables it and swaps its label while running).
+//   downloadPDF        — whole deck to PDF (server drives headless /print?for=pdf)
+//   downloadPDFRange   — same, but only the slides in a user-supplied page range
+//   downloadHTML       — self-contained, offline HTML bundle (.zip)
+//   downloadPNG        — one PNG image per slide, zipped (server screenshots each)
+//   downloadPNGCurrent — just the current slide as a PNG (single-slide zip)
+const downloadPDF = () => downloadExport('/api/export/pdf', 'btn-export', 'PDF', 'slides.pdf');
+const downloadHTML = () => downloadExport('/api/export/html', 'btn-export', 'HTML', 'slides.zip');
+const downloadPNG = () => downloadExport('/api/export/png', 'btn-export', 'PNG', 'slides-png.zip');
+const downloadPDFRange = async () => {
+  const spec = await askPageRange();
+  if (spec === null) return; // cancelled
+  const q = spec ? '?range=' + encodeURIComponent(spec) : '';
+  downloadExport('/api/export/pdf' + q, 'btn-export', 'PDF', 'slides.pdf');
+};
+const downloadPNGCurrent = () => {
+  const n = currentVisibleIndex();
+  if (!n) {
+    alert('No exportable current slide — it may be hidden, which leaves it out of the export.');
+    return;
+  }
+  // Single slide comes back as a bare .png; the server's Content-Disposition
+  // carries the real per-slide name, this is just the fallback.
+  downloadExport('/api/export/png?range=' + n, 'btn-export', 'PNG', 'slide.png');
+};
+
 const api = {
   file:        path     => fetch('/api/file?path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not found'); return r.text(); }),
   terminalFile: (slideId, terminalElId, path) => fetch('/api/code/terminal-file?slideId=' + encodeURIComponent(slideId) + '&terminalElId=' + encodeURIComponent(terminalElId) + '&path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not ready'); return r.text(); }),
@@ -2241,6 +2315,15 @@ function fillImage(node, el) {
   img.style.objectFit = c.fit || 'contain';
   img.style.display = 'block';
   img.style.pointerEvents = 'none';
+  // First time a given source loads, fit the element box to the image's aspect
+  // ratio (shrinking within the current box) so it isn't stretched/letterboxed.
+  // Keyed by content.fitSrc so it runs once per src and never overrides a later
+  // manual resize. Deferred so it never re-enters the in-progress renderCanvas.
+  if (c.src && c.fitSrc !== c.src) {
+    const fit = () => fitImageElementToRatio(el.id, img.naturalWidth, img.naturalHeight);
+    if (img.complete && img.naturalWidth) queueMicrotask(fit);
+    else img.addEventListener('load', fit, { once: true });
+  }
   node.appendChild(img);
   // Shape clipping: ellipse → border-radius:50% on the wrapper. Only apply
   // when CustomCSS hasn't already set a border-radius (mirrors the renderer's
@@ -2253,6 +2336,38 @@ function fillImage(node, el) {
 // fillGIF is the same DOM as fillImage; the type just lives separately so
 // the toolbar/inspector can label it appropriately.
 function fillGIF(node, el) { fillImage(node, el); }
+
+// fitImageElementToRatio reshapes an image/gif element to its loaded image's
+// aspect ratio, fitting within the element's current box (keeps the larger
+// dimension, shrinks the other) and re-centers. Records content.fitSrc so it
+// only runs once per source — later manual resizes are preserved, and changing
+// the source re-fits.
+function fitImageElementToRatio(id, natW, natH) {
+  if (!natW || !natH) return;
+  const r = findElementAndOwner(id);
+  if (!r) return;
+  const el = r.el;
+  if (el.type !== 'image' && el.type !== 'gif') return;
+  const c = el.content || (el.content = {});
+  if (!c.src || c.fitSrc === c.src) return;
+  c.fitSrc = c.src;
+  const ratio = natW / natH;
+  const w = el.size.w, h = el.size.h;
+  let nw = w, nh = h;
+  if (ratio > w / h) nh = Math.round(w / ratio);   // image wider than box → keep width
+  else               nw = Math.round(h * ratio);   // image taller than box → keep height
+  if (nw !== w || nh !== h) {
+    el.position.x = Math.round(el.position.x + (w - nw) / 2);
+    el.position.y = Math.round(el.position.y + (h - nh) / 2);
+    el.size.w = nw; el.size.h = nh;
+  }
+  // The box now matches the image ratio — lock it so corner-resizes keep that
+  // ratio (the "Lock w/h ratio" checkbox reflects this). Users can untick it.
+  el.lockRatio = true;
+  markDirty();
+  renderCanvas();
+  renderInspector();
+}
 
 function fillVideo(node, el) {
   const c = el.content || {};
@@ -3286,6 +3401,44 @@ function snapPosition(el, nx, ny) {
   return { x: Math.round(nx), y: Math.round(ny), guides };
 }
 
+// snapPoint snaps a single point (a line endpoint) to the same alignment
+// targets element drags use — canvas/container edges & center and peer element
+// edges & centers — within SNAP_DIST. The point is in the element's owner-local
+// frame; returned guides are canvas-absolute (matching snapPosition/drawGuides).
+function snapPoint(el, x, y) {
+  const sl = state.currentSlide;
+  if (!sl) return { x, y, guides: [] };
+  const owner = findElementAndOwner(el.id);
+  let cw, ch, peers;
+  if (owner && owner.container) {
+    const csz = visibleSize(owner.container);
+    cw = csz.w; ch = csz.h; peers = owner.owner;
+  } else if (owner && owner.cellRef) {
+    const rect = cellRectInCanvas(owner.cellRef.tableID, owner.cellRef.row, owner.cellRef.col);
+    cw = rect ? rect.w : 0; ch = rect ? rect.h : 0; peers = owner.owner;
+  } else {
+    cw = state.deck.canvas.width; ch = state.deck.canvas.height; peers = sl.elements;
+  }
+  const xLines = [0, cw / 2, cw];
+  const yLines = [0, ch / 2, ch];
+  for (const o of peers) {
+    if (o.id === el.id) continue;
+    if (o.transform && (o.transform.rotate || 0) !== 0) continue; // skip rotated for sanity
+    const op = visiblePos(o), os = visibleSize(o);
+    xLines.push(op.x, op.x + os.w / 2, op.x + os.w);
+    yLines.push(op.y, op.y + os.h / 2, op.y + os.h);
+  }
+  const parentOrigin = parentOriginInCanvas(owner);
+  const offX = parentOrigin.x, offY = parentOrigin.y;
+  let bestX = null, bestY = null;
+  for (const ln of xLines) { const d = Math.abs(ln - x); if (d <= SNAP_DIST && (!bestX || d < bestX.d)) bestX = { ln, d }; }
+  for (const ln of yLines) { const d = Math.abs(ln - y); if (d <= SNAP_DIST && (!bestY || d < bestY.d)) bestY = { ln, d }; }
+  const guides = [];
+  if (bestX) { x = bestX.ln; guides.push({ axis: 'x', at: bestX.ln + offX }); }
+  if (bestY) { y = bestY.ln; guides.push({ axis: 'y', at: bestY.ln + offY }); }
+  return { x: Math.round(x), y: Math.round(y), guides };
+}
+
 // Add equal-spacing snap candidates for one axis. The dragged element snaps so
 // that the gap it forms with a neighbour matches an existing gap between two
 // peers that share the same row (axis 'x') or column (axis 'y') — i.e. peers
@@ -3572,7 +3725,9 @@ function startLineEndpointDrag(ev, el, which) {
     let x = (e.clientX - rect.left) / state.scale - origin.x;
     let y = (e.clientY - rect.top)  / state.scale - origin.y;
     let bind = null;
+    let guides = [];
     if (!e.altKey) {
+      // 1. Bind to the nearest shape anchor point (takes precedence).
       let best = LINE_SNAP_DIST;
       for (const s of siblings) {
         const anchors = elementAnchorPoints(s);
@@ -3582,17 +3737,25 @@ function startLineEndpointDrag(ev, el, which) {
           if (d < best) { best = d; x = a.x; y = a.y; bind = { elementId: s.id, anchor: name }; }
         }
       }
+      // 2. Otherwise snap to the same alignment guides element drags use
+      //    (canvas/container edges & center, peer element edges & centers).
+      if (!bind) {
+        const sn = snapPoint(el, x, y);
+        x = sn.x; y = sn.y; guides = sn.guides;
+      }
     }
     pt.x = Math.round(x);
     pt.y = Math.round(y);
     if (bind) pt.bind = bind; else delete pt.bind;
     recomputeLineBox(el);
     renderCanvas(true);
+    drawGuides(guides);
     syncInspectorGeom(el);
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
+    drawGuides([]);
     commitDirty();
     renderInspector();
   }
@@ -8676,6 +8839,7 @@ function addElement(type, opts) {
   const id = 'e' + Math.random().toString(36).slice(2, 8);
   let w = (type === 'shape' || type === 'qrcode') ? 320 : 800;
   let h = (type === 'shape' || type === 'qrcode') ? 320 : 200;
+  if (type === 'image') { w = 512; h = 512; }                   // square placeholder
   if (type === 'container') { w = 800; h = 600; }
   if (type === 'video' || type === 'gif') { w = 960; h = 540; } // 16:9
   if (type === 'audio') { w = 600; h = 80; }                    // skinny control bar
@@ -9236,7 +9400,7 @@ async function onPaste(e) {
         transform: { scale: { x: 1, y: 1 }, rotate: 0, skew: { x: 0, y: 0 } },
         align: { h: 'center', v: 'middle' },
         z: maxZ + 1,
-        content: { src: bare, fit: 'contain' },
+        content: { src: bare, fit: 'contain', fitSrc: bare },
       };
       state.currentSlide.elements.push(newEl);
       selectOnly(newEl.id);
@@ -9574,6 +9738,22 @@ window.addEventListener('DOMContentLoaded', () => {
   $('btn-redo').onclick = redo;
   $('btn-theme').onclick = toggleTheme;
   $('btn-assets').onclick = () => openAssetPicker({ mode: 'manage' });
+  // Export dropdown: toggle on the button, route each item, close on outside click.
+  const exportMenu = $('export-menu');
+  $('btn-export').onclick = e => { e.stopPropagation(); exportMenu.classList.toggle('open'); };
+  exportMenu.querySelectorAll('[data-export]').forEach(b => {
+    b.onclick = () => {
+      exportMenu.classList.remove('open');
+      switch (b.dataset.export) {
+        case 'pdf':         downloadPDF(); break;
+        case 'pdf-range':   downloadPDFRange(); break;
+        case 'png-current': downloadPNGCurrent(); break;
+        case 'png':         downloadPNG(); break;
+        case 'html':        downloadHTML(); break;
+      }
+    };
+  });
+  document.addEventListener('click', () => exportMenu.classList.remove('open'));
   // Restore theme preference.
   if (localStorage.getItem('slides.theme') === 'light') document.body.classList.add('light');
   $('deck-title').oninput = markDirty;
@@ -9732,6 +9912,51 @@ function askEmailModal(prefill = '') {
     okBtn.onclick = trySubmit;
     input.onkeydown = onKey;
     document.addEventListener('keydown', onKey);
+  });
+}
+
+// askPageRange pops the PDF page-range modal and resolves with the trimmed spec
+// string (possibly "" = whole deck) or null if cancelled. Mirrors uiConfirm's
+// promise/cleanup shape. Validation is light — the server is the authority on
+// what the spec selects — but obviously bad input is rejected with a hint
+// rather than silently exporting the whole deck.
+function askPageRange() {
+  return new Promise(resolve => {
+    const m = $('range-modal');
+    const input = $('range-input');
+    const err = $('range-err');
+    const okBtn = $('range-ok');
+    const cancelBtn = $('range-cancel');
+    input.value = '';
+    err.textContent = '';
+    m.hidden = false;
+    setTimeout(() => input.focus(), 30);
+
+    let cleanup = null;
+    function finish(res) { if (cleanup) cleanup(); m.hidden = true; resolve(res); }
+    function onOk() {
+      const v = input.value.trim();
+      if (v && !/^[0-9,\-\s]+$/.test(v)) {
+        err.textContent = 'Use only numbers, commas and dashes, e.g. 2-5, 1,3,7-9.';
+        input.focus();
+        return;
+      }
+      finish(v);
+    }
+    function onCancel() { finish(null); }
+    function onKey(e) {
+      if (e.key === 'Escape') { e.preventDefault(); onCancel(); }
+      if (e.key === 'Enter') { e.preventDefault(); onOk(); }
+    }
+    okBtn.onclick = onOk;
+    cancelBtn.onclick = onCancel;
+    m.querySelector('.modal-backdrop').onclick = onCancel;
+    document.addEventListener('keydown', onKey);
+    cleanup = () => {
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      document.removeEventListener('keydown', onKey);
+    };
   });
 }
 
