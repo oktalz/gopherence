@@ -627,6 +627,14 @@ func (s *Store) snapshotDeck(d model.Deck) error {
 	return pruneHistory(dir, historyKeep)
 }
 
+// ClearHistory removes every retained version snapshot (the whole .history
+// tree). The on-disk merge/version base window is lost; current slides and the
+// deck manifest are untouched, and .history is recreated lazily on the next
+// write. Missing dir is not an error (RemoveAll handles it).
+func (s *Store) ClearHistory() error {
+	return os.RemoveAll(filepath.Join(s.root, historyDir))
+}
+
 // pruneHistory deletes the oldest .json files in dir, keeping keep newest.
 // Snapshot filenames are zero-padded versions so lexical sort == version sort.
 func pruneHistory(dir string, keep int) error {

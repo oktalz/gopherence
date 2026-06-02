@@ -895,6 +895,44 @@ const downloadPNGCurrent = () => {
   downloadExport('/api/export/png?range=' + n, 'btn-export', 'PNG', 'slide.png');
 };
 
+// clearAction POSTs an editor-gated "clear" endpoint, with the Clear button as
+// its busy/feedback indicator. Destructive, so callers confirm first.
+async function clearAction(endpoint, label) {
+  const btn = $('btn-clear');
+  const prev = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Clearing…'; }
+  let ok = false;
+  try {
+    const r = await af(endpoint, { method: 'POST' });
+    if (!r.ok) {
+      const msg = await r.text().catch(() => '');
+      alert(label + ' clear failed (' + r.status + ').\n\n' + (msg || 'See server logs.'));
+    } else {
+      ok = true;
+    }
+  } catch (e) {
+    alert(label + ' clear failed: ' + (e && e.message || e));
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = ok ? 'Cleared ✓' : prev;
+      if (ok) setTimeout(() => { btn.textContent = prev; }, 1200);
+    }
+  }
+}
+async function clearHistory() {
+  if (!(await uiConfirm('Clear history',
+    'Delete all retained version snapshots for this deck?\n\nThe on-disk undo/version history is lost. Your current slides and deck are not affected.',
+    'Clear'))) return;
+  await clearAction('/api/clear/history', 'History');
+}
+async function clearTerminalCache() {
+  if (!(await uiConfirm('Clear terminal cache',
+    'Delete saved terminal-run output for this deck?\n\nTerminals will show as "nothing has run yet" until run again.',
+    'Clear'))) return;
+  await clearAction('/api/clear/terminal-cache', 'Terminal cache');
+}
+
 const api = {
   file:        path     => fetch('/api/file?path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not found'); return r.text(); }),
   terminalFile: (slideId, terminalElId, path) => fetch('/api/code/terminal-file?slideId=' + encodeURIComponent(slideId) + '&terminalElId=' + encodeURIComponent(terminalElId) + '&path=' + encodeURIComponent(path)).then(r => { if (!r.ok) throw new Error('not ready'); return r.text(); }),
@@ -9754,6 +9792,19 @@ window.addEventListener('DOMContentLoaded', () => {
     };
   });
   document.addEventListener('click', () => exportMenu.classList.remove('open'));
+  // Clear dropdown: same toggle/route/close-on-outside-click pattern as Export.
+  const clearMenu = $('clear-menu');
+  $('btn-clear').onclick = e => { e.stopPropagation(); clearMenu.classList.toggle('open'); };
+  clearMenu.querySelectorAll('[data-clear]').forEach(b => {
+    b.onclick = () => {
+      clearMenu.classList.remove('open');
+      switch (b.dataset.clear) {
+        case 'history':  clearHistory(); break;
+        case 'terminal': clearTerminalCache(); break;
+      }
+    };
+  });
+  document.addEventListener('click', () => clearMenu.classList.remove('open'));
   // Restore theme preference.
   if (localStorage.getItem('slides.theme') === 'light') document.body.classList.add('light');
   $('deck-title').oninput = markDirty;

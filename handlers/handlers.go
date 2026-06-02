@@ -311,6 +311,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		localAddr:      opts.LocalAddr,
 	}
 	d.initPresence()
+	d.loadCachedRuns()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
@@ -380,6 +381,8 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("PUT /api/deck", d.auth(d.putDeck))
 	mux.HandleFunc("POST /api/deck/canvas", d.auth(d.rescaleCanvas))
 	mux.HandleFunc("POST /api/deck/temp-context/reset", d.auth(d.resetTempContext))
+	mux.HandleFunc("POST /api/clear/history", d.auth(d.clearHistory))
+	mux.HandleFunc("POST /api/clear/terminal-cache", d.auth(d.clearTerminalCache))
 	mux.HandleFunc("POST /api/slide", d.auth(d.createSlide))
 	mux.HandleFunc("PUT /api/slide", d.auth(d.putSlide))
 	mux.HandleFunc("DELETE /api/slide", d.auth(d.deleteSlide))
@@ -1295,6 +1298,7 @@ func (d *deps) deleteSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	d.forgetSlideRuns(id)
 	deck, err := d.st.ReadDeck()
 	if err != nil {
 		httpErr(w, err)
@@ -2129,6 +2133,33 @@ func (d *deps) resetTempContext(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resp)
 }
 
+// clearHistory deletes all retained version snapshots for the deck (.history).
+// Destructive and editor-gated. Current slides/deck are untouched.
+func (d *deps) clearHistory(w http.ResponseWriter, _ *http.Request) {
+	if err := d.st.ClearHistory(); err != nil {
+		httpErr(w, err)
+		return
+	}
+	log.Printf("slides: cleared version history")
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// clearTerminalCache forgets all saved terminal-run output — both the on-disk
+// cache and the in-memory copy — so terminals read as "nothing has run yet"
+// until run again. Destructive and editor-gated.
+func (d *deps) clearTerminalCache(w http.ResponseWriter, _ *http.Request) {
+	if err := d.st.ClearTerminalRuns(); err != nil {
+		httpErr(w, err)
+		return
+	}
+	d.runMu.Lock()
+	n := len(d.runs)
+	d.runs = map[string]TerminalRun{}
+	d.runMu.Unlock()
+	log.Printf("slides: cleared terminal cache (%d run(s))", n)
+	writeJSON(w, map[string]any{"ok": true, "cleared": n})
+}
+
 // validContextName allows only filename-safe characters so a context name
 // can be used directly as a subdirectory under the shared tmp root.
 func validContextName(s string) bool {
@@ -2635,7 +2666,56 @@ func (d *deps) persistRun(slideID, elID, context string, lines []TerminalLine, e
 	d.runMu.Lock()
 	d.runs[key] = run
 	d.runMu.Unlock()
+	// Persist so the output survives a server restart (best-effort — a failed
+	// write only costs the cached copy, the live run already streamed out).
+	if err := d.st.SaveTerminalRun(slideID, elID, run); err != nil {
+		log.Printf("terminal runs cache: save %s: %v", key, err)
+	}
 	d.broadcast(TerminalEvent{Kind: "run", SlideID: slideID, ElID: elID, Ts: run.Ts, Context: context})
+}
+
+// loadCachedRuns repopulates the in-memory run cache from <deck>/.cache on
+// startup, so terminal output that other tabs/users were seeing survives a
+// server restart. Re-keys each entry by the slide/element ids inside the
+// payload (authoritative over the filename). Called once during Register before
+// the server serves requests, so no lock is needed.
+func (d *deps) loadCachedRuns() {
+	blobs, err := d.st.LoadTerminalRuns()
+	if err != nil {
+		log.Printf("terminal runs cache: load: %v", err)
+		return
+	}
+	for _, b := range blobs {
+		var run TerminalRun
+		if err := json.Unmarshal(b, &run); err != nil {
+			log.Printf("terminal runs cache: skip bad entry: %v", err)
+			continue
+		}
+		if run.SlideID == "" || run.ElID == "" {
+			continue
+		}
+		d.runs[run.SlideID+":"+run.ElID] = run
+	}
+	if n := len(d.runs); n > 0 {
+		log.Printf("terminal runs cache: restored %d run(s)", n)
+	}
+}
+
+// forgetSlideRuns drops every cached terminal run belonging to a slide, in
+// memory and on disk. Called when the slide is deleted so its output doesn't
+// linger as an orphan after the slide is gone.
+func (d *deps) forgetSlideRuns(slideID string) {
+	prefix := slideID + ":"
+	d.runMu.Lock()
+	for k := range d.runs {
+		if strings.HasPrefix(k, prefix) {
+			delete(d.runs, k)
+		}
+	}
+	d.runMu.Unlock()
+	if err := d.st.DeleteTerminalRunsForSlide(slideID); err != nil {
+		log.Printf("terminal runs cache: purge slide %s: %v", slideID, err)
+	}
 }
 
 func (d *deps) broadcast(ev TerminalEvent) {
