@@ -1528,6 +1528,7 @@ function renderRail() {
     t.dataset.id = id;
     const hideTitle = hidden ? 'Show in viewer' : 'Hide from viewer';
     const hideIcon = hidden ? '👁' : '⦸';
+    const title = (state.slideTitles && state.slideTitles[id]) || '';
     t.innerHTML = `
       <div class="thumb-num">${i + 1}</div>
       <div class="thumb-actions">
@@ -1537,6 +1538,7 @@ function renderRail() {
       </div>
       ${hidden ? '<div class="thumb-hidden-badge" title="Hidden from viewer/print">hidden</div>' : ''}
       <div class="thumb-frame"></div>
+      <div class="thumb-label" title="${escAttr(title)}">${title ? escHTML(title) : ''}</div>
     `;
     const frame = t.querySelector('.thumb-frame');
     frame.innerHTML = state.thumbHTML[id] || '';
@@ -3367,10 +3369,17 @@ function snapResize(el, dir, nx, ny, nw, nh) {
   return { x: nx, y: ny, w: Math.max(10, nw), h: Math.max(10, nh), guides };
 }
 
-function snapPosition(el, nx, ny) {
+// opts (optional): { w, h } override the moving box size (used by action
+// ghosts whose future box differs from the element's base), and
+// includeSelfRect adds the element's own base box as an alignment target (so a
+// ghost's destination can snap to where the element starts). Element drags call
+// it with no opts and behave exactly as before.
+function snapPosition(el, nx, ny, opts) {
+  opts = opts || {};
   const sl = state.currentSlide;
   const sz = visibleSize(el);
-  const w = sz.w, h = sz.h;
+  const w = (typeof opts.w === 'number') ? opts.w : sz.w;
+  const h = (typeof opts.h === 'number') ? opts.h : sz.h;
 
   // Snap targets depend on the dragged element's frame: a slide-root element
   // snaps to canvas edges and other root elements; a container child snaps to
@@ -3394,12 +3403,15 @@ function snapPosition(el, nx, ny) {
   // Peer rectangles (local frame), used both for edge lines and spacing gaps.
   const rects = [];
   for (const o of peers) {
-    if (o.id === el.id) continue;
+    const isSelf = o.id === el.id;
+    if (isSelf && !opts.includeSelfRect) continue;
     if (o.transform && (o.transform.rotate || 0) !== 0) continue; // skip rotated for sanity
     const op = visiblePos(o), os = visibleSize(o);
     xLines.push(op.x, op.x + os.w / 2, op.x + os.w);
     yLines.push(op.y, op.y + os.h / 2, op.y + os.h);
-    rects.push({ left: op.x, top: op.y, right: op.x + os.w, bottom: op.y + os.h, w: os.w, h: os.h });
+    // Don't add the element to spacing-distribution rects (a box can't be
+    // evenly spaced against itself); only its edges/center are alignment targets.
+    if (!isSelf) rects.push({ left: op.x, top: op.y, right: op.x + os.w, bottom: op.y + os.h, w: os.w, h: os.h });
   }
 
   // Convert local-frame coords back to canvas-absolute for drawing.
@@ -4020,19 +4032,34 @@ function startGhostDrag(ev, el, actionIdx, action) {
     a.to.position = { x: vp.x, y: vp.y };
   }
   const ox = a.to.position.x, oy = a.to.position.y;
+  // The ghost's box size at this action point — snap edges/centers honor it.
+  const vs0 = visibleSize(el);
+  const gw = a.to.size?.w ?? vs0.w;
+  const gh = a.to.size?.h ?? vs0.h;
 
   function move(e) {
     const dx = (e.clientX - startX) / state.scale;
     const dy = (e.clientY - startY) / state.scale;
-    a.to.position.x = Math.round(ox + dx);
-    a.to.position.y = Math.round(oy + dy);
+    let nx = Math.round(ox + dx);
+    let ny = Math.round(oy + dy);
+    // Snap the destination to canvas/peer edges & centers — and to the
+    // element's own start box — exactly like a real element drag. Alt bypasses.
+    let guides = [];
+    if (!e.altKey) {
+      const sn = snapPosition(el, nx, ny, { w: gw, h: gh, includeSelfRect: true });
+      nx = sn.x; ny = sn.y; guides = sn.guides;
+    }
+    a.to.position.x = nx;
+    a.to.position.y = ny;
     markDirty();
     renderCanvas(true);
     renderInspector();
+    drawGuides(guides);
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
+    drawGuides([]);
     commitDirty();
   }
   document.addEventListener('mousemove', move);
@@ -4064,8 +4091,35 @@ function startGhostResize(ev, el, actionIdx, action, corner) {
     if (corner === 'tr') { nw = baseW + dx; nh = baseH - dy; ny = baseY + dy; }
     if (corner === 'bl') { nw = baseW - dx; nh = baseH + dy; nx = baseX + dx; }
     if (corner === 'tl') { nw = baseW - dx; nh = baseH - dy; nx = baseX + dx; ny = baseY + dy; }
+
+    // Aspect-ratio lock for the future-state box. Defaults to the target
+    // element's own lockRatio so a locked element stays locked while you set
+    // its end size; the per-action checkbox (a.lockRatio) overrides that, and
+    // holding Shift inverts the effective setting on the fly.
+    let lock = (a.lockRatio === true || a.lockRatio === false) ? a.lockRatio : !!el.lockRatio;
+    if (e.shiftKey) lock = !lock;
+    if (lock && baseW > 0 && baseH > 0) {
+      const ratio = baseW / baseH;
+      // Drive off the axis the pointer moved most, like the element resize.
+      if (Math.abs(dx / baseW) > Math.abs(dy / baseH)) nh = nw / ratio;
+      else nw = nh * ratio;
+      // Re-anchor the corner opposite the one being dragged so it stays put.
+      if (corner === 'br') { nx = baseX; ny = baseY; }
+      if (corner === 'tr') { nx = baseX; ny = baseY + baseH - nh; }
+      if (corner === 'bl') { ny = baseY; nx = baseX + baseW - nw; }
+      if (corner === 'tl') { nx = baseX + baseW - nw; ny = baseY + baseH - nh; }
+    }
     if (nw < 10) nw = 10;
     if (nh < 10) nh = 10;
+
+    // Snap moving edges to canvas/peer edges & centers (skipped while ratio is
+    // locked — a 1px snap on one axis would desync the other — and on Alt).
+    let guides = [];
+    if (!lock && !e.altKey) {
+      const sn = snapResize(el, corner, Math.round(nx), Math.round(ny), Math.round(nw), Math.round(nh));
+      nx = sn.x; ny = sn.y; nw = sn.w; nh = sn.h; guides = sn.guides;
+    }
+
     a.to.size = { w: Math.round(nw), h: Math.round(nh) };
     if (corner === 'tl' || corner === 'bl' || corner === 'tr') {
       a.to.position = { x: Math.round(nx), y: Math.round(ny) };
@@ -4073,10 +4127,12 @@ function startGhostResize(ev, el, actionIdx, action, corner) {
     markDirty();
     renderCanvas(true);
     renderInspector();
+    drawGuides(guides);
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
+    drawGuides([]);
     commitDirty();
   }
   document.addEventListener('mousemove', move);
@@ -4656,6 +4712,13 @@ function updateAlignBar() {
 
 function renderInspector() {
   updateAlignBar();
+  // The Actions panel's creation footer ("Add to: …") mirrors the canvas
+  // selection, so refresh it whenever the inspector re-renders (which happens
+  // on every selection change). Guarded by visibility to avoid needless work
+  // and so it doesn't fight with a closed panel. Runs before the early returns
+  // below so it fires for cell/container contexts too.
+  const _ap = $('actions-panel');
+  if (_ap && !_ap.hidden) renderActionsPanel();
   const ins = $('inspector');
   if (!state.currentSlide) {
     ins.innerHTML = '<div class="empty-msg">No slide selected.</div>';
@@ -5255,7 +5318,16 @@ function deckSettingsHTML(d) {
 }
 
 function wireSlideInspector(sl) {
-  $('i-title').oninput = () => { sl.title = $('i-title').value; markDirty(); };
+  $('i-title').oninput = () => {
+    sl.title = $('i-title').value;
+    // Keep the rail in sync live so renaming a slide is immediately visible
+    // under its thumbnail. Update just this thumb's label (cheap) rather than
+    // rebuilding the whole rail on every keystroke.
+    if (state.slideTitles) state.slideTitles[sl.id] = sl.title;
+    const label = document.querySelector('#rail-list .thumb[data-id="' + (window.CSS && CSS.escape ? CSS.escape(sl.id) : sl.id) + '"] .thumb-label');
+    if (label) { label.textContent = sl.title; label.title = sl.title; }
+    markDirty();
+  };
   wireColorPicker('i-bg', val => {
     sl.background = sl.background || {};
     sl.background.color = val;
@@ -5476,7 +5548,11 @@ function elementInspectorHTML(el) {
   // box Layout, lock-ratio, Transform, Align, and Padding sections don't apply.
   const line = isLine(el);
   return `
-    <h3>${cap(el.type)} element <span class="hdr-id" title="Element ID">${escHTML(el.id || '')}</span></h3>
+    <h3>${el.name ? escHTML(el.name) : cap(el.type) + ' element'} <span class="hdr-id" title="Element ID">${escHTML(el.id || '')}</span></h3>
+    <div class="row"><div style="flex:1">
+      <label>Name</label>
+      <input type="text" id="i-el-name" value="${escAttr(el.name || '')}" placeholder="${escAttr(cap(el.type) + ' element')}" title="Author-facing label; shown in action lists. Not an identifier.">
+    </div></div>
     <h3 style="margin-top:6px">Content</h3>
     ${contentEditorHTML(el)}
     ${line ? '' : `
@@ -5543,6 +5619,10 @@ function elementInspectorHTML(el) {
     <textarea id="i-css" rows="3" spellcheck="false"
       placeholder="border: 2px solid #f0f; box-shadow: 0 0 12px #000;"
       style="width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,monospace;font-size:12px;resize:vertical;">${escHTML(el.customCSS || '')}</textarea>
+    <h3 style="margin-top:12px">Animation</h3>
+    <button id="i-el-add-action" type="button"
+      style="width:100%;padding:6px;border-radius:3px;cursor:pointer"
+      title="Open the Actions panel to animate this element">✦ Add animation action…</button>
     <h3 style="margin-top:12px">Click action</h3>
     ${clickActionEditorHTML(el)}
     <h3 style="margin-top:12px">Order</h3>
@@ -5613,6 +5693,8 @@ function actionTypeKey(a) {
 // author can pick the right one without memorising IDs.
 function targetSummary(el) {
   if (!el) return '';
+  // An author-given name wins — it's the whole point of naming an element.
+  if (el.name && el.name.trim()) return el.name.trim();
   const t = el.type || '';
   const c = el.content || {};
   let snippet = '';
@@ -5691,10 +5773,35 @@ function slideActionsHTML(sl) {
       : slideActionRowSummaryHTML(sl, a, i);
   }).join('');
 
-  const optsHTML = ACTION_TYPE_OPTIONS.map(o =>
-    `<option value="${o.value}">${o.label}</option>`).join('');
-  const targetOptsHTML = targets.map(e =>
-    `<option value="${escAttr(e.id)}">${escHTML(targetSummary(e))}</option>`).join('');
+  // Creation is driven by the canvas selection: whatever element(s) you've
+  // selected are the target, so there's no dropdown to hunt through. The
+  // fallback <select> only appears when nothing is selected (e.g. to target a
+  // container child that isn't directly clickable on the canvas).
+  const selIDs = state.selectedIDs ? Array.from(state.selectedIDs) : [];
+  const selTargets = selIDs.map(id => targets.find(e => e.id === id)).filter(Boolean);
+  let selLabel, selLabelColor;
+  if (selTargets.length === 1) {
+    selLabel = targetSummary(selTargets[0]); selLabelColor = '#cfd8e3';
+  } else if (selTargets.length > 1) {
+    selLabel = `${selTargets.length} elements selected`; selLabelColor = '#cfd8e3';
+  } else if (targets.length) {
+    selLabel = 'pick a target below'; selLabelColor = '#888';
+  } else {
+    selLabel = '(no elements on this slide)'; selLabelColor = '#888';
+  }
+  const fallbackSelHTML = selTargets.length ? '' : `
+    <select id="i-act-add-target" style="width:100%;margin-bottom:6px">
+      ${targets.map(e => `<option value="${escAttr(e.id)}">${escHTML(targetSummary(e))}</option>`).join('') || '<option value="">(no elements)</option>'}
+    </select>`;
+  // One-click type grid: clicking a type creates the action(s) for the current
+  // target(s) immediately — no separate "Add" step. Replaces the old
+  // Target + Type dropdowns + Add button.
+  const disabledAttr = (selTargets.length === 0 && targets.length === 0) ? 'disabled' : '';
+  const typeGridHTML = ACTION_TYPE_OPTIONS.map(o =>
+    `<button type="button" class="act-new-type" data-act-new-type="${o.value}" ${disabledAttr}
+       style="font-size:11px;padding:5px 4px;border:1px solid #3a3a3a;border-radius:4px;
+              background:#2a2a2a;color:#ddd;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
+       title="Add &quot;${escAttr(o.label)}&quot; to the selected target">${escHTML(o.label)}</button>`).join('');
   // Focus-mode prev/next nav: only useful when there are at least 2 actions.
   const navHTML = (focusOne && actions.length > 1) ? `
     <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
@@ -5711,17 +5818,13 @@ function slideActionsHTML(sl) {
     </div>
     <div id="i-actions-list">${rowsHTML || '<div class="empty-msg" style="margin:6px 0">No actions yet.</div>'}</div>
     ${navHTML}
-    <div class="row" style="margin-top:8px"><div style="flex:1;display:flex;gap:6px;align-items:flex-end">
-      <div style="flex:1">
-        <label style="font-size:11px;color:#888">Target</label>
-        <select id="i-act-add-target" style="width:100%">${targetOptsHTML || '<option value="">(no elements)</option>'}</select>
+    <div style="margin-top:8px;padding-top:8px;border-top:1px solid #333">
+      <div style="font-size:11px;color:#888;margin-bottom:5px">
+        Add to: <span style="color:${selLabelColor}">${escHTML(selLabel)}</span>
       </div>
-      <div style="flex:1">
-        <label style="font-size:11px;color:#888">Type</label>
-        <select id="i-act-add-type" style="width:100%">${optsHTML}</select>
-      </div>
-      <button id="i-act-add" type="button" style="flex:0 0 auto">+ Add</button>
-    </div></div>
+      ${fallbackSelHTML}
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px">${typeGridHTML}</div>
+    </div>
     <div style="margin-top:6px"><button id="i-act-preview" type="button" style="width:100%;padding:6px;border-radius:3px;cursor:pointer">▶ Preview sequence</button></div>
   `;
 }
@@ -5804,13 +5907,21 @@ function slideActionRowHTML(sl, a, i, targets) {
           <div><label>Y</label><input type="number" data-act-py value="${a.to?.position?.y ?? baseP.y}"></div>
         </div>`;
       break;
-    case 'resize':
+    case 'resize': {
+      // Lock-ratio defaults to the target element's own setting; an explicit
+      // a.lockRatio (true/false) overrides it. Drives the ghost resize handles.
+      const ratioOn = (a.lockRatio === true || a.lockRatio === false)
+        ? a.lockRatio : !!(targetEl && targetEl.lockRatio);
       body = `
         <div class="grid-2" style="margin-top:4px">
           <div><label>W</label><input type="number" data-act-sw value="${a.to?.size?.w ?? baseS.w}"></div>
           <div><label>H</label><input type="number" data-act-sh value="${a.to?.size?.h ?? baseS.h}"></div>
-        </div>`;
+        </div>
+        <div class="row" style="margin-top:4px"><div style="flex:1">
+          <label><input type="checkbox" data-act-lockratio ${ratioOn ? 'checked' : ''}> Lock w/h ratio</label>
+        </div></div>`;
       break;
+    }
     case 'rotate': {
       const dir = a.direction || 'shortest';
       body = `
@@ -6656,14 +6767,20 @@ function defaultSlideActionFor(sl, target, typeKey) {
       return { ...base, type: 'wait', duration: 1000 };
     case 'move': {
       const vp = el ? visiblePos(el) : { x: 0, y: 0 };
-      return { ...base, to: { position: { x: vp.x, y: vp.y } } };
+      // Offset the default destination so the ghost lands clear of the element
+      // and is immediately grabbable (drag-to-set). A zero-delta default would
+      // hide the ghost under the element, forcing the author to type numbers.
+      return { ...base, to: { position: { x: Math.max(0, vp.x + 160), y: Math.max(0, vp.y + 120) } } };
     }
     case 'resize': {
       const vs = el ? visibleSize(el) : { w: 0, h: 0 };
-      return { ...base, to: { size: { w: vs.w, h: vs.h } } };
+      // Default to a visibly larger box so the resize handles are reachable.
+      return { ...base, to: { size: { w: Math.round((vs.w || 100) * 1.3), h: Math.round((vs.h || 100) * 1.3) } } };
     }
     case 'rotate':
-      return { ...base, to: { transform: { rotate: el ? (el.transform?.rotate || 0) : 0 } } };
+      // Default to a +30° turn so the ghost is visibly rotated and the rotate
+      // handle is offset from the element's own.
+      return { ...base, to: { transform: { rotate: (el ? (el.transform?.rotate || 0) : 0) + 30 } } };
     case 'opacity':
       return { ...base, to: { opacity: 1 } };
     case 'color':
@@ -6725,17 +6842,34 @@ function wireActionsPanelChrome() {
   // hence the typeof check rather than a plain truthy test.
   if (typeof saved.focusOne === 'boolean') state.actionsFocusOne = saved.focusOne;
   if (typeof saved.focusIdx === 'number') state.actionsFocusIdx = saved.focusIdx;
-  const w = clampInt(saved.w, 280, Math.max(280, window.innerWidth - 40), 380);
-  const h = clampInt(saved.h, 200, Math.max(200, window.innerHeight - 40), 480);
-  // Default position: top-right with a 16px gap, mirroring the CSS default.
-  const defX = Math.max(16, window.innerWidth - w - 16);
-  const defY = 80;
-  const x = clampInt(saved.x, 0, Math.max(0, window.innerWidth - 60), defX);
-  const y = clampInt(saved.y, 0, Math.max(0, window.innerHeight - 60), defY);
+  let w, h, x, y;
+  if (Number.isFinite(parseInt(saved.w, 10)) && Number.isFinite(parseInt(saved.h, 10))) {
+    // Remembered geometry: restore it, clamped into the current viewport so a
+    // panel saved on a wider screen doesn't open off-screen. The low floor
+    // (vs. the manual-resize floor of 280) preserves a saved rail-width dock.
+    w = clampInt(saved.w, 120, Math.max(120, window.innerWidth - 40), 380);
+    h = clampInt(saved.h, 120, Math.max(120, window.innerHeight), 480);
+    const defX = Math.max(16, window.innerWidth - w - 16);
+    x = clampInt(saved.x, 0, Math.max(0, window.innerWidth - 60), defX);
+    y = clampInt(saved.y, 0, Math.max(0, window.innerHeight - 60), 80);
+  } else {
+    // No remembered size: dock down the full left edge — full window height and
+    // the thumbnail rail's width, sitting over the rail. The author can drag or
+    // resize from there and that geometry is then remembered.
+    const app = document.querySelector('.app');
+    const railW = parseInt(getComputedStyle(app || document.documentElement).getPropertyValue('--rail-w'), 10) || 264;
+    w = railW;
+    h = window.innerHeight;
+    x = 0;
+    y = 0;
+  }
   Object.assign(panel.style, {
     left:  x + 'px', top: y + 'px',
     right: 'auto',   bottom: 'auto',
     width: w + 'px', height: h + 'px',
+    // Override the CSS min-* (280×200) so the dock can be exactly the rail
+    // width and full viewport height; the resize handler keeps its own floor.
+    minWidth: '0', minHeight: '0',
   });
   if (saved.open) panel.hidden = false;
 
@@ -7312,8 +7446,7 @@ function initDeckPanel() {
 
 function wireSlideActionsInspector(sl) {
   const list = $('i-actions-list');
-  const addBtn = $('i-act-add');
-  if (!list || !addBtn) return;
+  if (!list) return;
 
   // The list lives in the floating panel; renderInspector() only refreshes
   // the panel when the slide branch runs. Always re-render the panel
@@ -7445,6 +7578,14 @@ function wireSlideActionsInspector(sl) {
       acts[i].to.size.h = parseInt(sh.value, 10) || 0;
       markDirty(); renderCanvas();
     };
+    const lockr = get('[data-act-lockratio]');
+    if (lockr) lockr.onchange = () => {
+      // Store the explicit choice so it overrides the element's lockRatio and
+      // persists across reloads (model.SlideAction.LockRatio). renderCanvas so
+      // the ghost handles pick up the new constraint immediately.
+      acts[i].lockRatio = lockr.checked;
+      markDirty(); renderCanvas();
+    };
     const rot = get('[data-act-rot]');
     if (rot) rot.oninput = () => {
       acts[i].to = acts[i].to || {}; acts[i].to.transform = acts[i].to.transform || {};
@@ -7486,17 +7627,29 @@ function wireSlideActionsInspector(sl) {
     });
   });
 
-  addBtn.onclick = () => {
-    const typeKey = $('i-act-add-type').value;
-    const targetID = $('i-act-add-target') ? $('i-act-add-target').value : '';
-    const acts = ensureSlideActionsArray(sl);
-    const target = targetableElements(sl).find(e => e.id === targetID) || null;
-    acts.push(defaultSlideActionFor(sl, target, typeKey));
-    // In focus mode, jump to the newly-added row so the author can edit it
-    // without first scrolling/clicking to expand it.
-    state.actionsFocusIdx = acts.length - 1;
-    markDirty(); refresh();
-  };
+  // Type grid: clicking a type creates the action(s) in one click. Targets are
+  // the canvas selection (one action per selected element, in selection order);
+  // when nothing is selected we fall back to the #i-act-add-target dropdown.
+  list.parentElement.querySelectorAll('[data-act-new-type]').forEach(btn => {
+    btn.onclick = () => {
+      const typeKey = btn.dataset.actNewType;
+      const all = targetableElements(sl);
+      const selIDs = state.selectedIDs ? Array.from(state.selectedIDs) : [];
+      let targetEls = selIDs.map(id => all.find(e => e.id === id)).filter(Boolean);
+      if (!targetEls.length) {
+        const sel = $('i-act-add-target');
+        const t = sel ? all.find(e => e.id === sel.value) : null;
+        if (t) targetEls = [t];
+      }
+      if (!targetEls.length) return;
+      const acts = ensureSlideActionsArray(sl);
+      for (const t of targetEls) acts.push(defaultSlideActionFor(sl, t, typeKey));
+      // In focus mode, jump to the last newly-added row so the author can edit
+      // it (or drag its ghost) without first hunting for it.
+      state.actionsFocusIdx = acts.length - 1;
+      markDirty(); refresh();
+    };
+  });
 
   if ($('i-act-preview')) {
     $('i-act-preview').onclick = () => playSlideSequence();
@@ -7826,6 +7979,18 @@ function syncInspectorGeom(el) {
 }
 
 function wireElementInspector(el) {
+  // Name is a display label. Update it live in the action lists (and the
+  // element's canvas tooltip) but DON'T renderInspector — that rebuilds the
+  // inspector DOM and would yank focus out of the field mid-typing.
+  const nameInput = $('i-el-name');
+  if (nameInput) nameInput.oninput = () => {
+    const v = nameInput.value.trim();
+    if (v) el.name = v; else delete el.name;
+    const node = document.querySelector('#canvas-scaler .el[data-id="' + (window.CSS && CSS.escape ? CSS.escape(el.id) : el.id) + '"]');
+    if (node) node.title = el.name || '';
+    markDirty();
+    renderActionsPanel();
+  };
   const num = (id, set) => { const n = $(id); if (n) n.oninput = () => { set(parseFloat(n.value) || 0); markDirty(); renderCanvas(); }; };
   // X/Y/W/H edit the element's *base* position/size. Init actions are
   // edited from the Init actions section below — the canvas reflects
@@ -7961,6 +8126,20 @@ function wireElementInspector(el) {
     };
     if (targetSel) targetSel.onchange = writeClickAction;
   }
+
+  // Open the floating Actions panel from the inspector. Creation there is
+  // selection-driven, so with this element selected the type grid already
+  // targets it — one more click on a type adds the action.
+  const elAddAction = $('i-el-add-action');
+  if (elAddAction) elAddAction.onclick = () => {
+    const panel = $('actions-panel');
+    if (panel && panel.hidden) {
+      panel.hidden = false;
+      saveActionsPanelState({ ...(loadActionsPanelState() || {}), open: true });
+    }
+    renderActionsPanel();
+    if (panel) panel.scrollIntoView({ block: 'nearest' });
+  };
 
   $('i-front').onclick = () => changeOrder('front');
   $('i-fwd').onclick = () => changeOrder('fwd');

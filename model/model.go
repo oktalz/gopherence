@@ -258,7 +258,12 @@ type Background struct {
 }
 
 type Element struct {
-	ID           string          `json:"id"`
+	ID string `json:"id"`
+	// Name is an optional author-facing label shown in the inspector, action
+	// target lists, etc. so an element is easy to recognise. It is NOT an
+	// identifier: references (action targets, group ids, click-action gotos)
+	// all key off ID, so renaming never has to cascade.
+	Name         string          `json:"name,omitempty"`
 	Type         string          `json:"type"`
 	Position     Position        `json:"position"`
 	Size         Size            `json:"size"`

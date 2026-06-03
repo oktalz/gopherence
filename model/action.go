@@ -55,6 +55,14 @@ type SlideAction struct {
 	// (b) Property delta. Animate to these absolute values. Fields left nil
 	// or empty are not animated and keep their post-previous-action value.
 	To *ActionTo `json:"to,omitempty"`
+
+	// LockRatio is editor-only metadata for resize actions: when set it forces
+	// the ghost (future-state) resize handles to preserve aspect ratio. nil
+	// means "inherit the target element's lockRatio". The runtime and renderer
+	// ignore it; it only shapes the editor's drag behavior. Pointer so an
+	// explicit false (author un-locked a ratio-locked element's resize) is
+	// distinct from "unset / inherit".
+	LockRatio *bool `json:"lockRatio,omitempty"`
 }
 
 type ActionTo struct {
