@@ -4,86 +4,32 @@
 <meta charset="utf-8">
 <title>slides</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<!-- The Prism code theme is swapped per-deck at runtime (#prism-theme-link),
+     so it stays a standalone <link> rather than going into the CSS bundle. -->
+<link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
+<!-- Tags between the BUNDLE markers are concatenated and served as a single
+     /static/app.css and /static/app.js on the live server (see ui/ui.go), so
+     a deck loads two requests here instead of ~17. The individual tags remain
+     the source of truth: the offline HTML export keeps loading them one by one.
+     Heavy renderers (mermaid ~3MB, KaTeX, Chart, QR) are intentionally NOT in
+     the bundle — they are lazy-loaded per slide via the ensure*() helpers
+     below, so a deck pays nothing for features it doesn't use. -->
+<!--BUNDLE:CSS-START-->
 <link rel="stylesheet" href="/static/viewer.css">
 <link rel="stylesheet" href="/static/animations.css">
-<link id="prism-theme-link" rel="stylesheet" href="/static/prism/prism.min.css">
 <link rel="stylesheet" href="/static/prism/slides-overrides.css">
+<!--BUNDLE:CSS-END-->
+<!--BUNDLE:JS-START-->
 <script src="/static/prism/prism-core.min.js"></script>
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
 <script src="/static/prism/scoped-loader.js"></script>
-<script src="/static/mermaid/mermaid.min.js"></script>
-<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
-<link rel="stylesheet" href="/static/katex/katex.min.css">
-<script src="/static/katex/katex.min.js"></script>
-<script src="/static/katex/macros.js"></script>
-<script src="/static/qrcode/qrcode.min.js"></script>
-<script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
-<script>
-  // Viewer-auth shim: when the deck has viewer-auth enabled, attach the
-  // session token to every same-origin /api/ fetch and redirect to /login
-  // on 401. With viewer-auth off this is a no-op pass-through, so the
-  // pre-feature behavior (anonymous viewer) is preserved.
-  //
-  // Why monkey-patch fetch instead of editing every call site: viewer.html
-  // has dozens of plain fetch() calls scattered across slide/asset/event
-  // flows. Wrapping at the window.fetch boundary attaches auth uniformly
-  // and survives any future call sites without remembering to swap them.
-  //
-  // Why not SlidesAuth.authedFetch directly: that path pops the editor
-  // passcode modal on 401, which is wrong for an audience viewer — a 401
-  // here means "the deck operator wants you to log in" and a full page
-  // bounce to /login is the right UX, not an inline modal.
-  (function () {
-    const orig = window.fetch.bind(window);
-    window.fetch = function (input, init) {
-      init = init || {};
-      const url = (typeof input === 'string') ? input
-                : (input && input.url) ? input.url : '';
-      const sameOrigin = url.startsWith('/') || url.startsWith(location.origin);
-      if (!sameOrigin || url.indexOf('/api/') === -1) return orig(input, init);
-      const baseHeaders = init.headers || (typeof input !== 'string' ? input.headers : undefined);
-      const headers = new Headers(baseHeaders || {});
-      const tok = sessionStorage.getItem('slides:authToken');
-      if (tok && !headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + tok);
-      const method = (init.method
-                   || (typeof input !== 'string' ? input.method : 'GET')
-                   || 'GET').toUpperCase();
-      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-        const csrf = sessionStorage.getItem('slides:authCsrf');
-        if (csrf && !headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', csrf);
-      }
-      init = { ...init, headers, credentials: init.credentials || 'omit' };
-      return orig(input, init).then(resp => {
-        // 401 handling has two cases we must keep separate:
-        //
-        //   - Essential endpoints (e.g. /api/deck, /api/slide*): the viewer
-        //     can't function without these. A 401 here means the page is
-        //     stuck and we should redirect to /login.
-        //   - Optional endpoints (/api/presence/*): these can fail silently
-        //     when the visitor is anonymous on a viewer-auth-off deck.
-        //     Redirecting on those would create a /login ↔ /view bounce
-        //     loop, because /login sees viewer-auth=off and bounces back.
-        //
-        // Path-based classification keeps the rule local to the client.
-        // The server already enforces the actual policy; this is just a
-        // UX choice about which failures should kick the user back to
-        // the login page versus stay quiet.
-        if (resp.status === 401 && url.indexOf('/api/presence/') === -1) {
-          sessionStorage.removeItem('slides:authToken');
-          sessionStorage.removeItem('slides:authCsrf');
-          location.href = '/login?next=' + encodeURIComponent(
-            location.pathname + location.search + location.hash);
-        }
-        return resp;
-      });
-    };
-  })();
-</script>
+<script src="/static/viewer-boot.js"></script>
 <script src="/static/shared-sse.js"></script>
 <script src="/static/action-runtime.js"></script>
 <script src="/static/keybindings.js"></script>
+<!--BUNDLE:JS-END-->
 <style>
   .slide-num {
     position: fixed;
@@ -1185,6 +1131,52 @@ function findCodeByID(id) {
   };
 }
 
+// --- Lazy library loader -------------------------------------------------
+// Heavy renderers are fetched only when a slide actually contains the matching
+// element, so the common deck never pays for mermaid (~3MB), KaTeX, Chart, or
+// QR. Each loader memoises its promise, so a library is fetched at most once
+// per session no matter how many slides use it. URLs are written as absolute
+// /static/ literals so the offline export's relative-path rewrite catches them.
+const _libCache = new Map();
+function loadScript(src) {
+  let p = _libCache.get(src);
+  if (p) return p;
+  p = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error('failed to load ' + src));
+    document.head.appendChild(s);
+  });
+  _libCache.set(src, p);
+  return p;
+}
+function loadCSS(href) {
+  let p = _libCache.get(href);
+  if (p) return p;
+  p = new Promise(resolve => {
+    const l = document.createElement('link');
+    l.rel = 'stylesheet';
+    l.href = href;
+    // A missing/failed stylesheet shouldn't block the library's JS from wiring.
+    l.onload = () => resolve();
+    l.onerror = () => resolve();
+    document.head.appendChild(l);
+  });
+  _libCache.set(href, p);
+  return p;
+}
+function ensureMermaid() { return loadScript('/static/mermaid/mermaid.min.js'); }
+function ensureKatex() {
+  return Promise.all([
+    loadCSS('/static/katex/katex.min.css'),
+    loadScript('/static/katex/katex.min.js'),
+    loadScript('/static/katex/macros.js'),
+  ]);
+}
+function ensureChart() { return loadScript('/static/chart.js'); }
+function ensureQRCode() { return loadScript('/static/qrcode/qrcode.min.js'); }
+
 let mermaidViewerSeq = 0;
 function wireMermaids(root) {
   if (!window.mermaid) return;
@@ -1664,9 +1656,38 @@ function prefetchNeighbors() {
   }
 }
 
+// showCurrent is the public entry point. It serialises rendering: only one
+// renderCurrent() may run at a time. A navigation that arrives mid-render is
+// recorded as the latest pending target and flushed once the active render
+// finishes — so rapid slide changes never run two renders concurrently (which
+// corrupted the active/inactive scaler swap and left the slide blank), yet no
+// keypress is dropped: we always settle on the most recent target.
+let rendering = false;
+let pendingRender = null;
+async function showCurrent(opts = {}) {
+  if (slideIDs.length === 0) return;
+  if (rendering) { pendingRender = opts; return; }
+  rendering = true;
+  try {
+    await renderCurrent(opts);
+  } finally {
+    rendering = false;
+  }
+  // Catch up to the latest target if navigation happened while we rendered.
+  // Skip the animation on catch-up so continuous navigation (held arrow key,
+  // wheel/scroll burst) snaps to the latest slide instead of replaying a full
+  // transition per slide — the leading press already animated.
+  if (pendingRender) {
+    const next = pendingRender;
+    pendingRender = null;
+    next.instant = true;
+    return showCurrent(next);
+  }
+}
+
 // opts.instant   — skip transition animation (first load, remote deck reload)
 // opts.targetStep — reveal steps up to this index after the slide loads (remote sync)
-async function showCurrent(opts = {}) {
+async function renderCurrent(opts = {}) {
   if (slideIDs.length === 0) return;
   // Snapshot positions on the outgoing slide before it's replaced.
   captureMediaPositions(activeScaler);
@@ -1717,15 +1738,30 @@ async function showCurrent(opts = {}) {
   wireEditableCodes(inactiveScaler);
   wireScrollToEnd(inactiveScaler);
   wireTerminals(inactiveScaler);
-  wireMermaids(inactiveScaler);
-  wireMaths(inactiveScaler);
-  wireQRCodes(inactiveScaler);
+  // Heavy renderers are loaded on demand: only fetch the library when this
+  // slide contains the matching element, then wire it once the lib lands. The
+  // slide is already in the DOM, so these resolve progressively without
+  // blocking the transition. Failures are swallowed — a missing lib leaves the
+  // placeholder rather than breaking navigation.
+  if (inactiveScaler.querySelector('.el-mermaid')) {
+    ensureMermaid().then(() => wireMermaids(inactiveScaler)).catch(() => {});
+  }
+  if (inactiveScaler.querySelector('.el-math, .el-math-inline')) {
+    ensureKatex().then(() => wireMaths(inactiveScaler)).catch(() => {});
+  }
+  if (inactiveScaler.querySelector('.el-qrcode')) {
+    ensureQRCode().then(() => wireQRCodes(inactiveScaler)).catch(() => {});
+  }
+  if (inactiveScaler.querySelector('.el-chart')) {
+    ensureChart().then(() => {
+      if (window.Slides && window.Slides.chart) {
+        window.Slides.chart.renderChartsIn(inactiveScaler, deck && deck.theme);
+      }
+    }).catch(() => {});
+  }
   wireAudioWidgets(inactiveScaler);
   wireTTSWidgets(inactiveScaler);
   wireClickActions(inactiveScaler);
-  if (window.Slides && window.Slides.chart) {
-    window.Slides.chart.renderChartsIn(inactiveScaler, deck && deck.theme);
-  }
 
   // Reapply current scale/position to both scalers.
   inactiveScaler.style.transform = scalerTransform;
@@ -1808,7 +1844,16 @@ async function showCurrent(opts = {}) {
 
 function go(delta) {
   if (slideIDs.length === 0) return;
-  if (transitioning) return;
+  // A slide render is in flight. Its runtime belongs to the outgoing slide, so
+  // skip per-slide step handling and just retarget the neighbour; showCurrent
+  // flushes to the latest cur when the active render finishes.
+  if (rendering) {
+    const next = clamp(cur + (delta > 0 ? 1 : -1), 0, slideIDs.length - 1);
+    if (next === cur) return;
+    cur = next;
+    showCurrent(delta > 0 ? {} : { targetStep: 'all' });
+    return;
+  }
   const stepCount = runtime ? runtime.stepCount : 0;
   const stepIdx   = runtime ? runtime.stepIndex : 0;
 
@@ -1845,15 +1890,18 @@ function go(delta) {
 document.getElementById('prev').onclick = () => go(-1);
 document.getElementById('next').onclick = () => go(1);
 
-// One slide per wheel "gesture": fire on the first non-trivial event, then
-// lock out further navigation until the wheel goes quiet for ~120ms. This
-// matches discrete mouse-wheel notches naturally; for trackpads and smooth
-// wheels that emit a long burst of small events, the lockout extends as long
-// as the user keeps scrolling, so a single swipe still moves exactly one
-// slide rather than racing through the deck.
+// Wheel navigation distinguishes two input kinds:
+//   • Physical mouse wheels emit discrete "notch" events — line/page delta mode
+//     or a single large pixel delta. Each notch is a distinct intent, so we
+//     navigate on every one. Spinning the wheel fast scrolls slides fast.
+//   • Trackpads (and smooth/precision wheels) emit a long burst of small pixel
+//     deltas for one physical swipe. Those are gated to one slide per gesture
+//     via a quiet-period lockout that extends as long as the user keeps
+//     scrolling, so a single swipe moves exactly one slide.
 let wheelLockUntil = 0;
 const WHEEL_GESTURE_QUIET_MS = 120;
-const WHEEL_MIN_DELTA = 4; // ignore sub-pixel jitter from precision trackpads
+const WHEEL_MIN_DELTA = 4;   // ignore sub-pixel jitter from precision trackpads
+const WHEEL_NOTCH_DELTA = 50; // a pixel delta this large is a real wheel notch
 window.addEventListener('wheel', e => {
   let t = e.target;
   while (t && t !== document.body) {
@@ -1870,17 +1918,23 @@ window.addEventListener('wheel', e => {
 
   if (Math.abs(e.deltaY) < WHEEL_MIN_DELTA) return;
 
-  const now = Date.now();
-  // Push the lockout out on every event so a single trackpad swipe (which
-  // emits many events back-to-back) only triggers once: we navigate on the
-  // first event and refuse the rest until the wheel goes quiet.
-  if (now < wheelLockUntil) {
+  // deltaMode != 0 → line/page (classic mouse wheel); large pixel delta → a
+  // discrete notch from a mouse wheel under pixel-mode browsers (e.g. Chrome).
+  const discrete = e.deltaMode !== 0 || Math.abs(e.deltaY) >= WHEEL_NOTCH_DELTA;
+
+  if (!discrete) {
+    const now = Date.now();
+    // Push the lockout out on every event so a single trackpad swipe (which
+    // emits many events back-to-back) only triggers once: we navigate on the
+    // first event and refuse the rest until the wheel goes quiet.
+    if (now < wheelLockUntil) {
+      wheelLockUntil = now + WHEEL_GESTURE_QUIET_MS;
+      return;
+    }
     wheelLockUntil = now + WHEEL_GESTURE_QUIET_MS;
-    return;
   }
 
   if (e.deltaY > 0) go(1); else go(-1);
-  wheelLockUntil = now + WHEEL_GESTURE_QUIET_MS;
 });
 
 // ─── Touch / swipe navigation ─────────────────────────────────────────────

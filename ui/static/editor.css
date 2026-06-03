@@ -511,6 +511,44 @@ html, body {
   display: inline-block;
 }
 
+/* Toolbar dropdowns (Export, Clear) — reuse the add-menu list styling but anchor
+ * to the right so they don't run off the edge of the top toolbar. */
+.export-menu,
+.clear-menu {
+  position: relative;
+  display: inline-block;
+}
+.export-menu-list,
+.clear-menu-list {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  display: none;
+  flex-direction: column;
+  min-width: 200px;
+  z-index: 1000;
+  margin-top: 2px;
+}
+.export-menu.open .export-menu-list,
+.clear-menu.open .clear-menu-list { display: flex; }
+.export-menu-list button,
+.clear-menu-list button {
+  background: transparent;
+  border: 0;
+  color: var(--fg);
+  padding: 8px 12px;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.export-menu-list button:hover,
+.clear-menu-list button:hover { background: var(--bg-button-hover); }
+
 .add-menu-list {
   position: absolute;
   top: 100%;

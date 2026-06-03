@@ -330,6 +330,10 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /editor", d.pageGate(d.serveEditor))
 
 	mux.HandleFunc("GET /assets/", d.serveAsset)
+	// Bundled CSS/JS (concatenated from the viewer's per-file tags). These exact
+	// patterns win over the /static/ catch-all in Go's ServeMux.
+	mux.HandleFunc("GET /static/app.css", ui.ServeAppCSS)
+	mux.HandleFunc("GET /static/app.js", ui.ServeAppJS)
 	mux.HandleFunc("GET /static/", ui.ServeStatic)
 	mux.HandleFunc("GET /favicon.ico", d.serveFavicon)
 	mux.HandleFunc("GET /favicon.svg", d.serveFavicon)
@@ -879,7 +883,10 @@ func (d *deps) serveEditor(w http.ResponseWriter, _ *http.Request) {
 
 func (d *deps) serveViewer(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(ui.Viewer)
+	// The shell embeds the content-hashed bundle URLs, so it must not be cached
+	// stale across deploys — otherwise a tab could keep pointing at an old hash.
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(ui.ViewerHTML())
 }
 
 func (d *deps) servePresenter(w http.ResponseWriter, _ *http.Request) {
