@@ -4,6 +4,7 @@ const state = {
   slideIDs: [],
   slideTitles: {},
   slideHidden: {},      // id -> true when slide is hidden from viewer/print
+  slideTemplates: {},   // id -> true when slide is marked "template for new"
   thumbHTML: {},        // id -> server-rendered html (for thumbs)
   currentID: null,
   currentSlide: null,
@@ -872,6 +873,148 @@ async function downloadExport(endpoint, btnId, label, fallbackName) {
   }
 }
 
+// toast shows a brief, non-blocking confirmation at the bottom of the screen
+// (used for actions with no other visible result, e.g. "copied to clipboard").
+let toastTimer = null;
+function toast(msg) {
+  let el = document.getElementById('editor-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'editor-toast';
+    el.className = 'editor-toast';
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  // Force reflow so re-triggering restarts the fade-in transition.
+  void el.offsetWidth;
+  el.classList.add('show');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.classList.remove('show'); }, 1600);
+}
+
+// triggerDownload streams a client-built string to the browser as a file.
+function triggerDownload(filename, text, mime) {
+  const blob = new Blob([text], { type: mime || 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function slugForFile(s) {
+  return (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'slide';
+}
+
+// slideForExport resolves a slide by id (the live current slide when it matches,
+// otherwise fetched), stripped to a portable copy (no deck-specific version).
+// Asset references are paths — exporting a slide doesn't carry its images/audio;
+// those must be copied separately when moving between decks.
+async function slideForExport(id) {
+  let sl = (state.currentSlide && state.currentSlide.id === id) ? state.currentSlide : await api.slide(id);
+  const clean = JSON.parse(JSON.stringify(sl));
+  delete clean.version;
+  return clean;
+}
+
+// exportSlideJSONById downloads any slide by id as a portable .slide.json file.
+async function exportSlideJSONById(id) {
+  try {
+    const clean = await slideForExport(id);
+    const name = slugForFile(clean.title || clean.id) + '.slide.json';
+    triggerDownload(name, JSON.stringify(clean, null, 2), 'application/json');
+  } catch (e) { alert('Could not read slide: ' + (e && e.message || e)); }
+}
+
+// exportSlideJSONClipboard copies a slide's portable JSON to the clipboard so it
+// can be pasted into another deck (or anywhere) without a file round-trip.
+async function exportSlideJSONClipboard(id) {
+  let text;
+  try { text = JSON.stringify(await slideForExport(id), null, 2); }
+  catch (e) { alert('Could not read slide: ' + (e && e.message || e)); return; }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Slide JSON copied to clipboard');
+  } catch (e) { alert('Could not copy to clipboard: ' + (e && e.message || e)); }
+}
+
+// visibleIndexOf returns the 1-based position of a slide among the *visible*
+// (non-hidden) slides — the numbering the server's /print and export range use.
+// Returns 0 when the id is unknown or the slide is hidden (no exportable page).
+function visibleIndexOf(id) {
+  let n = 0;
+  for (const sid of state.slideIDs) {
+    if (state.slideHidden[sid]) continue;
+    n++;
+    if (sid === id) return n;
+  }
+  return 0;
+}
+
+// exportSlidePDFById / exportSlidePNGById render a single slide via the deck
+// export endpoints, scoped to that slide's visible page with ?range=N.
+function exportSlidePDFById(id) {
+  const n = visibleIndexOf(id);
+  if (!n) { alert('This slide is hidden, so it has no exportable page.'); return; }
+  downloadExport('/api/export/pdf?range=' + n, 'btn-export', 'PDF', 'slide.pdf');
+}
+function exportSlidePNGById(id) {
+  const n = visibleIndexOf(id);
+  if (!n) { alert('This slide is hidden, so it has no exportable page.'); return; }
+  downloadExport('/api/export/png?range=' + n, 'btn-export', 'PNG', 'slide.png');
+}
+
+// insertImportedSlide sanitizes a parsed slide object to a single new slide
+// (fresh id, reset version, not a template) and inserts it after `afterId`
+// (or the current slide). Shared by the file and clipboard import paths.
+async function insertImportedSlide(body, afterId) {
+  if (Array.isArray(body)) body = body[0];
+  if (!body || typeof body !== 'object' || !Array.isArray(body.elements)) {
+    alert('That does not look like a slide (no "elements" array).');
+    return;
+  }
+  delete body.id;
+  body.version = 0;
+  body.template = false; // an imported copy isn't a template until you mark it
+  try {
+    const created = await api.newSlide(body, afterId || (state.currentSlide && state.currentSlide.id));
+    await afterSlideCreate(created);
+  } catch (e) {
+    alert('Import failed: ' + (e && e.message || e));
+  }
+}
+
+// importSlideJSONFile prompts for a .slide.json file and inserts it after `afterId`.
+function importSlideJSONFile(afterId) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'application/json,.json';
+  input.onchange = async () => {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    let body;
+    try { body = JSON.parse(await file.text()); }
+    catch (e) { alert('Not valid JSON: ' + (e && e.message || e)); return; }
+    await insertImportedSlide(body, afterId);
+  };
+  input.click();
+}
+
+// importSlideJSONClipboard reads slide JSON from the clipboard and inserts it
+// after `afterId`. Pairs with exportSlideJSONClipboard.
+async function importSlideJSONClipboard(afterId) {
+  let text;
+  try { text = await navigator.clipboard.readText(); }
+  catch (e) { alert('Could not read clipboard: ' + (e && e.message || e)); return; }
+  let body;
+  try { body = JSON.parse(text); }
+  catch (e) { alert('Clipboard does not contain valid JSON: ' + (e && e.message || e)); return; }
+  await insertImportedSlide(body, afterId);
+}
+
 // currentVisibleIndex returns the 1-based position of the current slide among
 // the *visible* (non-hidden) slides — the same numbering the server's /print
 // and export range use. Returns 0 when there is no current slide or it's hidden
@@ -1517,9 +1660,11 @@ async function refreshThumbs() {
   const list = await fetch('/api/slides').then(r => r.json());
   state.slideTitles = {};
   state.slideHidden = {};
+  state.slideTemplates = {};
   for (const s of list) {
     state.slideTitles[s.id] = s.title || '';
     if (s.hidden) state.slideHidden[s.id] = true;
+    if (s.template) state.slideTemplates[s.id] = true;
   }
   renderRail();
 }
@@ -1547,36 +1692,27 @@ function renderRail() {
     const hideTitle = hidden ? 'Show in viewer' : 'Hide from viewer';
     const hideIcon = hidden ? '👁' : '⦸';
     const title = (state.slideTitles && state.slideTitles[id]) || '';
+    const isTpl = !!(state.slideTemplates && state.slideTemplates[id]);
     t.innerHTML = `
       <div class="thumb-num">${i + 1}</div>
       <div class="thumb-actions">
+        <button title="Add slide after this one" data-act="add">+</button>
         <button title="${hideTitle}" data-act="hide">${hideIcon}</button>
         <button title="Duplicate" data-act="dup">⧉</button>
         <button title="Delete" data-act="del">×</button>
       </div>
       ${hidden ? '<div class="thumb-hidden-badge" title="Hidden from viewer/print">hidden</div>' : ''}
+      ${isTpl ? '<div class="thumb-template-badge" title="Template for new slides">template</div>' : ''}
       <div class="thumb-frame"></div>
       <div class="thumb-label" title="${escAttr(title)}">${title ? escHTML(title) : ''}</div>
     `;
     const frame = t.querySelector('.thumb-frame');
-    frame.innerHTML = state.thumbHTML[id] || '';
-    fitThumb(frame);
-    if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(frame);
-    if (window.Prism) Prism.highlightAllUnder(frame);
-    renderMermaidsIn(frame);
-    renderQRCodesIn(frame);
-    // Walk server-rendered math placeholders. The thumb HTML has both
-    // .el-math (standalone math elements) and .el-math-inline (inline
-    // math inside text) — render both so thumbs match what the viewer
-    // shows.
-    renderMathsIn(frame);
-    if (window.Slides && window.Slides.chart) {
-      window.Slides.chart.renderChartsIn(frame, state.deck && state.deck.theme);
-    }
+    paintThumbFrame(frame, id);
     t.onclick = ev => {
       if (ev.target.closest('button')) return;
       selectSlide(id);
     };
+    t.querySelector('[data-act=add]').onclick = e => { e.stopPropagation(); addSlideAfter(id, e.currentTarget); };
     t.querySelector('[data-act=hide]').onclick = e => { e.stopPropagation(); toggleSlideHidden(id); };
     t.querySelector('[data-act=dup]').onclick = e => { e.stopPropagation(); duplicate(id); };
     t.querySelector('[data-act=del]').onclick = e => { e.stopPropagation(); deleteSlide(id); };
@@ -1599,6 +1735,25 @@ async function toggleSlideHidden(id) {
   if (sl.hidden) state.slideHidden[id] = true; else delete state.slideHidden[id];
   if (state.currentID === id) state.currentSlide = sl;
   renderRail();
+}
+
+// paintThumbFrame fills a .thumb-frame (rail thumbnail or add-picker preview)
+// with the slide's server-rendered HTML, scales it to the frame, and runs the
+// same client-side decorators the rail uses (Prism, scoped code themes, mermaid,
+// QR, math, charts) so the preview matches the real slide.
+function paintThumbFrame(frame, id) {
+  if (!frame) return;
+  frame.innerHTML = state.thumbHTML[id] || '';
+  fitThumb(frame);
+  if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(frame);
+  if (window.Prism) Prism.highlightAllUnder(frame);
+  renderMermaidsIn(frame);
+  renderQRCodesIn(frame);
+  // .el-math (standalone) and .el-math-inline (inside text) both rendered.
+  renderMathsIn(frame);
+  if (window.Slides && window.Slides.chart) {
+    window.Slides.chart.renderChartsIn(frame, state.deck && state.deck.theme);
+  }
 }
 
 function fitThumb(frame) {
@@ -1779,7 +1934,7 @@ function renderCanvas(skipFit) {
     const view = state.showEndState ? collapseElementEndState(sl, el) : applyInitsToElementView(sl, el);
     scaler.appendChild(buildElementNode(view));
   }
-  if (state.selectedElID && !state.showEndState) {
+  if (state.selectedElID && handlesAllowedFor(state.selectedElID)) {
     const r = findElementAndOwner(state.selectedElID);
     const sel = r ? r.el : null;
     if (sel) {
@@ -1896,9 +2051,9 @@ function buildElementNode(el) {
   if (el.type === 'container') {
     node.addEventListener('dblclick', e => onContainerDoubleClick(e, el));
   }
-  if (el.type === 'text') {
-    node.addEventListener('dblclick', e => startTextEdit(e, el));
-  }
+  // Text inline editing is driven by the manual double-click detector in
+  // onElementMouseDown (the native 'dblclick' event is unreliable here because
+  // the first click re-renders and replaces the node).
   return node;
 }
 
@@ -2060,7 +2215,7 @@ function fillTable(node, el) {
   // positioned within the table-element wrapper (`node`), overlapping the
   // boundary line so users can grab them. Only shown when the table is the
   // primary selection — keeps the canvas uncluttered otherwise.
-  if (state.selectedElID === el.id && !state.showEndState) {
+  if (state.selectedElID === el.id && handlesAllowedFor(el.id)) {
     requestAnimationFrame(() => installTableDividerStrips(node, table, el));
   }
 }
@@ -3916,6 +4071,23 @@ function collapseElementEndState(sl, el) {
   return out;
 }
 
+// Does any slide action target this element? Used to decide whether selection
+// handles are safe to draw in end-state view: with no actions, an element's
+// end-state equals its authored state, so dragging a handle edits the base
+// geometry unambiguously. With actions, end-state is a collapsed snapshot and
+// handles would be ambiguous, so we keep suppressing them there.
+function elementHasActions(sl, elID) {
+  if (!sl || !Array.isArray(sl.actions)) return false;
+  return sl.actions.some(a => a.target === elID);
+}
+
+// Show selection handles in authored view always, and in end-state view only
+// when the element has no actions (end-state == base, so resizing is safe).
+function handlesAllowedFor(elID) {
+  if (!state.showEndState) return true;
+  return !elementHasActions(state.currentSlide, elID);
+}
+
 function buildActionGhosts(el) {
   const sl = state.currentSlide;
   if (!sl || !Array.isArray(sl.actions)) return [];
@@ -4369,11 +4541,28 @@ function onElementMouseDown(ev, el) {
         if (cellModel?.mode === 'container') {
           enterContainerCell(el, ri, ci);
         } else {
+          // Show the per-cell inspector (alignment/header/etc.) AND drop the
+          // user straight into typing in the cell itself.
           activateCell(el, ri, ci);
+          startCellEdit(el, ri, ci);
         }
       }
       return;
     }
+  }
+  // Text inline edit: same manual double-click trick so it fires on the very
+  // first double-click (no select-first needed). We can't rely on the DOM
+  // 'dblclick' event because selecting on the first click re-renders and
+  // destroys the node before the browser would fire it.
+  if (
+    el.type === 'text' &&
+    !ev.target.classList.contains('editing-text') &&
+    lastClick.id === el.id &&
+    now - lastClick.t < DBLCLICK_MS
+  ) {
+    lastClick = { id: null, t: 0, wasSelected: false };
+    startTextEdit(ev, el);
+    return;
   }
   lastClick = { id: el.id, t: now, wasSelected: wasSelectedBefore };
 
@@ -4706,6 +4895,56 @@ function startTextEdit(ev, el) {
   }
   inner.addEventListener('blur', finish);
   inner.addEventListener('keydown', onKey);
+}
+
+// Double-click a markdown table cell → contenteditable inline edit, mirroring
+// startTextEdit. The cell normally renders inlineMd(cell.markdown); while
+// editing we swap in the raw markdown text and commit it back on finish.
+// Called right after activateCell, which re-renders the canvas, so we wait a
+// frame for the fresh <td> before grabbing it.
+function startCellEdit(el, ri, ci) {
+  requestAnimationFrame(() => {
+    const cell = el.content?.rows?.[ri]?.cells?.[ci];
+    if (!cell || cell.mode === 'container') return;
+    const wrap = document.querySelector(`[data-id="${el.id}"]`);
+    if (!wrap) return;
+    const td = wrap.querySelector(
+      `td[data-row="${ri}"][data-col="${ci}"], th[data-row="${ri}"][data-col="${ci}"]`
+    );
+    if (!td) return;
+
+    // 'editing-text' doubles as the guard that makes onElementMouseDown ignore
+    // clicks landing inside the active editor.
+    td.classList.add('editing-text');
+    td.contentEditable = 'true';
+    td.textContent = cell.markdown || '';
+    td.focus();
+    const sel = window.getSelection();
+    const rng = document.createRange();
+    rng.selectNodeContents(td);
+    sel.removeAllRanges();
+    sel.addRange(rng);
+
+    function finish() {
+      const newText = td.innerText.replace(/\r\n?/g, '\n');
+      if (newText !== (cell.markdown || '')) {
+        cell.markdown = newText;
+        markDirty();
+      }
+      td.contentEditable = 'false';
+      td.classList.remove('editing-text');
+      td.removeEventListener('blur', finish);
+      td.removeEventListener('keydown', onKey);
+      renderCanvas();
+      renderInspector();
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') { finish(); }
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); finish(); }
+    }
+    td.addEventListener('blur', finish);
+    td.addEventListener('keydown', onKey);
+  });
 }
 
 // ---------- Inspector ----------
@@ -5101,6 +5340,10 @@ function slideInspectorHTML(sl) {
       <input type="text" id="i-title" value="${escAttr(sl.title || '')}">
     </div></div>
     <div class="row"><div style="flex:1">
+      <label style="cursor:pointer"><input type="checkbox" id="i-template" ${sl.template ? 'checked' : ''}> Template for new slides</label>
+      <div class="empty-msg" style="margin-top:2px">When checked, this slide is offered as a starting point in the "+" add-slide picker.</div>
+    </div></div>
+    <div class="row"><div style="flex:1">
       <label>Background color</label>
       ${colorPickerHTML('i-bg', sl.background?.color || '#ffffff')}
     </div></div>
@@ -5346,6 +5589,13 @@ function wireSlideInspector(sl) {
     const label = document.querySelector('#rail-list .thumb[data-id="' + (window.CSS && CSS.escape ? CSS.escape(sl.id) : sl.id) + '"] .thumb-label');
     if (label) { label.textContent = sl.title; label.title = sl.title; }
     markDirty();
+  };
+  const tplCb = $('i-template');
+  if (tplCb) tplCb.onchange = () => {
+    sl.template = tplCb.checked;
+    if (tplCb.checked) state.slideTemplates[sl.id] = true; else delete state.slideTemplates[sl.id];
+    markDirty();
+    renderRail(); // reflect the template badge on the thumbnail
   };
   wireColorPicker('i-bg', val => {
     sl.background = sl.background || {};
@@ -8320,7 +8570,7 @@ function wireElementInspector(el) {
     removeElementsByID(new Set([el.id]));
     state.selectedIDs.delete(el.id);
     if (state.selectedElID === el.id) state.selectedElID = state.selectedIDs.size ? [...state.selectedIDs][0] : null;
-    markDirty(); renderCanvas(); renderInspector();
+    commitDirty(); renderCanvas(); renderInspector();
   };
 
   // type-specific
@@ -9582,9 +9832,8 @@ function promptConflictChoice(c) {
 
 // ---------- Slide CRUD ----------
 
-async function addSlide() {
-  const after = state.currentSlide && state.currentSlide.id;
-  const created = await api.newSlide({
+function defaultSlideBody() {
+  return {
     background: { color: '#ffffff' },
     elements: [{
       id: 'e1',
@@ -9596,11 +9845,360 @@ async function addSlide() {
       z: 1,
       content: { markdown: 'New slide', fontSize: '96px', color: '#222' },
     }],
-  }, after);
+  };
+}
+
+// slideTemplateList returns the slides marked "template for new", in deck order,
+// as {id, title} — the choices offered (besides "empty") by the add picker.
+function slideTemplateList() {
+  return state.slideIDs
+    .filter(id => state.slideTemplates && state.slideTemplates[id])
+    .map(id => ({ id, title: (state.slideTitles && state.slideTitles[id]) || 'Untitled' }));
+}
+
+// addSlideAfter is the single entry point for both the top "+ Slide" button and
+// the per-thumbnail "+". With no templates defined it adds an empty slide
+// immediately; otherwise it opens a picker (Empty vs. a copy of each template)
+// anchored at the clicked button. The new slide is inserted after `afterId`
+// (the currently selected slide for the top button, that thumb for the rail).
+function addSlideAfter(afterId, anchorEl) {
+  const tpls = slideTemplateList();
+  if (!tpls.length) { createEmptySlideAfter(afterId); return; }
+  openSlideAddMenu(anchorEl, afterId, tpls);
+}
+
+async function afterSlideCreate(created) {
   state.deck = await api.deck();
   state.slideIDs = state.deck.slides;
   await refreshThumbs();
   await selectSlide(created.id);
+}
+
+async function createEmptySlideAfter(afterId) {
+  const created = await api.newSlide(defaultSlideBody(), afterId);
+  await afterSlideCreate(created);
+}
+
+async function createFromTemplateAfter(tplId, afterId) {
+  const tpl = await api.slide(tplId);
+  // The new slide is a fresh copy, not itself a template, and gets its own id.
+  delete tpl.id;
+  tpl.version = 0;
+  tpl.template = false;
+  const created = await api.newSlide(tpl, afterId);
+  await afterSlideCreate(created);
+}
+
+let slideAddMenuOutside = null;
+function closeSlideAddMenu() {
+  const m = $('slide-add-menu');
+  if (m) m.remove();
+  if (slideAddMenuOutside) { document.removeEventListener('mousedown', slideAddMenuOutside); slideAddMenuOutside = null; }
+}
+
+function openSlideAddMenu(anchor, afterId, tpls) {
+  closeSlideAddMenu();
+  const menu = document.createElement('div');
+  menu.id = 'slide-add-menu';
+  menu.className = 'slide-add-menu';
+  // Each choice is a card: a live thumbnail preview + a name. "Empty slide" gets
+  // a blank frame so it reads the same as the templates.
+  const card = (kind, id, label) =>
+    `<button class="slide-add-card" data-kind="${kind}"${id ? ` data-id="${escAttr(id)}"` : ''} title="${escAttr(label)}">
+       <span class="thumb-frame slide-add-thumb"${kind === 'empty' ? ' data-empty="1"' : ''}></span>
+       <span class="slide-add-name">${escHTML(label)}</span>
+     </button>`;
+  menu.innerHTML =
+    card('empty', '', 'Empty slide') +
+    `<div class="slide-add-menu-sep"></div>` +
+    tpls.map(t => card('tpl', t.id, t.title)).join('');
+  document.body.appendChild(menu);
+
+  // Paint the preview thumbnails now that the frames are laid out (clientWidth
+  // is needed for fitThumb's scale). The empty card stays a blank canvas-colour box.
+  menu.querySelectorAll('.slide-add-thumb').forEach(frame => {
+    if (frame.dataset.empty) return;
+    const btn = frame.closest('[data-id]');
+    if (btn) paintThumbFrame(frame, btn.dataset.id);
+  });
+
+  // Anchor below the button, clamped into the viewport.
+  const r = anchor ? anchor.getBoundingClientRect() : { left: 20, bottom: 60 };
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  let left = r.left, top = r.bottom + 4;
+  if (left + mw > window.innerWidth - 8) left = Math.max(8, window.innerWidth - mw - 8);
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - mh - 4);
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+  menu.querySelectorAll('button').forEach(b => b.onclick = () => {
+    const kind = b.dataset.kind;
+    closeSlideAddMenu();
+    if (kind === 'empty') createEmptySlideAfter(afterId);
+    else createFromTemplateAfter(b.dataset.id, afterId);
+  });
+  // Defer so the click that opened the menu doesn't immediately close it.
+  slideAddMenuOutside = e => { if (!(e.target instanceof Element) || !e.target.closest('#slide-add-menu')) closeSlideAddMenu(); };
+  setTimeout(() => document.addEventListener('mousedown', slideAddMenuOutside), 0);
+}
+
+// duplicateSelection clones the selected elements in place (offset 32px) and
+// selects the clones. Shared by the Cmd/Ctrl-D shortcut and the context menu.
+function duplicateSelection() {
+  const sl = state.currentSlide;
+  if (!sl || !state.selectedIDs.size) return;
+  pushHistory();
+  const group = sl.elements.filter(x => state.selectedIDs.has(x.id));
+  const newIDs = new Set();
+  let primaryNewID = null;
+  for (const sel of group) {
+    const copy = JSON.parse(JSON.stringify(sel));
+    copy.id = 'e' + Math.random().toString(36).slice(2, 8);
+    copy.position.x += 32;
+    copy.position.y += 32;
+    sl.elements.push(copy);
+    newIDs.add(copy.id);
+    if (sel.id === state.selectedElID) primaryNewID = copy.id;
+  }
+  state.selectedIDs = newIDs;
+  state.selectedElID = primaryNewID || (newIDs.size ? [...newIDs][0] : null);
+  commitDirty(); renderCanvas(); renderInspector();
+}
+
+// selectAllElements selects every top-level element on the current slide.
+function selectAllElements() {
+  const sl = state.currentSlide;
+  if (!sl || !sl.elements.length) return;
+  state.selectedIDs = new Set(sl.elements.map(e => e.id));
+  state.selectedElID = sl.elements[sl.elements.length - 1].id;
+  renderCanvas(); renderInspector(); markPresenceDirty();
+}
+
+// ─── Generic right-click context menu ────────────────────────────────────
+//
+// showContextMenu(x, y, items) renders a floating menu at viewport (x,y),
+// clamped on-screen. Each item is { label, action } (a normal row), { sep:true }
+// (a divider), { label, submenu:[...] } (a nested fly-out, hovered to open), or
+// carries disabled:true / danger:true. Closes on selection, outside click,
+// Escape, scroll, or another menu opening.
+
+let ctxMenuOutside = null;
+let ctxMenuKey = null;
+let ctxMenuEls = []; // every open menu element (root + open submenus), by depth
+
+function closeContextMenu() {
+  for (const m of ctxMenuEls) m.remove();
+  ctxMenuEls = [];
+  if (ctxMenuOutside) { document.removeEventListener('mousedown', ctxMenuOutside, true); ctxMenuOutside = null; }
+  if (ctxMenuKey) { document.removeEventListener('keydown', ctxMenuKey, true); ctxMenuKey = null; }
+}
+
+// Remove any open submenus deeper than `depth` (used when the pointer moves to a
+// sibling row, so a stale fly-out from another row doesn't linger).
+function closeMenusDeeperThan(depth) {
+  ctxMenuEls = ctxMenuEls.filter(m => {
+    if (Number(m.dataset.depth) > depth) { m.remove(); return false; }
+    return true;
+  });
+}
+
+function buildMenuEl(items, depth) {
+  const menu = document.createElement('div');
+  menu.className = 'context-menu';
+  menu.dataset.depth = depth;
+  for (const it of items) {
+    if (it.sep) {
+      const d = document.createElement('div');
+      d.className = 'context-menu-sep';
+      menu.appendChild(d);
+      continue;
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    if (it.danger) b.classList.add('danger');
+    if (it.submenu) {
+      b.classList.add('has-submenu');
+      const lab = document.createElement('span'); lab.textContent = it.label;
+      const arr = document.createElement('span'); arr.className = 'submenu-arrow'; arr.textContent = '▸';
+      b.append(lab, arr);
+      if (it.disabled) {
+        b.disabled = true;
+      } else {
+        b.addEventListener('mouseenter', () => {
+          if (b.classList.contains('submenu-open')) return;
+          menu.querySelectorAll('button.submenu-open').forEach(x => x.classList.remove('submenu-open'));
+          closeMenusDeeperThan(depth);
+          b.classList.add('submenu-open');
+          const child = buildMenuEl(it.submenu, depth + 1);
+          ctxMenuEls.push(child);
+          document.body.appendChild(child);
+          positionSubmenu(child, b.getBoundingClientRect());
+        });
+      }
+    } else {
+      b.textContent = it.label;
+      if (it.disabled) {
+        b.disabled = true;
+      } else {
+        b.onclick = () => { closeContextMenu(); it.action(); };
+      }
+      // Hovering a plain row closes any fly-out a sibling opened.
+      b.addEventListener('mouseenter', () => {
+        menu.querySelectorAll('button.submenu-open').forEach(x => x.classList.remove('submenu-open'));
+        closeMenusDeeperThan(depth);
+      });
+    }
+    menu.appendChild(b);
+  }
+  return menu;
+}
+
+// Position a fly-out to the right of its anchor row, flipping left and/or
+// nudging up when it would overflow the viewport.
+function positionSubmenu(menu, anchor) {
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  let left = anchor.right - 2;
+  if (left + mw > window.innerWidth - 8) left = Math.max(8, anchor.left - mw + 2);
+  let top = anchor.top - 4;
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, window.innerHeight - mh - 8);
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+}
+
+function showContextMenu(x, y, items) {
+  closeContextMenu();
+  closeSlideAddMenu();
+  const menu = buildMenuEl(items, 0);
+  menu.id = 'editor-context-menu';
+  ctxMenuEls.push(menu);
+  document.body.appendChild(menu);
+  // Clamp into the viewport (open up/left if it would overflow).
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  let left = x, top = y;
+  if (left + mw > window.innerWidth - 8) left = Math.max(8, x - mw);
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, window.innerHeight - mh - 8);
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+  // Defer outside-close so the opening event doesn't immediately dismiss it.
+  // A click inside any menu (root or fly-out) counts as inside.
+  ctxMenuOutside = e => { if (!(e.target instanceof Element) || !e.target.closest('.context-menu')) closeContextMenu(); };
+  ctxMenuKey = e => { if (e.key === 'Escape') { e.preventDefault(); closeContextMenu(); } };
+  setTimeout(() => {
+    document.addEventListener('mousedown', ctxMenuOutside, true);
+    document.addEventListener('keydown', ctxMenuKey, true);
+  }, 0);
+}
+
+// Build the menu items for a right-clicked element (or multi-selection).
+function elementContextItems() {
+  const multi = state.selectedIDs.size > 1;
+  const r = findElementAndOwner(state.selectedElID);
+  const el = r ? r.el : null;
+  const items = [
+    { label: 'Cut', action: cutSelection },
+    { label: 'Copy', action: copySelection },
+    { label: 'Duplicate', action: duplicateSelection },
+    { label: multi ? 'Delete elements' : 'Delete', danger: true, action: () => { removeElementsByID(new Set(state.selectedIDs)); selectOnly(null); commitDirty(); renderCanvas(); renderInspector(); } },
+    { sep: true },
+    { label: 'Bring to front', action: () => changeOrder('front') },
+    { label: 'Bring forward', action: () => changeOrder('fwd') },
+    { label: 'Send backward', action: () => changeOrder('backwd') },
+    { label: 'Send to back', action: () => changeOrder('bottom') },
+    { sep: true },
+    { label: 'Group', disabled: !multi, action: groupSelection },
+    { label: 'Ungroup', disabled: !(el && el.groupId), action: ungroupSelection },
+  ];
+  if (el) {
+    items.push({ sep: true });
+    items.push({ label: el.lockPosition ? 'Unlock position' : 'Lock position', action: () => { el.lockPosition = !el.lockPosition; commitDirty(); renderCanvas(); renderInspector(); } });
+    items.push({ label: 'Add animation action…', action: () => { selectOnly(el.id); renderInspector(); const p = $('actions-panel'); if (p && p.hidden) { p.hidden = false; saveActionsPanelState({ ...(loadActionsPanelState() || {}), open: true }); } renderActionsPanel(); } });
+    items.push({ label: 'Rename…', action: () => { selectOnly(el.id); renderInspector(); const n = $('i-el-name'); if (n) { n.focus(); n.select(); } } });
+  }
+  return items;
+}
+
+function emptyCanvasContextItems() {
+  return [
+    { label: 'Paste', action: () => pasteFromClipboard() },
+    { label: 'Select all', disabled: !(state.currentSlide && state.currentSlide.elements.length), action: selectAllElements },
+    { sep: true },
+    { label: 'Add text', action: () => addElement('text') },
+    { label: 'Add shape', action: () => addElement('shape', { shape: 'rect' }) },
+    { label: 'Add image…', action: () => addElement('image') },
+  ];
+}
+
+function slideThumbContextItems(id) {
+  const isTpl = !!(state.slideTemplates && state.slideTemplates[id]);
+  const isHidden = !!state.slideHidden[id];
+  return [
+    { label: 'Add slide after', action: () => addSlideAfter(id, null) },
+    { label: 'Duplicate slide', action: () => duplicate(id) },
+    { sep: true },
+    { label: 'Export', submenu: [
+      { label: 'PDF', action: () => exportSlidePDFById(id) },
+      { label: 'PNG', action: () => exportSlidePNGById(id) },
+      { label: 'JSON', submenu: [
+        { label: 'Copy to clipboard', action: () => exportSlideJSONClipboard(id) },
+        { label: 'Download .json file', action: () => exportSlideJSONById(id) },
+      ] },
+    ] },
+    { label: 'Import slide after', submenu: [
+      { label: 'From clipboard (JSON)', action: () => importSlideJSONClipboard(id) },
+      { label: 'From .json file', action: () => importSlideJSONFile(id) },
+    ] },
+    { sep: true },
+    { label: isTpl ? 'Unmark template' : 'Mark as template', action: () => toggleSlideTemplate(id) },
+    { label: isHidden ? 'Show in viewer' : 'Hide from viewer', action: () => toggleSlideHidden(id) },
+    { sep: true },
+    { label: 'Delete slide', danger: true, action: () => deleteSlide(id) },
+  ];
+}
+
+// toggleSlideTemplate flips the "template for new" flag for a slide. For the
+// current slide it edits the live model (saved via autosave); for any other it
+// reads, flips, and writes immediately. Keeps state.slideTemplates + rail in sync.
+async function toggleSlideTemplate(id) {
+  const next = !(state.slideTemplates && state.slideTemplates[id]);
+  if (state.currentSlide && state.currentSlide.id === id) {
+    state.currentSlide.template = next;
+    markDirty();
+    renderInspector();
+  } else {
+    let sl;
+    try { sl = await api.slide(id); } catch (e) { console.warn('toggleSlideTemplate read', id, e); return; }
+    sl.template = next;
+    try { await api.putSlide(sl, sl.version || 0); } catch (e) { console.warn('toggleSlideTemplate write', id, e); return; }
+  }
+  if (next) state.slideTemplates[id] = true; else delete state.slideTemplates[id];
+  renderRail();
+}
+
+// wireContextMenus attaches the right-click handlers. Canvas distinguishes
+// element vs empty area; the rail uses event delegation so it survives rebuilds.
+function wireContextMenus() {
+  const scaler = $('canvas-scaler');
+  if (scaler) scaler.addEventListener('contextmenu', e => {
+    // Let text being edited keep the native menu (spellcheck/clipboard).
+    if (e.target.closest('.editing-text, [contenteditable="true"]')) return;
+    const node = e.target.closest('.el[data-id]');
+    e.preventDefault();
+    if (node) {
+      // Right-click selects the element unless it's already part of the selection.
+      const id = node.dataset.id;
+      if (!state.selectedIDs.has(id)) { selectOnly(id); renderCanvas(); renderInspector(); }
+      showContextMenu(e.clientX, e.clientY, elementContextItems());
+    } else {
+      showContextMenu(e.clientX, e.clientY, emptyCanvasContextItems());
+    }
+  });
+
+  const rail = $('rail-list');
+  if (rail) rail.addEventListener('contextmenu', e => {
+    const thumb = e.target.closest('.thumb[data-id]');
+    if (!thumb) return;
+    e.preventDefault();
+    showContextMenu(e.clientX, e.clientY, slideThumbContextItems(thumb.dataset.id));
+  });
 }
 
 async function duplicate(id) {
@@ -9932,6 +10530,9 @@ async function pasteFromClipboard() {
 
 async function deleteSlide(id) {
   if (!(await uiConfirm('Delete Slide', 'Are you sure you want to delete this slide?', 'Delete'))) return;
+  // Remember where the slide sat so we can fall back to its neighbour
+  // (the previous slide, or the new first if it was at the top).
+  const prevIdx = state.slideIDs.indexOf(id);
   await api.delSlide(id);
   state.deck = await api.deck();
   state.slideIDs = state.deck.slides;
@@ -9943,7 +10544,8 @@ async function deleteSlide(id) {
   }
   renderRail();
   if (state.slideIDs.length && !state.currentID) {
-    await selectSlide(state.slideIDs[0]);
+    const nextIdx = Math.min(Math.max(prevIdx - 1, 0), state.slideIDs.length - 1);
+    await selectSlide(state.slideIDs[nextIdx]);
   } else {
     renderCanvas();
     renderInspector();
@@ -10034,23 +10636,7 @@ function onKeyDown(e) {
   }
   if (cmd && e.key.toLowerCase() === 'd' && state.selectedIDs.size) {
     e.preventDefault();
-    pushHistory();
-    const sl = state.currentSlide;
-    const group = sl.elements.filter(x => state.selectedIDs.has(x.id));
-    const newIDs = new Set();
-    let primaryNewID = null;
-    for (const sel of group) {
-      const copy = JSON.parse(JSON.stringify(sel));
-      copy.id = 'e' + Math.random().toString(36).slice(2, 8);
-      copy.position.x += 32;
-      copy.position.y += 32;
-      sl.elements.push(copy);
-      newIDs.add(copy.id);
-      if (sel.id === state.selectedElID) primaryNewID = copy.id;
-    }
-    state.selectedIDs = newIDs;
-    state.selectedElID = primaryNewID || (newIDs.size ? [...newIDs][0] : null);
-    commitDirty(); renderCanvas(); renderInspector();
+    duplicateSelection();
     return;
   }
   if (state.selectedIDs.size) {
@@ -10062,6 +10648,9 @@ function onKeyDown(e) {
     // Position-locked elements ignore arrow-key nudge — same rule as drag.
     const movable = group.filter(g => !g.lockPosition);
     let handled = true;
+    // Structural changes (delete) snapshot history so they can be undone;
+    // nudges keep their long-standing markDirty-only behavior.
+    let structural = false;
     switch (e.key) {
       case 'ArrowLeft':  movable.forEach(g => nudgeEl(g, -step, 0)); break;
       case 'ArrowRight': movable.forEach(g => nudgeEl(g,  step, 0)); break;
@@ -10071,6 +10660,7 @@ function onKeyDown(e) {
       case 'Backspace':
         removeElementsByID(state.selectedIDs);
         selectOnly(null);
+        structural = true;
         break;
       case 'Escape':
         selectOnly(null);
@@ -10079,7 +10669,8 @@ function onKeyDown(e) {
     }
     if (handled) {
       e.preventDefault();
-      markDirty();
+      if (structural) commitDirty();
+      else markDirty();
       renderCanvas();
       renderInspector();
     }
@@ -10124,7 +10715,7 @@ setInterval(() => {
 }, 2000);
 
 window.addEventListener('DOMContentLoaded', () => {
-  $('btn-add').onclick = addSlide;
+  $('btn-add').onclick = () => addSlideAfter(state.currentSlide && state.currentSlide.id, $('btn-add'));
   $('btn-undo').onclick = undo;
   $('btn-redo').onclick = redo;
   updateHistoryButtons(); // start disabled until a slide loads / edits happen
@@ -10237,6 +10828,7 @@ window.addEventListener('DOMContentLoaded', () => {
   initKeybindingsPanel();
   initDeckPanel();
   initHistoryPanel();
+  wireContextMenus();
   boot();
 });
 

@@ -235,6 +235,11 @@ type Slide struct {
 	// speaker-only material.
 	Hidden bool `json:"hidden,omitempty"`
 
+	// Template: when true, this slide is offered as a starting point in the
+	// editor's "add slide" picker (the new slide is a copy of it). Editor-only
+	// affordance; the viewer/print ignore it.
+	Template bool `json:"template,omitempty"`
+
 	// ActionsRaw is the pre-marshalled JSON of the non-init actions
 	// timeline (what the renderer embeds in data-slide-actions on the
 	// canvas root). Populated by the store at load time so the per-render

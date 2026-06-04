@@ -1185,6 +1185,8 @@ func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
 		ID     string `json:"id"`
 		Title  string `json:"title,omitempty"`
 		Hidden bool   `json:"hidden,omitempty"`
+		// Template: slide is offered as a starting point in the add-slide picker.
+		Template bool `json:"template,omitempty"`
 		// HasAutoplay is true when the slide contains at least one audio or
 		// video element with autoplay enabled. The viewer uses it to decide
 		// whether to show the "enable audio" consent banner at startup.
@@ -1197,7 +1199,7 @@ func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
 			out = append(out, summary{ID: id})
 			continue
 		}
-		out = append(out, summary{ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden, HasAutoplay: slideHasAutoplay(sl)})
+		out = append(out, summary{ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden, Template: sl.Template, HasAutoplay: slideHasAutoplay(sl)})
 	}
 	writeJSON(w, out)
 }
