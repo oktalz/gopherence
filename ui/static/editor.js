@@ -404,6 +404,18 @@ const SNAP_DIST = 8;  // canvas-px tolerance for snap
 
 // ---------- History ----------
 
+// updateHistoryButtons enables the toolbar undo/redo buttons only when there's
+// actually something to undo (cursor past the base snapshot) or redo (cursor
+// behind the top of the stack). Called from every history-state change.
+function updateHistoryButtons() {
+  const h = state.history;
+  const undoBtn = $('btn-undo'), redoBtn = $('btn-redo');
+  const canUndo = !!state.currentSlide && !!h && h.cursor > 0;
+  const canRedo = !!state.currentSlide && !!h && h.cursor < h.stack.length - 1;
+  if (undoBtn) undoBtn.disabled = !canUndo;
+  if (redoBtn) redoBtn.disabled = !canRedo;
+}
+
 function pushHistory() {
   if (!state.currentSlide) return;
   const snap = JSON.stringify(state.currentSlide);
@@ -415,6 +427,7 @@ function pushHistory() {
   h.stack.push(snap);
   if (h.stack.length > HISTORY_MAX) h.stack.shift();
   h.cursor = h.stack.length - 1;
+  updateHistoryButtons();
 }
 
 function popHistoryIfUnchanged() {
@@ -424,6 +437,7 @@ function popHistoryIfUnchanged() {
     h.stack.pop();
     h.cursor = h.stack.length - 1;
   }
+  updateHistoryButtons();
 }
 
 function commitDirty() {
@@ -438,10 +452,12 @@ function commitDirty() {
     h.cursor = h.stack.length - 1;
   }
   markDirty();
+  updateHistoryButtons();
 }
 
 function resetHistoryToCurrent() {
   state.history = { stack: [JSON.stringify(state.currentSlide)], cursor: 0 };
+  updateHistoryButtons();
 }
 
 function undo() {
@@ -449,6 +465,7 @@ function undo() {
   if (h.cursor <= 0) return;
   h.cursor -= 1;
   applyHistorySnapshot(h.stack[h.cursor]);
+  updateHistoryButtons();
 }
 
 function redo() {
@@ -456,6 +473,7 @@ function redo() {
   if (h.cursor >= h.stack.length - 1) return;
   h.cursor += 1;
   applyHistorySnapshot(h.stack[h.cursor]);
+  updateHistoryButtons();
 }
 
 function applyHistorySnapshot(snap) {
@@ -1714,6 +1732,7 @@ async function selectSlide(id) {
   // The actions panel can stay open across slide changes; refresh it
   // explicitly since renderInspector may not always take the slide branch.
   renderActionsPanel();
+  if (historyPanelOpen()) renderHistoryPanel(); // log follows the selected slide
   markPresenceDirty();
 }
 
@@ -7295,6 +7314,158 @@ function initKeybindingsPanel() {
   wireKbPanelChrome();
 }
 
+// ─── Floating change-history panel ───────────────────────────────────────
+//
+// Shows the per-slide change log fetched from GET /api/slide/history: each
+// saved version with who/when and which elements were added/modified/removed
+// (diffed from the retained snapshots server-side). View-only. Same chrome as
+// the other floating panels; geometry persists under slides.historyPanel.
+
+const HISTORY_PANEL_KEY = 'slides.historyPanel';
+
+function loadHistoryPanelState() {
+  try { const raw = localStorage.getItem(HISTORY_PANEL_KEY); if (raw) return JSON.parse(raw); } catch {}
+  return null;
+}
+function saveHistoryPanelState(s) {
+  try { localStorage.setItem(HISTORY_PANEL_KEY, JSON.stringify(s)); } catch {}
+}
+
+function fitHistoryPanelToViewport(panel) {
+  Object.assign(panel.style, {
+    left: '0px', top: '0px', right: 'auto', bottom: 'auto',
+    width: window.innerWidth + 'px', height: window.innerHeight + 'px',
+  });
+}
+
+function wireHistoryPanelChrome() {
+  const panel = $('history-panel');
+  if (!panel || panel.dataset.wired === '1') return;
+  panel.dataset.wired = '1';
+
+  const saved = loadHistoryPanelState() || {};
+  fitHistoryPanelToViewport(panel);
+  if (saved.open) { panel.hidden = false; renderHistoryPanel(); }
+
+  function persist() {
+    const r = panel.getBoundingClientRect();
+    saveHistoryPanelState({
+      x: Math.round(r.left), y: Math.round(r.top),
+      w: Math.round(r.width), h: Math.round(r.height),
+      open: !panel.hidden,
+    });
+  }
+
+  const head = panel.querySelector('[data-drag-handle]');
+  if (head) head.addEventListener('mousedown', e => {
+    if (e.target.closest('button')) return;
+    e.preventDefault();
+    const r = panel.getBoundingClientRect();
+    const ox = e.clientX - r.left, oy = e.clientY - r.top;
+    function move(ev) {
+      panel.style.left = Math.max(0, Math.min(window.innerWidth  - 60, ev.clientX - ox)) + 'px';
+      panel.style.top  = Math.max(0, Math.min(window.innerHeight - 30, ev.clientY - oy)) + 'px';
+    }
+    function up() { document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up); persist(); }
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  });
+
+  const grip = panel.querySelector('[data-resize-handle]');
+  if (grip) grip.addEventListener('mousedown', e => {
+    e.preventDefault();
+    const r = panel.getBoundingClientRect();
+    const ox = e.clientX, oy = e.clientY, baseW = r.width, baseH = r.height;
+    function move(ev) {
+      panel.style.width  = Math.max(280, baseW + (ev.clientX - ox)) + 'px';
+      panel.style.height = Math.max(200, baseH + (ev.clientY - oy)) + 'px';
+    }
+    function up() { document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up); persist(); }
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  });
+
+  const closeBtn = $('history-panel-close');
+  if (closeBtn) closeBtn.onclick = () => { panel.hidden = true; persist(); };
+
+  const toggle = $('btn-history');
+  if (toggle) toggle.onclick = () => {
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) renderHistoryPanel();
+    persist();
+  };
+}
+
+function historyPanelOpen() {
+  const p = $('history-panel');
+  return !!p && !p.hidden;
+}
+
+// fmtAgo renders a unix-ms timestamp as a short relative time ("3m ago").
+function fmtAgo(ts) {
+  if (!ts) return '';
+  const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (s < 45) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  const d = new Date(ts);
+  return d.toLocaleString();
+}
+
+function refsList(label, refs, color) {
+  if (!refs || !refs.length) return '';
+  const names = refs.map(r => escHTML(r.name || r.type || r.id)).join(', ');
+  return `<div style="margin-top:2px"><span style="color:${color};font-weight:600">${label}</span> ${names}</div>`;
+}
+
+async function renderHistoryPanel() {
+  const body = $('history-panel-body');
+  if (!body) return;
+  const id = state.currentID;
+  if (!id) { body.innerHTML = '<div class="empty-msg">No slide selected.</div>'; return; }
+  body.innerHTML = '<div class="empty-msg">Loading…</div>';
+  let entries;
+  try {
+    entries = await af('/api/slide/history?id=' + encodeURIComponent(id)).then(r => r.json());
+  } catch (e) {
+    body.innerHTML = '<div class="empty-msg">Could not load history.</div>';
+    return;
+  }
+  if (!historyPanelOpen()) return;       // closed while we were fetching
+  if (state.currentID !== id) return;    // slide changed while we were fetching
+  if (!Array.isArray(entries) || !entries.length) {
+    body.innerHTML = '<div class="empty-msg">No saved history for this slide yet.</div>';
+    return;
+  }
+  body.innerHTML = entries.map(e => {
+    const who = escHTML(e.author || 'unknown');
+    const when = fmtAgo(e.ts);
+    let changes = '';
+    if (e.baseline) {
+      changes = '<div style="margin-top:2px;color:#888">earliest retained snapshot</div>';
+    } else {
+      changes = refsList('+ added', e.added, '#3fb950')
+              + refsList('~ modified', e.modified, '#d29922')
+              + refsList('− removed', e.removed, '#f85149');
+      if (!changes) changes = '<div style="margin-top:2px;color:#888">no element changes</div>';
+    }
+    return `
+      <div style="padding:8px 10px;border-bottom:1px solid #2a2a2a;font-size:12px">
+        <div style="display:flex;gap:8px;align-items:baseline">
+          <span style="font-weight:700;color:#cfd8e3">${who}</span>
+          <span style="color:#888">${escHTML(when)}</span>
+          <span style="flex:1"></span>
+          <span style="color:#666;font-size:11px" title="Slide version">v${e.version}</span>
+        </div>
+        ${changes}
+      </div>`;
+  }).join('');
+}
+
+function initHistoryPanel() {
+  wireHistoryPanelChrome();
+}
+
 // ─── Floating deck-settings panel ────────────────────────────────────────
 //
 // Same chrome as the actions/keybindings panels. The body is built from
@@ -9210,6 +9381,7 @@ function scheduleHistorySnapshot() {
     h.stack.push(snap);
     if (h.stack.length > HISTORY_MAX) h.stack.shift();
     h.cursor = h.stack.length - 1;
+    updateHistoryButtons();
   }, 400);
 }
 
@@ -9320,6 +9492,8 @@ async function saveNow() {
   state.dirty = false;
   $('dirty').textContent = '✓ saved';
   $('dirty').classList.add('clean');
+  // A save just produced a new attributed version; refresh the log if it's open.
+  if (historyPanelOpen()) renderHistoryPanel();
 
   if (mergeConflicts.length) {
     showMergeOverrideToast(mergeConflicts);
@@ -9953,6 +10127,7 @@ window.addEventListener('DOMContentLoaded', () => {
   $('btn-add').onclick = addSlide;
   $('btn-undo').onclick = undo;
   $('btn-redo').onclick = redo;
+  updateHistoryButtons(); // start disabled until a slide loads / edits happen
   $('btn-theme').onclick = toggleTheme;
   $('btn-assets').onclick = () => openAssetPicker({ mode: 'manage' });
   // Export dropdown: toggle on the button, route each item, close on outside click.
@@ -10061,6 +10236,7 @@ window.addEventListener('DOMContentLoaded', () => {
   initActionsPanel();
   initKeybindingsPanel();
   initDeckPanel();
+  initHistoryPanel();
   boot();
 });
 

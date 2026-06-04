@@ -351,6 +351,9 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /api/slides", d.viewerAPI(d.listSlides))
 	mux.HandleFunc("GET /api/slide", d.viewerAPI(d.getSlide))
 	mux.HandleFunc("GET /api/slide/render", d.viewerAPI(d.renderSlide))
+	// Editor-gated: the change log carries author identities, so it's not a
+	// public/viewer read.
+	mux.HandleFunc("GET /api/slide/history", d.auth(d.slideHistory))
 	mux.HandleFunc("GET /api/assets", d.viewerAPI(d.listAssets))
 	mux.HandleFunc("GET /api/asset/refs", d.viewerAPI(d.countAssetRefs))
 	mux.HandleFunc("GET /api/file", d.viewerAPI(d.readFile))
@@ -1233,6 +1236,10 @@ func (d *deps) createSlide(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, err)
 		return
 	}
+	author, _ := d.usernameFromRequest(r)
+	if err := d.st.AppendSlideHistoryMeta(written.ID, written.Version, author); err != nil {
+		log.Printf("warn: history meta append %s v%d: %v", written.ID, written.Version, err)
+	}
 	deck, err := d.st.ReadDeck()
 	if err != nil {
 		httpErr(w, err)
@@ -1294,6 +1301,12 @@ func (d *deps) putSlide(w http.ResponseWriter, r *http.Request) {
 	}
 	if report.HasConflicts() {
 		w.Header().Set("X-Slides-Conflicts", encodeConflictReport(report))
+	}
+	// Record who saved this version for the change log (best-effort; never
+	// blocks the save). Author is the session/no-admin username, or "" if none.
+	author, _ := d.usernameFromRequest(r)
+	if err := d.st.AppendSlideHistoryMeta(written.ID, written.Version, author); err != nil {
+		log.Printf("warn: history meta append %s v%d: %v", written.ID, written.Version, err)
 	}
 	d.notifyDeck(r, "slide-update", id)
 	writeJSON(w, written)

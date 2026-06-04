@@ -127,6 +127,14 @@ html, body {
   background: var(--bg-button-hover);
 }
 
+.toolbar button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.toolbar button:disabled:hover {
+  background: var(--bg-button);
+}
+
 .toolbar .dirty {
   color: #e0a040;
   font-size: 12px;

@@ -25,6 +25,7 @@
     <button id="btn-assets" title="Assets browser">📁 Assets</button>
     <button id="btn-theme" title="Toggle light/dark">◐</button>
     <button id="btn-keybindings" title="Toggle keybindings panel">Keys</button>
+    <button id="btn-history" title="Toggle change-history log">History</button>
     <button id="btn-deck" title="Toggle deck settings panel">Deck</button>
     <div id="presence-strip" class="presence-strip" title="Other editors online"></div>
     <span id="dirty" class="dirty clean">✓ saved</span>
@@ -156,6 +157,19 @@
     <button class="actions-panel-close" id="keybindings-panel-close" title="Close" type="button">×</button>
   </div>
   <div class="actions-panel-body" id="keybindings-panel-body"></div>
+  <div class="actions-panel-resize" data-resize-handle></div>
+</div>
+
+<!-- Floating change-history panel. Same chrome as the others. Body is written
+     by renderHistoryPanel(), which fetches /api/slide/history for the current
+     slide and lists who changed/added/modified which elements. -->
+<div id="history-panel" class="actions-panel" hidden>
+  <div class="actions-panel-head" data-drag-handle>
+    <span class="actions-panel-title">Change history</span>
+    <span style="flex:1"></span>
+    <button class="actions-panel-close" id="history-panel-close" title="Close" type="button">×</button>
+  </div>
+  <div class="actions-panel-body" id="history-panel-body"></div>
   <div class="actions-panel-resize" data-resize-handle></div>
 </div>
 
