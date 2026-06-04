@@ -147,7 +147,10 @@ func Start(cfg config.Config) error {
 	// interface) so export works regardless of the bind address.
 	localAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
 	shutdown := handlers.Register(mux, st, handlers.Options{NoAdmin: cfg.NoAdmin, LocalAddr: localAddr})
-	rootHandler := handlers.SecurityHeaders(mux)
+	// Gzip is outermost so it wraps the ResponseWriter before SecurityHeaders and
+	// the mux write through it. It compresses dynamic responses; static files and
+	// the JS/CSS bundles carry their own (cached / precomputed) gzip.
+	rootHandler := handlers.Gzip(handlers.SecurityHeaders(mux))
 
 	// Optional pprof listener; set SLIDES_PPROF_ADDR to enable.
 	if pprofAddr := os.Getenv("SLIDES_PPROF_ADDR"); pprofAddr != "" {

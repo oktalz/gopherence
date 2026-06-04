@@ -2,13 +2,17 @@ package ui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"fmt"
 	"io/fs"
+	"mime"
 	"net/http"
+	"path"
 	"regexp"
+	"strings"
 	"sync"
 )
 
@@ -40,15 +44,117 @@ func StaticFS() (fs.FS, error) {
 	return fs.Sub(staticFS, "static")
 }
 
+// staticGzCache holds gzip-compressed copies of compressible static files,
+// keyed by path. The embedded tree is immutable for the life of the process, so
+// each file is compressed at most once (best ratio) and reused — a 3 MB lib is
+// never re-gzipped per request. Bounded by the number of distinct static files.
+var (
+	staticGzMu    sync.RWMutex
+	staticGzCache = map[string][]byte{}
+)
+
 func ServeStatic(w http.ResponseWriter, r *http.Request) {
 	sub, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// Sanitize "/static/<name>" into a clean FS path; reject traversal/dirs.
+	name := strings.TrimPrefix(r.URL.Path, "/static/")
+	name = strings.TrimPrefix(path.Clean("/"+name), "/")
+	if name == "" || strings.HasSuffix(r.URL.Path, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(sub, name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	ctype := mime.TypeByExtension(path.Ext(name))
+	if ctype == "" {
+		ctype = http.DetectContentType(data)
+	}
+	w.Header().Set("Content-Type", ctype)
 	// Force revalidation so security-relevant JS changes reach existing tabs after restart.
 	w.Header().Set("Cache-Control", "no-cache")
-	http.StripPrefix("/static/", http.FileServer(http.FS(sub))).ServeHTTP(w, r)
+
+	if compressibleType(ctype) && acceptsGzip(r) {
+		gz := cachedStaticGzip(name, data)
+		if gz != nil {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Vary", "Accept-Encoding")
+			_, _ = w.Write(gz)
+			return
+		}
+	}
+	_, _ = w.Write(data)
+}
+
+// cachedStaticGzip returns the gzip bytes for a static file, compressing and
+// caching on first use. Returns nil if compression somehow grows the file
+// (tiny inputs), so the caller falls back to the raw bytes.
+func cachedStaticGzip(name string, data []byte) []byte {
+	staticGzMu.RLock()
+	gz, ok := staticGzCache[name]
+	staticGzMu.RUnlock()
+	if ok {
+		return gz
+	}
+	gz = gzipCompress(data)
+	if len(gz) >= len(data) {
+		gz = nil // not worth it; cache the decision as nil too
+	}
+	staticGzMu.Lock()
+	staticGzCache[name] = gz
+	staticGzMu.Unlock()
+	return gz
+}
+
+// gzipCompress returns data gzipped at best compression. Used for content that
+// is compressed once and cached (static files, bundles), so ratio beats speed.
+func gzipCompress(data []byte) []byte {
+	var buf bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	_, _ = zw.Write(data)
+	_ = zw.Close()
+	return buf.Bytes()
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		if strings.EqualFold(strings.TrimSpace(strings.SplitN(part, ";", 2)[0]), "gzip") {
+			return true
+		}
+	}
+	return false
+}
+
+// compressibleType mirrors the predicate in package handlers (kept local to
+// avoid an import cycle): text/* plus a few structured types; never SSE.
+func compressibleType(ct string) bool {
+	ct = strings.ToLower(ct)
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	ct = strings.TrimSpace(ct)
+	if ct == "text/event-stream" {
+		return false
+	}
+	if strings.HasPrefix(ct, "text/") {
+		return true
+	}
+	switch ct {
+	case "application/json",
+		"application/javascript", "text/javascript",
+		"application/xml", "application/xhtml+xml",
+		"image/svg+xml",
+		"application/manifest+json",
+		"application/wasm":
+		return true
+	}
+	return false
 }
 
 // --- Asset bundling ------------------------------------------------------
@@ -65,6 +171,7 @@ func ServeStatic(w http.ResponseWriter, r *http.Request) {
 
 type assetBundle struct {
 	body    []byte
+	gz      []byte // precomputed gzip of body (built once at startup)
 	version string // first 12 hex chars of the content's SHA-256
 	ctype   string
 }
@@ -121,8 +228,14 @@ func concatAssets(sub fs.FS, matches [][][]byte, ctype string) (assetBundle, err
 		buf.Write(data)
 		buf.WriteByte('\n')
 	}
-	sum := sha256.Sum256(buf.Bytes())
-	return assetBundle{body: buf.Bytes(), version: hex.EncodeToString(sum[:])[:12], ctype: ctype}, nil
+	body := buf.Bytes()
+	sum := sha256.Sum256(body)
+	return assetBundle{
+		body:    body,
+		gz:      gzipCompress(body), // immutable bundle → compress once here.
+		version: hex.EncodeToString(sum[:])[:12],
+		ctype:   ctype,
+	}, nil
 }
 
 // ViewerHTML returns the viewer shell for the live server, with the per-file
@@ -142,20 +255,27 @@ func ViewerHTML() []byte {
 // preserves the "new JS reaches tabs after restart" property without revalidating.
 func ServeAppCSS(w http.ResponseWriter, r *http.Request) {
 	bundleOnce.Do(buildBundles)
-	serveBundle(w, appCSS)
+	serveBundle(w, r, appCSS)
 }
 
 func ServeAppJS(w http.ResponseWriter, r *http.Request) {
 	bundleOnce.Do(buildBundles)
-	serveBundle(w, appJS)
+	serveBundle(w, r, appJS)
 }
 
-func serveBundle(w http.ResponseWriter, b assetBundle) {
+func serveBundle(w http.ResponseWriter, r *http.Request, b assetBundle) {
 	if bundleErr != nil || b.body == nil {
 		http.Error(w, "bundle unavailable", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", b.ctype)
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	// Serve the gzip computed once at startup when the client accepts it.
+	if b.gz != nil && acceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Vary", "Accept-Encoding")
+		_, _ = w.Write(b.gz)
+		return
+	}
 	_, _ = w.Write(b.body)
 }
