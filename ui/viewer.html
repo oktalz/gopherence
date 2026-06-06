@@ -596,9 +596,11 @@ function sanitizeOutsideCSS(s) {
 // body and stage in sync so transitions and the slide picker overlay sit on
 // the right backdrop. Custom CSS is appended after the color so it can
 // override (e.g. background-image gradient).
-function applyOutsideColor() {
+function applyOutsideColor(slide) {
   const t = (deck && deck.theme) || {};
-  const c = t.outsideColor || '';
+  // Per-slide override wins over the deck-wide letterbox color; the deck's
+  // outside custom CSS still applies underneath (slides override color only).
+  const c = (slide && slide.outsideColor) || t.outsideColor || '';
   const css = sanitizeOutsideCSS(t.outsideCustomCSS || '');
   for (const node of [document.body, stageEl]) {
     // Wipe any previous outside-style overrides without disturbing other
@@ -1704,6 +1706,9 @@ async function renderCurrent(opts = {}) {
   // Tab title follows the slide: prefer the slide's own title, fall back
   // to the deck's, then to "slides".
   applyTabTitle(slideData && slideData.title);
+
+  // Letterbox color can be overridden per slide; fall back to deck default.
+  applyOutsideColor(slideData);
 
   // Determine transition parameters. Slide-level wins; otherwise fall back
   // to the deck-wide default. A slide explicitly set to "none" disables

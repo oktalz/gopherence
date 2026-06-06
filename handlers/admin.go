@@ -52,7 +52,7 @@ func (d *deps) adminConnections(w http.ResponseWriter, _ *http.Request) {
 // neither makes sense without a gate.
 func (d *deps) putViewerAuthMode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Mode   *string                 `json:"mode"`
+		Mode   *string                  `json:"mode"`
 		Fields *[]model.ViewerAuthField `json:"fields"`
 	}
 	if !decodeJSON(w, r, maxBodySmall, &req) {
@@ -314,6 +314,155 @@ func (d *deps) deleteViewerUser(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// listAdminUsers returns the named-admin list, hash-stripped — the hash is
+// never sent over the wire. Mirrors listViewerUsers.
+func (d *deps) listAdminUsers(w http.ResponseWriter, _ *http.Request) {
+	u, err := d.st.ReadAdminUsers()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	type adminView struct {
+		Username string `json:"username"`
+		Name     string `json:"name,omitempty"`
+		Image    string `json:"image,omitempty"`
+	}
+	views := make([]adminView, 0, len(u.Users))
+	for _, au := range u.Users {
+		views = append(views, adminView{Username: au.Username, Name: au.Name, Image: au.Image})
+	}
+	writeJSON(w, map[string]any{"users": views})
+}
+
+// addAdminUser creates or replaces a named-admin entry. Idempotent —
+// re-POSTing with the same username rotates that admin's password and updates
+// their display name / avatar. On an existing user a blank passcode keeps the
+// current password (so name/image can be edited without re-typing it); a new
+// user still requires one.
+func (d *deps) addAdminUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Passcode string `json:"passcode"`
+		Name     string `json:"name"`
+		Image    string `json:"image"`
+	}
+	if !decodeJSON(w, r, maxBodySmall, &req) {
+		return
+	}
+	username := strings.ToLower(strings.TrimSpace(req.Username))
+	if username == "" {
+		http.Error(w, "username required", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	image := strings.TrimSpace(req.Image)
+	if image != "" && !strings.HasPrefix(image, "http://") && !strings.HasPrefix(image, "https://") {
+		// Not a URL → treat it as a path into the deck's assets/ directory.
+		// Normalize `/assets/foo`, `assets/foo`, and `foo` to the canonical
+		// `assets/foo` form the rest of the app stores and resolves. Reject
+		// "../" escapes so the value can't point outside assets/.
+		rel := strings.TrimPrefix(strings.TrimPrefix(image, "/"), "assets/")
+		if rel == "" || strings.Contains(rel, "..") {
+			http.Error(w, "image must be an http(s) URL or an assets/ path", http.StatusBadRequest)
+			return
+		}
+		image = "assets/" + rel
+	}
+	u, err := d.st.ReadAdminUsers()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	idx := -1
+	for i := range u.Users {
+		if strings.EqualFold(u.Users[i].Username, username) {
+			idx = i
+			break
+		}
+	}
+	// Password rules: required for a new user; optional (keep existing) for an
+	// edit of an already-present one.
+	if req.Passcode == "" && idx < 0 {
+		http.Error(w, "passcode required for a new user", http.StatusBadRequest)
+		return
+	}
+	var hash string
+	if req.Passcode != "" {
+		if len(req.Passcode) < 6 {
+			http.Error(w, "passcode too short (min 6 chars)", http.StatusBadRequest)
+			return
+		}
+		h, err := bcrypt.GenerateFromPassword([]byte(req.Passcode), 12)
+		if err != nil {
+			httpErr(w, err)
+			return
+		}
+		hash = string(h)
+	}
+	if idx >= 0 {
+		u.Users[idx].Username = username
+		if hash != "" {
+			u.Users[idx].Hash = hash
+		}
+		u.Users[idx].Name = name
+		u.Users[idx].Image = image
+	} else {
+		u.Users = append(u.Users, store.AdminUser{Username: username, Hash: hash, Name: name, Image: image})
+	}
+	if err := d.st.WriteAdminUsers(u); err != nil {
+		httpErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// deleteAdminUser removes one named admin by username. Body: {username: "..."}.
+// Active editor sessions for that user are evicted so removal takes effect at
+// once. The shared passcode is unaffected, so the deck stays reachable.
+func (d *deps) deleteAdminUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+	}
+	if !decodeJSON(w, r, maxBodySmall, &req) {
+		return
+	}
+	username := strings.ToLower(strings.TrimSpace(req.Username))
+	if username == "" {
+		http.Error(w, "username required", http.StatusBadRequest)
+		return
+	}
+	u, err := d.st.ReadAdminUsers()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+	found := -1
+	for i := range u.Users {
+		if strings.EqualFold(u.Users[i].Username, username) {
+			found = i
+			break
+		}
+	}
+	if found < 0 {
+		http.Error(w, "no such user", http.StatusNotFound)
+		return
+	}
+	u.Users = append(u.Users[:found], u.Users[found+1:]...)
+	if err := d.st.WriteAdminUsers(u); err != nil {
+		httpErr(w, err)
+		return
+	}
+	// Evict active editor sessions for this user so removal is immediate.
+	d.authMu.Lock()
+	for tok, entry := range d.tokens {
+		if entry.role == roleEditor && strings.EqualFold(entry.username, username) {
+			delete(d.tokens, tok)
+		}
+	}
+	d.authMu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // adminHTML is the embedded /admin page. Kept here (rather than in ui/)
 // because admin.go is the only place referring to it and bundling its own
 // .html through embed adds more ceremony than it saves.
@@ -365,6 +514,37 @@ var adminHTML = []byte(`<!doctype html>
   tr.stale td .badge { opacity:0.5; }
   .toolbar { display:flex; gap:14px; align-items:center; margin-bottom:8px; font-size:13px; }
   .toolbar label { color:#aaa; cursor:pointer; }
+  /* Asset picker modal — self-contained; mirrors the editor's "pick from
+     assets/" flow but without pulling in the editor's shared component. */
+  .modal-backdrop { position:fixed; inset:0; background:rgba(0,0,0,0.6); display:none; align-items:center; justify-content:center; z-index:50; }
+  .modal-backdrop.open { display:flex; }
+  .modal { background:#1e1e1e; border:1px solid #3a3a3a; border-radius:8px; width:min(720px,90vw); max-height:80vh; display:flex; flex-direction:column; }
+  .modal header { padding:12px 16px; border-bottom:1px solid #2a2a2a; display:flex; align-items:center; gap:12px; }
+  .modal header h3 { margin:0; font-size:14px; }
+  .modal header .close { margin-left:auto; }
+  .modal .body { padding:14px 16px; overflow:auto; }
+  .asset-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:10px; }
+  .asset-tile { border:1px solid #333; border-radius:6px; padding:6px; cursor:pointer; background:#161616; display:flex; flex-direction:column; gap:6px; align-items:center; }
+  .asset-tile:hover { border-color:#007acc; }
+  .asset-tile img { width:96px; height:72px; object-fit:contain; background:#0c0c0c; border-radius:4px; }
+  .asset-tile .nm { font-size:11px; color:#bbb; word-break:break-all; text-align:center; line-height:1.2; }
+  .asset-empty { color:#888; font-size:13px; }
+  /* --- polish: centered column, card-style sections, collapsible panels --- */
+  body { background:#161616; }
+  header { background:#1c1c1c; position:sticky; top:0; z-index:10; }
+  main { max-width:1080px; margin:0 auto; gap:18px; }
+  section.card { background:#1e1e1e; border:1px solid #2c2c2c; border-radius:10px; padding:0; }
+  section.card > h2 { display:flex; align-items:center; gap:10px; margin:0; padding:14px 18px; border-bottom:1px solid #2a2a2a; }
+  section.card > h2 .chev { color:#888; font-size:11px; transition:transform .15s ease; display:inline-block; width:10px; text-align:center; }
+  section.card > h2 .h2-extra { margin-left:auto; display:flex; align-items:center; gap:10px; text-transform:none; letter-spacing:normal; }
+  section.card > h2 .h2-hint { margin-left:auto; font-size:11px; color:#777; text-transform:none; letter-spacing:normal; font-weight:400; }
+  section.collapsible > h2 { cursor:pointer; user-select:none; }
+  section.collapsible > h2:hover { background:#242424; }
+  section.collapsed > h2 { border-bottom:none; }
+  section.collapsed > h2 .chev { transform:rotate(-90deg); }
+  section:not(.collapsed) > h2 .h2-hint { display:none; }
+  section.card .section-body { padding:16px 18px; }
+  section.collapsed .section-body { display:none; }
 </style>
 </head><body>
 <header>
@@ -376,42 +556,78 @@ var adminHTML = []byte(`<!doctype html>
   </span>
 </header>
 <main>
-  <section>
-    <h2>Connections <span id="count"></span>
-      <button id="export-csv" style="float:right;margin-top:-4px;">Export CSV</button>
+  <section class="card">
+    <h2>Connections
+      <span class="h2-extra"><span id="count"></span><button id="export-csv">Export CSV</button></span>
     </h2>
-    <div id="conn-err" class="err"></div>
-    <div class="toolbar">
-      <label><input type="checkbox" id="keep-stale"> Keep entries after heartbeat stops</label>
+    <div class="section-body">
+      <div id="conn-err" class="err"></div>
+      <div class="toolbar">
+        <label><input type="checkbox" id="keep-stale"> Keep entries after heartbeat stops</label>
+      </div>
+      <table>
+        <thead><tr id="conn-head"></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
     </div>
+  </section>
+
+  <section class="card collapsible collapsed" id="sec-passcode">
+    <h2><span class="chev">▾</span>Admin Passcode <span class="h2-hint">click to reveal</span></h2>
+    <div class="section-body">
+      <div id="ap-err" class="err"></div>
+      <div class="mode-help" style="margin:-4px 0 12px;">Rotates the editor passcode stored in <code>.passcode.json</code>. You must enter the current passcode to confirm.</div>
+      <div class="row">
+        <label for="ap-old">Current</label>
+        <input type="password" id="ap-old" autocomplete="current-password" placeholder="current passcode">
+      </div>
+      <div class="row">
+        <label for="ap-new">New</label>
+        <input type="password" id="ap-new" autocomplete="new-password" placeholder="new passcode (min 6)">
+      </div>
+      <div class="row">
+        <label for="ap-new2">Confirm</label>
+        <input type="password" id="ap-new2" autocomplete="new-password" placeholder="repeat new passcode">
+        <button id="ap-save" class="primary">Change passcode</button>
+        <span id="ap-saved" class="ok"></span>
+      </div>
+    </div>
+  </section>
+
+  <section class="card collapsible collapsed" id="sec-users">
+    <h2><span class="chev">▾</span>Admin Users <span class="h2-hint">click to reveal</span></h2>
+    <div class="section-body">
+    <div id="au-err" class="err"></div>
+    <div class="mode-help" style="margin:-4px 0 12px;">Named editors, each with their own password (stored hashed in <code>.admin-users.json</code>). They open a full editor session just like the shared passcode above, but can be revoked individually — safer than sharing one secret. The shared passcode keeps working regardless. <b>Name</b> is shown in place of the email, and <b>Image URL</b> replaces the Gravatar, on presence avatars and in the Connections table.</div>
+    <div class="row">
+      <label for="au-user">Username</label>
+      <input type="text" id="au-user" placeholder="alice@example.com">
+      <input type="password" id="au-pass" placeholder="password" autocomplete="new-password">
+    </div>
+    <div class="row">
+      <label for="au-name">Name</label>
+      <input type="text" id="au-name" placeholder="Alice Smith — shown instead of email">
+    </div>
+    <div class="row">
+      <label for="au-image">Image</label>
+      <input type="text" id="au-image" placeholder="https://… or assets/… — shown instead of Gravatar">
+      <button id="au-image-browse" type="button" title="Pick from assets/">Browse…</button>
+      <button id="au-add" class="primary">Add / update</button>
+      <button id="au-clear">Clear</button>
+      <span id="au-editing" class="muted" style="font-size:12px;"></span>
+      <span id="au-saved" class="ok"></span>
+    </div>
+    <div class="mode-help" style="margin:-2px 0 10px;">New user: password required (min 6). Editing an existing user: leave password blank to keep it. Click a row to load it for editing.</div>
     <table>
-      <thead><tr id="conn-head"></tr></thead>
-      <tbody id="rows"></tbody>
+      <thead><tr><th></th><th>Name</th><th>Username</th><th></th></tr></thead>
+      <tbody id="au-rows"></tbody>
     </table>
-  </section>
-
-  <section>
-    <h2>Admin Passcode</h2>
-    <div id="ap-err" class="err"></div>
-    <div class="mode-help" style="margin:-4px 0 12px;">Rotates the editor passcode stored in <code>.passcode.json</code>. You must enter the current passcode to confirm.</div>
-    <div class="row">
-      <label for="ap-old">Current</label>
-      <input type="password" id="ap-old" autocomplete="current-password" placeholder="current passcode">
-    </div>
-    <div class="row">
-      <label for="ap-new">New</label>
-      <input type="password" id="ap-new" autocomplete="new-password" placeholder="new passcode (min 6)">
-    </div>
-    <div class="row">
-      <label for="ap-new2">Confirm</label>
-      <input type="password" id="ap-new2" autocomplete="new-password" placeholder="repeat new passcode">
-      <button id="ap-save" class="primary">Change passcode</button>
-      <span id="ap-saved" class="ok"></span>
     </div>
   </section>
 
-  <section>
-    <h2>Viewer Access</h2>
+  <section class="card collapsible collapsed" id="sec-viewer">
+    <h2><span class="chev">▾</span>Viewer Access <span class="h2-hint">click to reveal</span></h2>
+    <div class="section-body">
     <div id="va-err" class="err"></div>
     <div class="row">
       <label for="va-mode">Mode</label>
@@ -462,11 +678,50 @@ var adminHTML = []byte(`<!doctype html>
         <span id="va-fields-saved" class="ok"></span>
       </div>
     </div>
+    </div>
   </section>
 </main>
+
+<div id="au-asset-modal" class="modal-backdrop">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="Pick image from assets">
+    <header>
+      <h3>Pick image from assets/</h3>
+      <input type="file" id="au-asset-file" accept="image/*" style="display:none">
+      <div style="margin-left:auto;display:flex;gap:8px;">
+        <button id="au-asset-upload" class="primary">Upload image…</button>
+        <button id="au-asset-close">Close</button>
+      </div>
+    </header>
+    <div class="body">
+      <div id="au-asset-err" class="err"></div>
+      <div id="au-asset-grid" class="asset-grid"></div>
+    </div>
+  </div>
+</div>
+
 <script src="/static/auth.js"></script>
 <script>
   const $ = id => document.getElementById(id);
+
+  // ---------- Collapsible sections ----------
+  // Admin Passcode, Admin Users and Viewer Access start collapsed (sensitive
+  // or rarely touched); clicking the header toggles them. The data behind them
+  // still loads on page load — it's just hidden until revealed. Per-section
+  // open/closed state is remembered per browser in localStorage, keyed by the
+  // section id, so a chosen layout sticks across reloads. Sections fall back to
+  // their authored (collapsed) default when no preference is stored.
+  const collapseKey = id => 'slides.admin.collapsed.' + id;
+  document.querySelectorAll('section.collapsible').forEach(sec => {
+    let saved = null;
+    try { saved = localStorage.getItem(collapseKey(sec.id)); } catch {}
+    if (saved === '1') sec.classList.add('collapsed');
+    else if (saved === '0') sec.classList.remove('collapsed');
+    const h = sec.querySelector('h2');
+    if (h) h.addEventListener('click', () => {
+      const collapsed = sec.classList.toggle('collapsed');
+      try { localStorage.setItem(collapseKey(sec.id), collapsed ? '1' : '0'); } catch {}
+    });
+  });
 
   // ---------- Connections ----------
   // lastSnapshot is the freshest server response; CSV export reads from
@@ -558,7 +813,7 @@ var adminHTML = []byte(`<!doctype html>
     }
     const ua = c.ua || {};
     switch (key) {
-      case 'username': return (c.username || '').toLowerCase();
+      case 'username': return (c.displayName || c.username || '').toLowerCase();
       case 'role':     return (c.role || '').toLowerCase();
       case 'device':   return (ua.device || '').toLowerCase();
       case 'os':       return (ua.os || '').toLowerCase();
@@ -612,7 +867,11 @@ var adminHTML = []byte(`<!doctype html>
         if (html) td.innerHTML = html; else td.textContent = text;
         return td;
       };
-      tr.appendChild(make(c.username || '(anon)'));
+      // Show the configured display name when present; keep the email as a
+      // hover title so the operator can still see the underlying account.
+      const userTd = make(c.displayName || c.username || '(anon)');
+      if (c.displayName && c.username) userTd.title = c.username;
+      tr.appendChild(userTd);
       const roleTd = make(null, '<span class="badge">' + (c.role || '?') + '</span>');
       roleTd.classList.add('role-cell');
       tr.appendChild(roleTd);
@@ -682,7 +941,7 @@ var adminHTML = []byte(`<!doctype html>
     return s;
   }
   function buildCSV(snap) {
-    const fixedCols = ['username','role','device','os','browser','slideId','lastSeen','lastSeenISO','userAgent','sessionId'];
+    const fixedCols = ['username','name','role','device','os','browser','slideId','lastSeen','lastSeenISO','userAgent','sessionId'];
     const extraCols = currentFields.map(f => f.name);
     const lines = [fixedCols.concat(extraCols).join(',')];
     (snap && snap.connections || []).forEach(c => {
@@ -690,6 +949,7 @@ var adminHTML = []byte(`<!doctype html>
       const iso = c.lastSeen ? new Date(c.lastSeen).toISOString() : '';
       const row = [
         csvCell(c.username),
+        csvCell(c.displayName),
         csvCell(c.role),
         csvCell(ua.device),
         csvCell(ua.os),
@@ -870,6 +1130,187 @@ var adminHTML = []byte(`<!doctype html>
     } catch (e) { $('ap-err').textContent = e.message; }
   };
 
+  // ---------- Admin users ----------
+  // Build the little round avatar shown in the admin-users table: the
+  // explicit image when set, else a Gravatar from the email, else a colored
+  // letter. Mirrors the editor's presence-avatar fallback chain.
+  // resolveImg maps a stored avatar value to a fetchable URL: http(s)/data
+  // and absolute paths pass through; everything else is an assets/ path
+  // served under /assets/. Mirrors the editor's assetDisplayURL.
+  function resolveImg(p) {
+    if (!p) return '';
+    if (/^(https?:|data:)/i.test(p)) return p;
+    if (p.startsWith('/')) return p;
+    return '/assets/' + p.replace(/^assets\//, '');
+  }
+
+  function auAvatar(u) {
+    const span = document.createElement('span');
+    span.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:#2a2a2a;color:#ddd;font-size:11px;overflow:hidden;';
+    span.textContent = ((u.name || u.username || '?').trim()[0] || '?').toUpperCase();
+    const src = u.image ? resolveImg(u.image) : gravatarFor(u.username);
+    if (src) {
+      const img = document.createElement('img');
+      img.src = src; img.alt = '';
+      img.style.cssText = 'width:100%;height:100%;object-fit:cover;';
+      img.onerror = () => img.remove();
+      span.textContent = '';
+      span.appendChild(img);
+    }
+    return span;
+  }
+
+  // gravatarFor returns a synchronous Gravatar URL when crypto.subtle is
+  // available, else ''. The admin page is same-origin over the editor's
+  // secure context, so this resolves in practice. Cached per email.
+  const gravatarCache = new Map();
+  function gravatarFor(email) {
+    if (!email || !email.includes('@')) return '';
+    const key = email.trim().toLowerCase();
+    if (gravatarCache.has(key)) return gravatarCache.get(key);
+    gravatarCache.set(key, '');
+    if (!window.crypto || !window.crypto.subtle) return '';
+    window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)).then(buf => {
+      const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+      gravatarCache.set(key, 'https://www.gravatar.com/avatar/' + hex + '?s=48&d=mp');
+      refreshAdminUsers();
+    }).catch(() => {});
+    return '';
+  }
+
+  function loadAdminUser(u) {
+    $('au-user').value  = u.username || '';
+    $('au-name').value  = u.name || '';
+    $('au-image').value = u.image || '';
+    $('au-pass').value  = '';
+    $('au-pass').placeholder = 'leave blank to keep current';
+    $('au-err').textContent = '';
+    // Make it obvious we're editing, not adding: relabel the save button and
+    // surface which user is being edited.
+    $('au-add').textContent = 'Update';
+    $('au-editing').textContent = 'editing ' + (u.name || u.username);
+  }
+
+  async function refreshAdminUsers() {
+    try {
+      const r = await SlidesAuth.authedFetch('/api/admin/users');
+      if (!r.ok) { $('au-err').textContent = 'load users: ' + r.status; return; }
+      const j = await r.json();
+      const tbody = $('au-rows');
+      tbody.innerHTML = '';
+      (j.users || []).forEach(u => {
+        // Tolerate the legacy bare-string shape just in case.
+        if (typeof u === 'string') u = { username: u };
+        const tr = document.createElement('tr');
+        tr.style.cursor = 'pointer';
+        tr.title = 'Click to edit';
+        const tdAv = document.createElement('td'); tdAv.appendChild(auAvatar(u));
+        const tdName = document.createElement('td'); tdName.textContent = u.name || '—';
+        if (!u.name) tdName.className = 'muted';
+        const tdUser = document.createElement('td'); tdUser.textContent = u.username;
+        tr.onclick = (e) => { if (e.target.tagName !== 'BUTTON') loadAdminUser(u); };
+        const tdA = document.createElement('td');
+        const btn = document.createElement('button');
+        btn.className = 'danger'; btn.textContent = 'Remove';
+        btn.onclick = async () => {
+          const ok = confirm('Remove admin "' + (u.name || u.username) + '"? Their active editor session ends immediately. The shared passcode still works.');
+          if (!ok) return;
+          const rr = await SlidesAuth.authedFetch('/api/admin/users', {
+            method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: u.username }),
+          });
+          if (rr.ok) refreshAdminUsers(); else $('au-err').textContent = await rr.text();
+        };
+        tdA.appendChild(btn);
+        tr.appendChild(tdAv); tr.appendChild(tdName); tr.appendChild(tdUser); tr.appendChild(tdA);
+        tbody.appendChild(tr);
+      });
+    } catch (e) { $('au-err').textContent = e.message; }
+  }
+
+  $('au-clear').onclick = () => {
+    $('au-user').value = ''; $('au-name').value = ''; $('au-image').value = ''; $('au-pass').value = '';
+    $('au-pass').placeholder = 'password'; $('au-err').textContent = '';
+    $('au-add').textContent = 'Add / update'; $('au-editing').textContent = '';
+  };
+
+  $('au-add').onclick = async () => {
+    const username = $('au-user').value.trim().toLowerCase();
+    const pass     = $('au-pass').value;
+    const name     = $('au-name').value.trim();
+    const image    = $('au-image').value.trim();
+    $('au-err').textContent = '';
+    if (!username) { $('au-err').textContent = 'Username required.'; return; }
+    // Allow http(s) URLs or assets/ paths; reject other schemes (data:, etc).
+    if (image && /^[a-z][a-z0-9+.-]*:/i.test(image) && !/^https?:/i.test(image)) {
+      $('au-err').textContent = 'Image must be an http(s) URL or an assets/ path.'; return;
+    }
+    if (pass && pass.length < 6) { $('au-err').textContent = 'Password too short (min 6).'; return; }
+    try {
+      const r = await SlidesAuth.authedFetch('/api/admin/users', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, passcode: pass, name, image }),
+      });
+      if (!r.ok) { $('au-err').textContent = await r.text(); return; }
+      $('au-clear').onclick();
+      flash('au-saved', 'saved');
+      refreshAdminUsers();
+    } catch (e) { $('au-err').textContent = e.message; }
+  };
+
+  // ---------- Admin-user avatar: pick from assets/ ----------
+  // Self-contained image picker: lists the deck's image assets in a modal
+  // grid; clicking one drops its assets/ path into the Image field.
+  function closeAuAssets() { $('au-asset-modal').classList.remove('open'); }
+  $('au-image-browse').onclick = () => openAuAssets();
+  $('au-asset-close').onclick = closeAuAssets;
+  // Upload straight into assets/ from the picker, then select the result.
+  $('au-asset-upload').onclick = () => $('au-asset-file').click();
+  $('au-asset-file').onchange = async () => {
+    const inp = $('au-asset-file');
+    const f = inp.files && inp.files[0];
+    inp.value = '';
+    if (!f) return;
+    $('au-asset-err').textContent = 'Uploading ' + f.name + '…';
+    try {
+      const fd = new FormData();
+      fd.append('file', f);
+      const r = await SlidesAuth.authedFetch('/api/upload', { method: 'POST', body: fd });
+      if (!r.ok) { $('au-asset-err').textContent = 'upload failed: ' + (await r.text() || r.status); return; }
+      const j = await r.json();
+      $('au-image').value = j.path || '';
+      closeAuAssets();
+    } catch (e) { $('au-asset-err').textContent = e.message; }
+  };
+  $('au-asset-modal').addEventListener('click', e => { if (e.target === $('au-asset-modal')) closeAuAssets(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAuAssets(); });
+
+  async function openAuAssets() {
+    const grid = $('au-asset-grid');
+    $('au-asset-err').textContent = '';
+    grid.innerHTML = '<div class="asset-empty">Loading…</div>';
+    $('au-asset-modal').classList.add('open');
+    try {
+      const r = await SlidesAuth.authedFetch('/api/assets');
+      if (!r.ok) { $('au-asset-err').textContent = 'load assets: ' + r.status; grid.innerHTML = ''; return; }
+      const imgs = (await r.json() || []).filter(a => a.isImage);
+      grid.innerHTML = '';
+      if (imgs.length === 0) { grid.innerHTML = '<div class="asset-empty">No image assets in this deck. Add images via the editor first.</div>'; return; }
+      imgs.forEach(a => {
+        const tile = document.createElement('div');
+        tile.className = 'asset-tile';
+        tile.title = a.path;
+        const img = document.createElement('img');
+        img.src = resolveImg(a.path); img.alt = a.name; img.loading = 'lazy';
+        img.onerror = () => { img.style.visibility = 'hidden'; };
+        const nm = document.createElement('div'); nm.className = 'nm'; nm.textContent = a.name;
+        tile.appendChild(img); tile.appendChild(nm);
+        tile.onclick = () => { $('au-image').value = a.path; closeAuAssets(); };
+        grid.appendChild(tile);
+      });
+    } catch (e) { $('au-asset-err').textContent = e.message; grid.innerHTML = ''; }
+  }
+
   $('va-shared-save').onclick = async () => {
     const pass = $('va-shared-pass').value;
     if (!pass || pass.length < 6) { $('va-err').textContent = 'Passcode too short.'; return; }
@@ -934,6 +1375,6 @@ var adminHTML = []byte(`<!doctype html>
   };
 
   loadStatus();
+  refreshAdminUsers();
 </script>
 </body></html>`)
-

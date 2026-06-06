@@ -17,15 +17,16 @@ import (
 )
 
 const (
-	deckFile         = "deck.json"
-	passcodeFile     = ".passcode.json"
-	viewerPassFile   = ".viewer-passcode.json"
-	viewerUsersFile  = ".viewer-users.json"
-	slidesDir        = "slides"
-	assetsDir        = "assets"
-	historyDir       = ".history" // sibling of slides/, holds versioned snapshots
-	deckPerm         = 0o644
-	deckDPerm        = 0o755
+	deckFile        = "deck.json"
+	passcodeFile    = ".passcode.json"
+	adminUsersFile  = ".admin-users.json"
+	viewerPassFile  = ".viewer-passcode.json"
+	viewerUsersFile = ".viewer-users.json"
+	slidesDir       = "slides"
+	assetsDir       = "assets"
+	historyDir      = ".history" // sibling of slides/, holds versioned snapshots
+	deckPerm        = 0o644
+	deckDPerm       = 0o755
 
 	// historyKeep is the number of past versions retained per entity (slide or
 	// deck). Older versions are pruned after each write. Slides are small JSON,
@@ -49,8 +50,8 @@ type Passcode struct {
 }
 
 var (
-	ErrNotFound         = errors.New("not found")
-	ErrVersionMismatch  = errors.New("version mismatch")
+	ErrNotFound        = errors.New("not found")
+	ErrVersionMismatch = errors.New("version mismatch")
 )
 
 // readSlideVersion returns the on-disk Version field for id, or 0 if the file
@@ -278,6 +279,63 @@ func (s *Store) WritePasscode(p Passcode) error {
 	// Ensure passcode file is gitignored so credentials don't get committed.
 	if err := s.ensureGitignore(passcodeFile); err != nil {
 		log.Printf("warn: passcode written but .gitignore update failed: %v", err)
+	}
+	return nil
+}
+
+// AdminUser is one entry in .admin-users.json — a named editor with their own
+// bcrypt-hashed password. Same shape as ViewerUser, but these credentials open
+// an editor (full-access) session, not a viewer one. The username is the
+// lookup key and becomes the session's authoritative identity.
+type AdminUser struct {
+	Username string `json:"username"`
+	Hash     string `json:"hash"` // bcrypt
+	// Name is an optional display name shown in place of the email/username
+	// wherever the user surfaces (presence avatars, admin connections list).
+	// Empty falls back to the username.
+	Name string `json:"name,omitempty"`
+	// Image is an optional avatar URL shown instead of the Gravatar derived
+	// from the username. Empty falls back to Gravatar, then a letter avatar.
+	Image string `json:"image,omitempty"`
+}
+
+// AdminUsers is the on-disk shape of .admin-users.json — a list of named admin
+// users. They authenticate alongside the shared .passcode.json: either secret
+// opens an editor session, but a per-user password is individually revocable
+// without rotating the shared passcode.
+type AdminUsers struct {
+	Users []AdminUser `json:"users"`
+}
+
+// ReadAdminUsers returns the named-admin list. Missing file → empty list, not
+// an error (a deck without named admins just uses the shared passcode).
+func (s *Store) ReadAdminUsers() (AdminUsers, error) {
+	var u AdminUsers
+	b, err := os.ReadFile(filepath.Join(s.root, adminUsersFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return u, nil
+	}
+	if err != nil {
+		return u, err
+	}
+	if err := json.Unmarshal(b, &u); err != nil {
+		return u, fmt.Errorf("decode admin users: %w", err)
+	}
+	return u, nil
+}
+
+func (s *Store) WriteAdminUsers(u AdminUsers) error {
+	m := s.lockFor("@admin-users")
+	m.Lock()
+	defer m.Unlock()
+	if u.Users == nil {
+		u.Users = []AdminUser{}
+	}
+	if err := writeJSONAtomic(filepath.Join(s.root, adminUsersFile), u); err != nil {
+		return err
+	}
+	if err := s.ensureGitignore(adminUsersFile); err != nil {
+		log.Printf("warn: admin users written but .gitignore update failed: %v", err)
 	}
 	return nil
 }

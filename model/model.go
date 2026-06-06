@@ -223,7 +223,11 @@ type Slide struct {
 	// Theme.CustomCSS. Use this for things the structured fields can't
 	// express, e.g. `background-image: radial-gradient(...);`.
 	CustomCSS string    `json:"customCSS,omitempty"`
-	Elements  []Element `json:"elements"`
+	// OutsideColor overrides the deck Theme.OutsideColor (the letterbox area the
+	// viewer paints around the scaled canvas) for this slide only. Empty falls
+	// back to the deck default, then the viewer's built-in #111.
+	OutsideColor string    `json:"outsideColor,omitempty"`
+	Elements     []Element `json:"elements"`
 	// Actions is the slide-level animation timeline. Each entry targets one
 	// element by ID via SlideAction.Target. Trigger="init" entries are applied
 	// instantly to the target's base state before the playable timeline runs.

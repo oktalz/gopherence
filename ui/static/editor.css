@@ -1252,6 +1252,23 @@ html, body {
   line-height: 1.35;
 }
 
+/* Inline markdown `code` and ==highlight==. Scoped to bare elements (no
+ * class) so Prism's `code.language-*` in code blocks is never touched.
+ * Must match viewer.css / print.html so the canvas previews what ships. */
+.el code:not([class]) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  background: rgba(135, 131, 120, 0.18);
+  padding: 0.1em 0.35em;
+  border-radius: 0.3em;
+}
+.el mark {
+  background: #fef08a;
+  color: #1a1a1a;
+  padding: 0.05em 0.2em;
+  border-radius: 0.2em;
+}
+
 /* ── Floating actions panel ─────────────────────────────────────────────── */
 
 .actions-panel {

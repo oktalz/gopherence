@@ -26,6 +26,13 @@ type PresenceState struct {
 	SessionID string `json:"sessionId"`
 	// Username is the audit-only identifier the user logged in with.
 	Username string `json:"username"`
+	// DisplayName is the named admin's configured display name, looked up
+	// server-side from the username. Empty for shared-passcode/viewer logins
+	// or admins who haven't set one — clients fall back to Username.
+	DisplayName string `json:"displayName,omitempty"`
+	// Image is the named admin's configured avatar URL, looked up server-side
+	// from the username. Empty falls back to a Gravatar derived from Username.
+	Image string `json:"image,omitempty"`
 	// Color is the deterministic per-user color (hex), picked client-side
 	// from a hash of the username so all of a user's tabs share it.
 	Color string `json:"color,omitempty"`
@@ -131,16 +138,19 @@ func (d *deps) presenceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing sessionId", http.StatusBadRequest)
 		return
 	}
+	displayName, image := d.adminIdentity(username)
 	st := PresenceState{
-		SessionID: req.SessionID,
-		Username:  username,
-		Color:     req.Color,
-		SlideID:   req.SlideID,
-		Selection: req.Selection,
-		LastSeen:  time.Now().UnixMilli(),
-		Role:      role,
-		UA:        ParseUA(r.Header.Get("User-Agent")),
-		Fields:    d.fieldsFromRequest(r),
+		SessionID:   req.SessionID,
+		Username:    username,
+		DisplayName: displayName,
+		Image:       image,
+		Color:       req.Color,
+		SlideID:     req.SlideID,
+		Selection:   req.Selection,
+		LastSeen:    time.Now().UnixMilli(),
+		Role:        role,
+		UA:          ParseUA(r.Header.Get("User-Agent")),
+		Fields:      d.fieldsFromRequest(r),
 	}
 	d.presMu.Lock()
 	d.presStates[req.SessionID] = st
@@ -241,4 +251,3 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
-

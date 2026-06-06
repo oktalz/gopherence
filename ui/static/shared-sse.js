@@ -211,8 +211,22 @@
         bcPost({ kind: 'event', from: TAB_ID, channel, event: eventName, data });
       });
     });
-    // Browser auto-reconnects on error; nothing else to do.
-    es.onerror = () => {};
+    // The browser auto-reconnects on a *transient* drop, but a CLOSED state is
+    // terminal — it happens when the server returns an error status (e.g. mid
+    // restart) or the connect was unauthenticated (token not ready yet). In
+    // that case nothing reopens the stream and followers stop getting events
+    // (the "admin shows presence, editor doesn't" symptom). Reopen it ourselves
+    // with a freshly built URL (which re-reads the current token) after a short
+    // backoff, as long as something still wants this channel.
+    es.onerror = () => {
+      if (es.readyState !== 2 /* EventSource.CLOSED */) return; // transient; let the browser retry
+      if (sources[channel] !== es) return;                     // already replaced
+      delete sources[channel];
+      try { es.close(); } catch {}
+      setTimeout(() => {
+        if (amLeader && totalRefs(channel) > 0) openStream(channel);
+      }, 1500);
+    };
   }
 
   function closeStream(channel) {

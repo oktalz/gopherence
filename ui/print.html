@@ -117,6 +117,21 @@
     text-shadow: none;
     line-height: 1.35;
   }
+  /* Inline markdown `code` and ==highlight==; bare-element scoped so Prism
+   * code blocks are untouched. Matches viewer.css / editor.css. */
+  .el code:not([class]) {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9em;
+    background: rgba(135, 131, 120, 0.18);
+    padding: 0.1em 0.35em;
+    border-radius: 0.3em;
+  }
+  .el mark {
+    background: #fef08a;
+    color: #1a1a1a;
+    padding: 0.05em 0.2em;
+    border-radius: 0.2em;
+  }
   .page-num {
     position: absolute;
     right: 1.5%;

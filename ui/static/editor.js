@@ -1200,6 +1200,28 @@ function gravatarURL(email) {
   return null;
 }
 
+// avatarLabel returns the human-facing name for a presence user: the admin's
+// configured display name when set, otherwise the login username/email.
+function avatarLabel(u) {
+  return (u && (u.displayName || u.username)) || '?';
+}
+
+// avatarImageURL returns the image to layer over the letter fallback: the
+// admin's explicit avatar when set (an http(s) URL or an assets/ path, both
+// resolved to a fetchable URL the same way slide images are), otherwise the
+// Gravatar derived from their email (which may be null until the SHA-256
+// digest resolves).
+function avatarImageURL(u) {
+  if (u && u.image) {
+    const p = u.image;
+    // http(s)/data and root-absolute paths pass through; an `assets/…` value
+    // (how admin stores avatars) maps to `/assets/…` — don't double-prefix it.
+    if (/^(https?:|data:|\/)/i.test(p)) return p;
+    return '/assets/' + p.replace(/^assets\//, '');
+  }
+  return gravatarURL(u && u.username);
+}
+
 function hslToHex(h, s, l) {
   s /= 100; l /= 100;
   const k = n => (n + h / 30) % 12;
@@ -1216,10 +1238,12 @@ async function ensurePresence() {
   try {
     const meRes = await af('/api/me');
     if (!meRes.ok) return;            // unauthenticated — silently skip
-    const { username } = await meRes.json();
+    const { username, displayName, image } = await meRes.json();
     presence.me = {
       sessionId: SLIDES_ORIGIN,
       username,
+      displayName: displayName || '',
+      image: image || '',
       color: colorFromIdentity(username),
     };
   } catch {
@@ -1249,6 +1273,12 @@ async function ensurePresence() {
   // ~3 retries of slack before the server drops us on a flaky network).
   sendPresenceHeartbeat();
   presence.hbInterval = setInterval(sendPresenceHeartbeat, 30000);
+
+  // Paint immediately so our own avatar shows without waiting for someone
+  // else's event. The SSE listener filters our own echo *before* it would
+  // call renderPresence, so a lone editor would otherwise see an empty strip
+  // until another user appears.
+  renderPresence();
 
   // Best-effort tell-everyone-we-left on tab close. sendBeacon is fire-and-
   // forget and survives the page unload that breaks normal fetch.
@@ -1301,6 +1331,8 @@ function renderPresence() {
     list.push({
       sessionId: presence.me.sessionId,
       username: presence.me.username,
+      displayName: presence.me.displayName,
+      image: presence.me.image,
       color: presence.me.color,
       slideId: state.currentID || '',
       isSelf: true,
@@ -1319,14 +1351,15 @@ function renderPresence() {
     // loads successfully we layer it on top via an absolutely positioned
     // <img>. If the image errors out (offline, CSP, no avatar) we just
     // remove it and the letter shows through.
-    a.textContent = (u.username || '?').slice(0, 1);
+    const label = avatarLabel(u);
+    a.textContent = label.slice(0, 1);
     const suffix = u.isSelf
       ? ' (you)'
       : u.slideId === state.currentID
         ? ' (this slide)'
         : u.slideId ? ' (another slide)' : '';
-    a.title = `${u.username || 'unknown'}${suffix}`;
-    const gURL = gravatarURL(u.username);
+    a.title = `${label}${suffix}`;
+    const gURL = avatarImageURL(u);
     if (gURL) {
       const img = document.createElement('img');
       img.src = gURL;
@@ -1367,7 +1400,7 @@ function renderPresenceRings() {
       const tag = document.createElement('div');
       tag.className = 'presence-ring-tag';
       tag.style.background = u.color || '#888';
-      tag.textContent = u.username || '?';
+      tag.textContent = avatarLabel(u);
       ring.appendChild(tag);
       scaler.appendChild(ring);
     }
@@ -1398,9 +1431,9 @@ function renderPresenceRailDots() {
       const av = document.createElement('span');
       av.className = 'thumb-presence-avatar';
       av.style.background = u.color || '#888';
-      av.textContent = (u.username || '?').slice(0, 1);
-      av.title = u.username || '?';
-      const gURL = gravatarURL(u.username);
+      av.textContent = avatarLabel(u).slice(0, 1);
+      av.title = avatarLabel(u);
+      const gURL = avatarImageURL(u);
       if (gURL) {
         const img = document.createElement('img');
         img.src = gURL;
@@ -1915,6 +1948,10 @@ function renderCanvas(skipFit) {
   // connectors track shapes during drag/resize (this runs every repaint).
   reflowLines();
   scaler.style.background = sl.background?.color || '#ffffff';
+  // Preview the letterbox color around the canvas: per-slide override, else the
+  // deck default. Empty resets to the editor's default backdrop.
+  const stageEl = document.querySelector('.canvas-stage');
+  if (stageEl) stageEl.style.background = sl.outsideColor || state.deck?.theme?.outsideColor || '';
   if (sl.background?.image) {
     scaler.style.backgroundImage = `url('${assetDisplayURL(sl.background.image)}')`;
     scaler.style.backgroundSize = 'cover';
@@ -5348,6 +5385,11 @@ function slideInspectorHTML(sl) {
       ${colorPickerHTML('i-bg', sl.background?.color || '#ffffff')}
     </div></div>
     <div class="row"><div style="flex:1">
+      <label>Outside (letterbox) color</label>
+      ${colorPickerHTML('i-outside', sl.outsideColor || '', 'Default (deck)')}
+      <div class="empty-msg">Color of the area around the canvas in the viewer, for this slide only. Empty = use the deck letterbox color.</div>
+    </div></div>
+    <div class="row"><div style="flex:1">
       <label>Background image (asset path or URL)</label>
       <div class="inline-pick">
         <input type="text" id="i-bgimg" value="${escAttr(sl.background?.image || '')}">
@@ -5600,6 +5642,10 @@ function wireSlideInspector(sl) {
   wireColorPicker('i-bg', val => {
     sl.background = sl.background || {};
     sl.background.color = val;
+    markDirty(); renderCanvas();
+  });
+  wireColorPicker('i-outside', val => {
+    if (val) sl.outsideColor = val; else delete sl.outsideColor;
     markDirty(); renderCanvas();
   });
   $('i-bgimg').oninput = () => {

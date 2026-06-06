@@ -377,6 +377,12 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	// requires re-proving the current passcode in the body.
 	mux.HandleFunc("POST /api/passcode/change", d.auth(d.changeAdminPasscode))
 
+	// Named admin users: each opens an editor session with their own password,
+	// alongside the shared passcode. Editor-only management.
+	mux.HandleFunc("GET /api/admin/users", d.auth(d.listAdminUsers))
+	mux.HandleFunc("POST /api/admin/users", d.auth(d.addAdminUser))
+	mux.HandleFunc("DELETE /api/admin/users", d.auth(d.deleteAdminUser))
+
 	// Viewer-auth administration (editor-only).
 	mux.HandleFunc("PUT /api/deck/viewer-auth", d.auth(d.putViewerAuthMode))
 	mux.HandleFunc("POST /api/viewer/passcode", d.auth(d.putViewerPasscode))
@@ -678,6 +684,67 @@ func (d *deps) passcodeStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]any{"set": set})
 }
 
+// decoyBcryptHash is a syntactically valid but unmatchable bcrypt hash. We run
+// a compare against it when a supplied username has no admin-user entry, so the
+// response time of an unknown username matches that of a known one — closing a
+// user-enumeration side channel.
+const decoyBcryptHash = "$2a$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalidi"
+
+// matchEditorCredential authenticates an editor login. Two credentials open an
+// editor session:
+//
+//   - the shared passcode in .passcode.json — accepted with ANY username, which
+//     is audit-only (the historical behavior; the passcode is the master key);
+//   - a named entry in .admin-users.json — the username is the lookup key and
+//     the per-user bcrypt password must match. This identity is authoritative
+//     and individually revocable without rotating the shared passcode.
+//
+// Returns (canonicalUsername, matched, configured, err). configured is false
+// only when neither a shared passcode nor any admin user exists, letting the
+// caller distinguish "not set up" from "wrong credential". The shared check
+// runs first so its timing profile is unchanged; an unknown admin username
+// triggers a decoy compare so timing doesn't reveal which accounts exist.
+func (d *deps) matchEditorCredential(suppliedUser, suppliedPass string) (username string, matched, configured bool, err error) {
+	p, set, err := d.st.ReadPasscode()
+	if err != nil {
+		return "", false, false, err
+	}
+	users, err := d.st.ReadAdminUsers()
+	if err != nil {
+		return "", false, false, err
+	}
+	configured = set || len(users.Users) > 0
+
+	// Shared passcode: master key, any username (audit-only).
+	if set && bcrypt.CompareHashAndPassword([]byte(p.Hash), []byte(suppliedPass)) == nil {
+		u := strings.TrimSpace(suppliedUser)
+		if u == "" {
+			u = p.Username
+		}
+		return u, true, configured, nil
+	}
+
+	// Named admin user with their own password.
+	uname := strings.ToLower(strings.TrimSpace(suppliedUser))
+	var match *store.AdminUser
+	if uname != "" {
+		for i := range users.Users {
+			if strings.EqualFold(users.Users[i].Username, uname) {
+				match = &users.Users[i]
+				break
+			}
+		}
+	}
+	if match == nil {
+		_ = bcrypt.CompareHashAndPassword([]byte(decoyBcryptHash), []byte(suppliedPass))
+		return "", false, configured, nil
+	}
+	if bcrypt.CompareHashAndPassword([]byte(match.Hash), []byte(suppliedPass)) != nil {
+		return "", false, configured, nil
+	}
+	return match.Username, true, configured, nil
+}
+
 // passcodeVerify checks the passcode and (on success) issues a session token.
 // The provided username is accepted as-is — the bcrypt comparison is the
 // authoritative gate. Username is logged for audit.
@@ -709,16 +776,16 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
-	p, set, err := d.st.ReadPasscode()
+	username, ok, configured, err := d.matchEditorCredential(req.Username, req.Passcode)
 	if err != nil {
 		httpErr(w, err)
 		return
 	}
-	if !set {
+	if !configured {
 		http.Error(w, "passcode not configured", http.StatusUnauthorized)
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(p.Hash), []byte(req.Passcode)); err != nil {
+	if !ok {
 		// Mask timing differences between failure branches.
 		time.Sleep(150 * time.Millisecond)
 		d.verifyRL.recordFailure(ip, time.Now())
@@ -726,11 +793,7 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.verifyRL.recordSuccess(ip, time.Now())
-	username := strings.TrimSpace(req.Username)
-	if username == "" {
-		username = p.Username
-	}
-	log.Printf("auth: passcode accepted for user=%q (stored=%q)", username, p.Username)
+	log.Printf("auth: editor login accepted for user=%q", username)
 	tok, csrf := d.issueToken(username)
 	// Page-gate marker so /editor loads without an API call. Not a session.
 	d.issuePageGate(w)
@@ -795,14 +858,40 @@ func (d *deps) identityFromRequest(r *http.Request) (string, string, bool) {
 }
 
 // me returns the authenticated user's identity. Used by the editor to
-// label its presence broadcasts. Unauthenticated → 401.
+// label its presence broadcasts. Unauthenticated → 401. When the user is a
+// named admin, their configured display name and avatar URL ride along so the
+// editor can render the same "name instead of email / image instead of
+// Gravatar" treatment for the user's own avatar.
 func (d *deps) me(w http.ResponseWriter, r *http.Request) {
 	name, ok := d.usernameFromRequest(r)
 	if !ok {
 		http.Error(w, "unauthenticated", http.StatusUnauthorized)
 		return
 	}
-	writeJSON(w, map[string]string{"username": name})
+	display, image := d.adminIdentity(name)
+	writeJSON(w, map[string]string{"username": name, "displayName": display, "image": image})
+}
+
+// adminIdentity returns the configured display name and avatar URL for a named
+// admin, looked up by username (case-insensitive). Both are empty when the
+// user has no admin record (e.g. shared-passcode logins) or hasn't set them —
+// callers fall back to the username and Gravatar respectively. Errors reading
+// the file are swallowed: identity decoration is best-effort, never fatal.
+func (d *deps) adminIdentity(username string) (name, image string) {
+	u := strings.TrimSpace(username)
+	if u == "" {
+		return "", ""
+	}
+	users, err := d.st.ReadAdminUsers()
+	if err != nil {
+		return "", ""
+	}
+	for i := range users.Users {
+		if strings.EqualFold(users.Users[i].Username, u) {
+			return users.Users[i].Name, users.Users[i].Image
+		}
+	}
+	return "", ""
 }
 
 func (d *deps) issueToken(username string) (token, csrf string) {
@@ -3160,17 +3249,17 @@ func writeJSON(w http.ResponseWriter, v any) {
 //
 // Sized in three buckets:
 //   - small:  control-plane and reference-only payloads (auth, ids, splice
-//             coords, presence, slide-goto, terminal command). 64 KiB is
-//             plenty for any of these.
+//     coords, presence, slide-goto, terminal command). 64 KiB is
+//     plenty for any of these.
 //   - large:  slide / deck JSON and code-file content. 4 MiB easily fits a
-//             dense slide with hundreds of elements or a multi-thousand-line
-//             code file; legitimate use never reaches it.
+//     dense slide with hundreds of elements or a multi-thousand-line
+//     code file; legitimate use never reaches it.
 //   - upload: multipart asset uploads (images, audio, video). Already capped
-//             via ParseMultipartForm; same cap reused here for consistency.
+//     via ParseMultipartForm; same cap reused here for consistency.
 const (
-	maxBodySmall  int64 = 64 << 10  // 64 KiB
-	maxBodyLarge  int64 = 4 << 20   // 4 MiB
-	maxBodyUpload int64 = 64 << 20  // 64 MiB
+	maxBodySmall  int64 = 64 << 10 // 64 KiB
+	maxBodyLarge  int64 = 4 << 20  // 4 MiB
+	maxBodyUpload int64 = 64 << 20 // 64 MiB
 )
 
 // decodeJSON wraps r.Body with http.MaxBytesReader, then decodes into out.

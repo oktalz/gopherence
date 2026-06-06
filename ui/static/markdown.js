@@ -207,6 +207,7 @@
     s = s.replace(/\*(.*?)\*/g, '<em>$1</em>');
     s = s.replace(/_(.*?)_/g, '<em>$1</em>');
     s = s.replace(/~~(.*?)~~/g, '<del>$1</del>');
+    s = s.replace(/==(.*?)==/g, '<mark>$1</mark>');
 
     // Restore: escapes → literal char, code → <code>, math → <span class="el-math-inline">
     for (const [k, v] of Object.entries(escapedTokens)) {

@@ -245,6 +245,7 @@ var (
 	reItalic1     = regexp.MustCompile(`\*(.*?)\*`)
 	reItalic2     = regexp.MustCompile(`_(.*?)_`)
 	reStrike      = regexp.MustCompile(`~~(.*?)~~`)
+	reHighlight   = regexp.MustCompile(`==(.*?)==`)
 )
 
 func renderInlineMarkdown(s string) string {
@@ -300,6 +301,7 @@ func renderInlineMarkdown(s string) string {
 	s = reItalic1.ReplaceAllString(s, `<em>$1</em>`)
 	s = reItalic2.ReplaceAllString(s, `<em>$1</em>`)
 	s = reStrike.ReplaceAllString(s, `<del>$1</del>`)
+	s = reHighlight.ReplaceAllString(s, `<mark>$1</mark>`)
 
 	// Restore placeholders; substitution stays HTML-safe (already escaped).
 	for k, v := range escapedTokens {
