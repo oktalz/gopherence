@@ -9,29 +9,29 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/oktalz/slides/export/pdf"
 )
 
-// pngWorkers caps how many headless browsers a single PNG export forks at once.
-// Each screenshot is its own short-lived Chrome process (~1.4s of mostly
-// startup), so capturing slides one-at-a-time makes a big deck feel hung
-// (e.g. ~47s for 34 slides). A small pool turns that into roughly
-// ceil(N/pngWorkers) screenshots of wall time while keeping peak memory and CPU
-// bounded. Kept modest because PDF/PNG exports already share pdfSem.
-const pngWorkers = 4
+// pngExportConcurrency caps how many slides render at once inside the single
+// headless Chrome a PNG export launches (each is its own page target, hence its
+// own renderer process — the real resource bound). Capturing slides
+// one-at-a-time makes a big deck feel hung; rendering a few concurrently turns
+// the wall time into roughly ceil(N/pngExportConcurrency) renders while keeping
+// peak memory and CPU bounded. Kept modest because PDF/PNG exports share pdfSem.
+const pngExportConcurrency = 4
 
 // exportPNG renders each visible slide to a PNG. Multiple slides stream as a
 // .zip; a single selected slide streams as a bare .png (same filename it would
 // have had inside the zip). Like exportPDF it drives headless Chrome over the
 // server's own /print page on loopback — here in for=png mode, one request per
-// slide (range=N) with the window sized to the canvas. Slides are captured
-// concurrently across a small pool of browsers (see pngWorkers) so a big deck
-// doesn't take a browser-launch per slide of wall time. Editor-gated for the
-// same reasons as exportPDF (full deck content + server-side dynamic
-// rendering). Honours an optional ?range= spec so a subset can be exported.
+// slide (range=N) with the window sized to the canvas. A single browser renders
+// the slides as concurrent page targets (see pdf.CaptureBatch /
+// pngExportConcurrency) so a big deck doesn't pay a browser launch per slide.
+// Editor-gated for the same reasons as exportPDF (full deck content +
+// server-side dynamic rendering). Honours an optional ?range= spec so a subset
+// can be exported.
 func (d *deps) exportPNG(w http.ResponseWriter, r *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
@@ -89,70 +89,36 @@ func (d *deps) exportPNG(w http.ResponseWriter, r *http.Request) {
 
 	// Render every PNG up front (before touching the response) so an early
 	// failure becomes a clean HTTP error rather than a half-written zip with a
-	// misleading 200. Budget scales with the depth of the worker queue, not the
-	// raw slide count, since pngWorkers run in parallel.
-	waves := (len(sel) + pngWorkers - 1) / pngWorkers
+	// misleading 200. One browser drives all slides as concurrent page targets
+	// (see pdf.CaptureBatch), so the budget scales with the queue depth, not the
+	// raw slide count.
+	waves := (len(sel) + pngExportConcurrency - 1) / pngExportConcurrency
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(30+15*waves)*time.Second)
 	defer cancel()
 
-	// Fan out across a small pool of headless browsers. Results are written to
-	// fixed slots so the zip stays in slide order regardless of finish order.
-	shots := make([][]byte, len(sel))
 	pad := len(strconv.Itoa(visible)) // zero-pad width so filenames sort right
 	names := make([]string, len(sel))
-
-	workers := pngWorkers
-	if workers > len(sel) {
-		workers = len(sel)
-	}
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var firstErr error
-	fail := func(e error) {
-		mu.Lock()
-		if firstErr == nil {
-			firstErr = e
-			cancel() // stop the other workers promptly
+	jobs := make([]pdf.ScreenshotJob, len(sel))
+	for i, n := range sel {
+		jobs[i] = pdf.ScreenshotJob{
+			URL:    fmt.Sprintf("http://%s/print?for=png&range=%d&export_token=%s", base, n, tok),
+			Width:  cw,
+			Height: ch,
 		}
-		mu.Unlock()
+		names[i] = fmt.Sprintf("%s-%0*d.png", deckSlug(deck.Title), pad, n)
 	}
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				n := sel[idx]
-				pageURL := fmt.Sprintf("http://%s/print?for=png&range=%d&export_token=%s", base, n, tok)
-				data, err := pdf.Screenshot(ctx, pdf.ScreenshotOptions{URL: pageURL, Width: cw, Height: ch})
-				if err != nil {
-					fail(fmt.Errorf("slide %d: %w", n, err))
-					return
-				}
-				shots[idx] = data
-				names[idx] = fmt.Sprintf("%s-%0*d.png", deckSlug(deck.Title), pad, n)
-			}
-		}()
-	}
-	for i := range sel {
-		select {
-		case jobs <- i:
-		case <-ctx.Done(): // a worker failed; stop feeding
-		}
-	}
-	close(jobs)
-	wg.Wait()
 
-	if firstErr != nil {
-		if errors.Is(firstErr, pdf.ErrChromeNotFound) {
-			log.Printf("export png: %v", firstErr)
+	shots, err := pdf.CaptureBatch(ctx, "", jobs, pngExportConcurrency)
+	if err != nil {
+		if errors.Is(err, pdf.ErrChromeNotFound) {
+			log.Printf("export png: %v", err)
 			http.Error(w,
 				"PNG export needs Chrome or Chromium installed on the server "+
 					"(set SLIDES_CHROME to its path).",
 				http.StatusServiceUnavailable)
 			return
 		}
-		log.Printf("export png: %v", firstErr)
+		log.Printf("export png: %v", err)
 		http.Error(w, "PNG export failed; see server logs", http.StatusInternalServerError)
 		return
 	}

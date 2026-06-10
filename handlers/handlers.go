@@ -1054,7 +1054,14 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		pdfScript = printReadyScript
 	}
 
-	visibleSlides := make([]model.Slide, 0, len(deck.Slides))
+	// First, the cheap pass: build the ordered list of *visible* slide IDs and
+	// the deck-wide visible total. ReadSlide is LRU-cached, but we only need the
+	// Hidden flag here — we defer the expensive render (WriteSlideForPrint /
+	// markdown) until after the range filter so a ranged export (the per-slide
+	// PNG exporter loads /print?range=N once per slide) doesn't render the whole
+	// deck N times. Page numbers stay anchored to each slide's position in the
+	// full visible deck, so "page 3" reads 3 even when only a subset is printed.
+	visibleIDs := make([]string, 0, len(deck.Slides))
 	for _, id := range deck.Slides {
 		sl, err := d.st.ReadSlide(id)
 		if err != nil {
@@ -1064,25 +1071,39 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 		if sl.Hidden {
 			continue
 		}
-		visibleSlides = append(visibleSlides, sl)
+		visibleIDs = append(visibleIDs, id)
 	}
-	total := len(visibleSlides)
+	total := len(visibleIDs)
 
-	// Optional 1-based page-range filter (used by the ranged PDF/PNG exports and
-	// ad-hoc print). Page numbers stay anchored to each slide's position in the
-	// full deck, so "page 3" reads 3 even when only a subset is printed.
-	nums := make([]int, len(visibleSlides))
-	for i := range visibleSlides {
-		nums[i] = i + 1
-	}
+	// Resolve the optional 1-based page-range against the full visible total,
+	// then render only the selected slides. selNums[i] is the deck-wide page
+	// number of selIDs[i].
+	selIDs := make([]string, 0, total)
+	selNums := make([]int, 0, total)
 	if sel := parseSlideRange(r.URL.Query().Get("range"), total); len(sel) > 0 {
-		fs := make([]model.Slide, 0, len(sel))
-		fn := make([]int, 0, len(sel))
 		for _, n := range sel {
-			fs = append(fs, visibleSlides[n-1])
-			fn = append(fn, n)
+			selIDs = append(selIDs, visibleIDs[n-1])
+			selNums = append(selNums, n)
 		}
-		visibleSlides, nums = fs, fn
+	} else {
+		for i, id := range visibleIDs {
+			selIDs = append(selIDs, id)
+			selNums = append(selNums, i+1)
+		}
+	}
+
+	// Render pass: read+render only the selected slides. nums stays aligned with
+	// visibleSlides even if a (cached) read unexpectedly fails here.
+	visibleSlides := make([]model.Slide, 0, len(selIDs))
+	nums := make([]int, 0, len(selIDs))
+	for i, id := range selIDs {
+		sl, err := d.st.ReadSlide(id)
+		if err != nil {
+			log.Printf("print: skip slide %s: %v", id, err)
+			continue
+		}
+		visibleSlides = append(visibleSlides, sl)
+		nums = append(nums, selNums[i])
 	}
 
 	// No ETag here: the rendered HTML mixes in tmp-dir content + the latest

@@ -442,6 +442,9 @@ function popHistoryIfUnchanged() {
 }
 
 function commitDirty() {
+  // Flush any pending coalesced canvas rebuild so the gesture's final frame is
+  // applied before we snapshot/clean up.
+  flushRenderCanvasRAF();
   // After a mutating operation: snapshot the new state and mark dirty.
   if (!state.currentSlide) return;
   const snap = JSON.stringify(state.currentSlide);
@@ -1927,6 +1930,11 @@ async function selectSlide(id) {
 // Client-side renderer — mirrors render/render.go closely for WYSIWYG.
 // When skipFit is true (during drag/resize) we skip layout reflow.
 function renderCanvas(skipFit) {
+  // A direct, synchronous render supersedes any pending coalesced rebuild —
+  // drop the queued frame so it can't fire afterwards with stale follow-ups
+  // (e.g. re-adding guides after up() cleared them). Guard against the flush
+  // path itself, which calls renderCanvas re-entrantly.
+  if (_rcRAF && !_rcRunning) { cancelAnimationFrame(_rcRAF); _rcRAF = 0; _rcAfter = []; _rcSkipFit = true; }
   const scaler = $('canvas-scaler');
   const empty = $('canvas-empty');
   // Re-paint other-user selection rings on the next microtask. Doing it after
@@ -2050,6 +2058,49 @@ function renderCanvas(skipFit) {
   guides.style.zIndex = 9999;
   scaler.appendChild(guides);
   if (!skipFit) fitCanvas();
+}
+
+// renderCanvasRAF coalesces canvas rebuilds onto animation frames for the
+// drag/resize/rotate hot path. A pointer move can fire ~120×/s; calling
+// renderCanvas (which tears down and rebuilds every element node, re-running
+// Prism/mermaid/KaTeX/chart renderers) on each one is the dominant source of
+// drag jank. Instead we mark the canvas dirty and rebuild at most once per
+// frame, then run any queued follow-up (guides, inspector geom) right after the
+// rebuild so they draw against the fresh DOM. Callers pass skipFit=true on the
+// hot path (fitCanvas isn't needed mid-gesture).
+let _rcRAF = 0;
+let _rcAfter = [];
+let _rcSkipFit = true;
+let _rcRunning = false;
+function _rcFlush() {
+  _rcRAF = 0;
+  const skip = _rcSkipFit;
+  const afters = _rcAfter;
+  _rcSkipFit = true;
+  _rcAfter = [];
+  _rcRunning = true;
+  try {
+    renderCanvas(skip);
+    for (const fn of afters) { try { fn(); } catch {} }
+  } finally {
+    _rcRunning = false;
+  }
+}
+function renderCanvasRAF(skipFit, after) {
+  // If any call in this frame wants a fit, honor it for the coalesced rebuild.
+  _rcSkipFit = _rcSkipFit && !!skipFit;
+  if (typeof after === 'function') _rcAfter.push(after);
+  if (_rcRAF) return;
+  _rcRAF = requestAnimationFrame(_rcFlush);
+}
+// Run any pending coalesced rebuild now, so the gesture's final frame is on
+// screen before up()/commitDirty() runs. Called from commitDirty so every
+// gesture that ends with a state change flushes deterministically.
+function flushRenderCanvasRAF() {
+  if (_rcRAF) {
+    cancelAnimationFrame(_rcRAF);
+    _rcFlush();
+  }
 }
 
 function buildElementNode(el) {
@@ -2334,8 +2385,7 @@ function startColResize(ev, el, ci) {
       const nnw = Math.max(20, Math.round(startNextW - dx));
       c.columns[ci + 1].width = nnw;
     }
-    renderCanvas(true);
-    renderInspector();
+    renderCanvasRAF(true, renderInspector);
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -2362,8 +2412,7 @@ function startRowResize(ev, el, ri) {
     const dy = (e.clientY - startY) / s;
     const nh = Math.max(20, Math.round(startH + dy));
     c.rows[ri].height = nh;
-    renderCanvas(true);
-    renderInspector();
+    renderCanvasRAF(true, renderInspector);
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -4009,9 +4058,10 @@ function startLineEndpointDrag(ev, el, which) {
     pt.y = Math.round(y);
     if (bind) pt.bind = bind; else delete pt.bind;
     recomputeLineBox(el);
-    renderCanvas(true);
-    drawGuides(guides);
-    syncInspectorGeom(el);
+    renderCanvasRAF(true, () => {
+      drawGuides(guides);
+      syncInspectorGeom(el);
+    });
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -4280,9 +4330,10 @@ function startGhostDrag(ev, el, actionIdx, action) {
     a.to.position.x = nx;
     a.to.position.y = ny;
     markDirty();
-    renderCanvas(true);
-    renderInspector();
-    drawGuides(guides);
+    renderCanvasRAF(true, () => {
+      renderInspector();
+      drawGuides(guides);
+    });
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -4353,9 +4404,10 @@ function startGhostResize(ev, el, actionIdx, action, corner) {
       a.to.position = { x: Math.round(nx), y: Math.round(ny) };
     }
     markDirty();
-    renderCanvas(true);
-    renderInspector();
-    drawGuides(guides);
+    renderCanvasRAF(true, () => {
+      renderInspector();
+      drawGuides(guides);
+    });
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -4394,8 +4446,7 @@ function startGhostRotate(ev, el, actionIdx, action) {
     if (e.shiftKey) next = Math.round(next / 15) * 15;
     a.to.transform.rotate = next;
     markDirty();
-    renderCanvas(true);
-    renderInspector();
+    renderCanvasRAF(true, renderInspector);
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -4747,9 +4798,10 @@ function startDrag(ev, el) {
         writeVisiblePos(g, targetX, targetY);
       }
     }
-    renderCanvas(true);
-    drawGuides(guidesToDraw);
-    syncInspectorGeom(el);
+    renderCanvasRAF(true, () => {
+      drawGuides(guidesToDraw);
+      syncInspectorGeom(el);
+    });
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -4854,9 +4906,10 @@ function startResize(ev, el, dir) {
     }
     writeVisibleSize(el, finalW, finalH);
     writeVisiblePos(el, Math.round(ncx - finalW / 2), Math.round(ncy - finalH / 2));
-    renderCanvas(true);
-    drawGuides(guidesToDraw);
-    syncInspectorGeom(el);
+    renderCanvasRAF(true, () => {
+      drawGuides(guidesToDraw);
+      syncInspectorGeom(el);
+    });
   }
   function up() {
     document.removeEventListener('mousemove', move);
@@ -4883,8 +4936,7 @@ function startRotate(ev, el) {
     let deg = orig + (a - startA) * 180 / Math.PI;
     if (e.shiftKey) deg = Math.round(deg / 15) * 15;
     el.transform.rotate = Math.round(deg);
-    renderCanvas(true);
-    renderInspector();
+    renderCanvasRAF(true, renderInspector);
   }
   function up() {
     document.removeEventListener('mousemove', move);
