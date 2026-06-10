@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 
 	"github.com/oktalz/slides/model"
 )
@@ -362,24 +360,11 @@ func (s *Store) MergeDeck(incoming model.Deck, baseVersion int64) (model.Deck, C
 	return written, report, err
 }
 
-// readDeckUnlocked is ReadDeck without taking @deck lock. Caller must hold it.
+// readDeckUnlocked is the deck read used while the @deck lock is already
+// held. ReadDeck itself never takes @deck (only the leaf deckCacheMu), so
+// delegating is deadlock-free and shares the parsed-deck cache.
 func (s *Store) readDeckUnlocked() (model.Deck, error) {
-	var d model.Deck
-	b, err := os.ReadFile(filepath.Join(s.root, deckFile))
-	if err != nil {
-		return d, err
-	}
-	if err := json.Unmarshal(b, &d); err != nil {
-		return d, fmt.Errorf("decode deck: %w", err)
-	}
-	if d.Canvas.Width == 0 || d.Canvas.Height == 0 {
-		d.Canvas = model.DefaultCanvas()
-	}
-	if d.Slides == nil {
-		d.Slides = []string{}
-	}
-	d.Root = s.root
-	return d, nil
+	return s.ReadDeck()
 }
 
 // mergeDeckValues is the pure-function core of MergeDeck. Exposed for tests.

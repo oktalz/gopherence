@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"io/fs"
 	"log"
@@ -75,15 +76,17 @@ type deps struct {
 
 	// SSE subscribers for terminal-run events. Each entry is a goroutine that
 	// owns its channel; broadcast() does a non-blocking send (drops on slow
-	// consumers rather than stalling the writer).
+	// consumers rather than stalling the writer). Channels carry complete
+	// pre-serialized SSE frames (see sseFrame) so each event is marshalled
+	// once, not once per subscriber.
 	subMu       sync.Mutex
-	subscribers map[chan TerminalEvent]struct{}
+	subscribers map[chan []byte]struct{}
 
 	// SSE subscribers for slide-navigation events. An admin moving to a new
 	// slide in the viewer pushes a SlideEvent that every connected viewer
 	// follows, so a presenter can drive every audience tab from one place.
 	slideSubMu    sync.Mutex
-	slideSubs     map[chan SlideEvent]struct{}
+	slideSubs     map[chan []byte]struct{}
 	lastSlideEvMu sync.RWMutex
 	lastSlideEv   *SlideEvent // last broadcast event; nil until first goto
 
@@ -92,7 +95,7 @@ type deps struct {
 	// open tab. The originating tab passes its X-Slides-Origin header through
 	// in DeckEvent.Origin so it can suppress its own echo.
 	deckSubMu sync.Mutex
-	deckSubs  map[chan DeckEvent]struct{}
+	deckSubs  map[chan []byte]struct{}
 
 	// Presence: which editor sessions are connected and what they're looking
 	// at. presStates is keyed by sessionId (per-tab); presSubs are SSE
@@ -101,7 +104,7 @@ type deps struct {
 	presStates map[string]PresenceState
 
 	presSubMu sync.Mutex
-	presSubs  map[chan PresenceEvent]struct{}
+	presSubs  map[chan []byte]struct{}
 
 	// Per-IP rate limiter for POST /api/passcode/verify. In-memory only.
 	verifyRL *rateLimiter
@@ -299,9 +302,9 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		snapshots:      map[string][]byte{},
 		tokens:         map[string]authToken{},
 		runs:           map[string]TerminalRun{},
-		subscribers:    map[chan TerminalEvent]struct{}{},
-		slideSubs:      map[chan SlideEvent]struct{}{},
-		deckSubs:       map[chan DeckEvent]struct{}{},
+		subscribers:    map[chan []byte]struct{}{},
+		slideSubs:      map[chan []byte]struct{}{},
+		deckSubs:       map[chan []byte]struct{}{},
 		verifyRL:       newRateLimiter(),
 		pageGateOK:     map[string]struct{}{},
 		viewerGateOK:   map[string]struct{}{},
@@ -1233,10 +1236,14 @@ func (d *deps) serveAsset(w http.ResponseWriter, r *http.Request) {
 	http.ServeFileFS(w, r, d.st.AssetsRoot().FS(), rel)
 }
 
-func (d *deps) getDeck(w http.ResponseWriter, _ *http.Request) {
+func (d *deps) getDeck(w http.ResponseWriter, r *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
 		httpErr(w, err)
+		return
+	}
+	// Version bumps on every deck write, so it fully determines the body.
+	if writeETagIfMatch(w, r, fmt.Sprintf("d-v%d", deck.Version)) {
 		return
 	}
 	writeJSON(w, deck)
@@ -1285,7 +1292,7 @@ func (d *deps) rescaleCanvas(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, written)
 }
 
-func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
+func (d *deps) listSlides(w http.ResponseWriter, r *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
 		httpErr(w, err)
@@ -1302,14 +1309,25 @@ func (d *deps) listSlides(w http.ResponseWriter, _ *http.Request) {
 		// whether to show the "enable audio" consent banner at startup.
 		HasAutoplay bool `json:"hasAutoplay,omitempty"`
 	}
+	// The summaries depend on slide content (title, hidden, …), which bumps
+	// slide versions but not the deck version — so the ETag hashes the deck
+	// version plus every (id, version) pair. ReadSlide is LRU-cached, so the
+	// pass over the deck is cheap; the 304 saves the JSON encode + transfer.
+	h := fnv.New64a()
+	fmt.Fprintf(h, "v%d", deck.Version)
 	out := make([]summary, 0, len(deck.Slides))
 	for _, id := range deck.Slides {
 		sl, err := d.st.ReadSlide(id)
 		if err != nil {
+			fmt.Fprintf(h, "|%s:!", id)
 			out = append(out, summary{ID: id})
 			continue
 		}
+		fmt.Fprintf(h, "|%s:%d", sl.ID, sl.Version)
 		out = append(out, summary{ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden, Template: sl.Template, HasAutoplay: slideHasAutoplay(sl)})
+	}
+	if writeETagIfMatch(w, r, fmt.Sprintf("l-%016x", h.Sum64())) {
+		return
 	}
 	writeJSON(w, out)
 }
@@ -2851,11 +2869,19 @@ func (d *deps) forgetSlideRuns(slideID string) {
 }
 
 func (d *deps) broadcast(ev TerminalEvent) {
+	kind := ev.Kind
+	if kind == "" {
+		kind = "run"
+	}
+	frame := sseFrame(kind, ev)
+	if frame == nil {
+		return
+	}
 	d.subMu.Lock()
 	defer d.subMu.Unlock()
 	for ch := range d.subscribers {
 		select {
-		case ch <- ev:
+		case ch <- frame:
 		default:
 			// Drop on slow consumer; they can poll /api/terminal/output.
 		}
@@ -2901,7 +2927,7 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := make(chan TerminalEvent, 16)
+	ch := make(chan []byte, 16)
 	d.subMu.Lock()
 	d.subscribers[ch] = struct{}{}
 	d.subMu.Unlock()
@@ -2927,16 +2953,11 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
-		case ev, ok := <-ch:
+		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			kind := ev.Kind
-			if kind == "" {
-				kind = "run"
-			}
-			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, b)
+			w.Write(frame)
 			flusher.Flush()
 		}
 	}
@@ -2989,11 +3010,15 @@ func (d *deps) slideCurrentState(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) broadcastSlide(ev SlideEvent) {
+	frame := sseFrame("goto", ev)
+	if frame == nil {
+		return
+	}
 	d.slideSubMu.Lock()
 	defer d.slideSubMu.Unlock()
 	for ch := range d.slideSubs {
 		select {
-		case ch <- ev:
+		case ch <- frame:
 		default:
 		}
 	}
@@ -3011,7 +3036,7 @@ func (d *deps) slideEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := make(chan SlideEvent, 16)
+	ch := make(chan []byte, 16)
 	d.slideSubMu.Lock()
 	d.slideSubs[ch] = struct{}{}
 	d.slideSubMu.Unlock()
@@ -3036,12 +3061,11 @@ func (d *deps) slideEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
-		case ev, ok := <-ch:
+		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "event: goto\ndata: %s\n\n", b)
+			w.Write(frame)
 			flusher.Flush()
 		}
 	}
@@ -3060,11 +3084,15 @@ func (d *deps) notifyDeck(r *http.Request, kind, slideID string) {
 }
 
 func (d *deps) broadcastDeck(ev DeckEvent) {
+	frame := sseFrame("deck", ev)
+	if frame == nil {
+		return
+	}
 	d.deckSubMu.Lock()
 	defer d.deckSubMu.Unlock()
 	for ch := range d.deckSubs {
 		select {
-		case ch <- ev:
+		case ch <- frame:
 		default:
 		}
 	}
@@ -3082,7 +3110,7 @@ func (d *deps) deckEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := make(chan DeckEvent, 32)
+	ch := make(chan []byte, 32)
 	d.deckSubMu.Lock()
 	d.deckSubs[ch] = struct{}{}
 	d.deckSubMu.Unlock()
@@ -3107,12 +3135,11 @@ func (d *deps) deckEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
-		case ev, ok := <-ch:
+		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "event: deck\ndata: %s\n\n", b)
+			w.Write(frame)
 			flusher.Flush()
 		}
 	}
@@ -3196,6 +3223,25 @@ func sseWrite(w http.ResponseWriter, f http.Flusher, event, data string) {
 	}
 	fmt.Fprint(w, "\n")
 	safeFlush(f)
+}
+
+// sseFrame serializes payload once into a complete SSE frame —
+// "event: <event>\ndata: <json>\n\n" — so broadcast paths marshal per event
+// rather than per subscriber and the fan-out loops just write bytes.
+// Returns nil when the payload can't marshal (never for the event structs
+// used here; the check is belt and braces).
+func sseFrame(event string, payload any) []byte {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return nil
+	}
+	buf := make([]byte, 0, len("event: \ndata: \n\n")+len(event)+len(b))
+	buf = append(buf, "event: "...)
+	buf = append(buf, event...)
+	buf = append(buf, "\ndata: "...)
+	buf = append(buf, b...)
+	buf = append(buf, "\n\n"...)
+	return buf
 }
 
 func sseWriteJSON(w http.ResponseWriter, f http.Flusher, event string, payload any) {

@@ -1,10 +1,13 @@
 package render
 
 import (
+	"container/list"
 	"fmt"
 	"html"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // Block-parser regexes used by renderMarkdown. Hoisted to package scope so
@@ -44,7 +47,67 @@ func taskBox(checked bool) string {
 	return "<span style=\"" + box + "\">" + mark + "</span>"
 }
 
+// mdCache memoizes renderMarkdown. The function is pure — output depends
+// only on the source string — so entries never need invalidation; the LRU
+// bound alone caps memory. Hot paths (slide render for view/print/thumbs,
+// table cells) re-render the same markdown over and over, so a hit skips
+// the whole block parser and its ~18 inline regex passes.
+//
+// Oversized sources are not cached: a single pasted wall of text shouldn't
+// pin source+HTML pairs in RAM for the lifetime of the process.
+const (
+	mdCacheCapacity = 512
+	mdCacheMaxSrc   = 64 << 10 // 64 KiB
+)
+
+var mdCache = struct {
+	sync.Mutex
+	ll      *list.List               // front = most recent; values are *mdCacheEntry
+	entries map[string]*list.Element // keyed by markdown source
+}{
+	ll:      list.New(),
+	entries: make(map[string]*list.Element, mdCacheCapacity),
+}
+
+type mdCacheEntry struct {
+	src  string
+	html string
+}
+
 func renderMarkdown(s string) string {
+	if len(s) > mdCacheMaxSrc {
+		return renderMarkdownUncached(s)
+	}
+
+	mdCache.Lock()
+	if e, ok := mdCache.entries[s]; ok {
+		mdCache.ll.MoveToFront(e)
+		out := e.Value.(*mdCacheEntry).html
+		mdCache.Unlock()
+		return out
+	}
+	mdCache.Unlock()
+
+	// Render outside the lock; duplicate concurrent renders of the same
+	// source are harmless (identical output, last one wins the cache slot).
+	out := renderMarkdownUncached(s)
+
+	mdCache.Lock()
+	if e, ok := mdCache.entries[s]; ok {
+		mdCache.ll.MoveToFront(e)
+	} else {
+		mdCache.entries[s] = mdCache.ll.PushFront(&mdCacheEntry{src: s, html: out})
+		if mdCache.ll.Len() > mdCacheCapacity {
+			oldest := mdCache.ll.Back()
+			mdCache.ll.Remove(oldest)
+			delete(mdCache.entries, oldest.Value.(*mdCacheEntry).src)
+		}
+	}
+	mdCache.Unlock()
+	return out
+}
+
+func renderMarkdownUncached(s string) string {
 	lines := strings.Split(s, "\n")
 	var htmlOut strings.Builder
 
@@ -252,60 +315,107 @@ func renderInlineMarkdown(s string) string {
 	// Each pass opacifies content into placeholders so later passes skip it.
 	// Math pulled before html-escape (KaTeX needs raw TeX); code spans pulled
 	// before math so $..$ inside backticks stays literal.
-	escapedTokens := make(map[string]string)
-	codeTokens := make(map[string]string)
-	mathTokens := make(map[string]mathSegment)
+	//
+	// Every regex pass is gated on a cheap strings.Contains check for its
+	// marker byte(s) — most lines are plain prose, and a memchr scan beats
+	// spinning up the regex machinery just to find nothing. Token maps are
+	// allocated lazily for the same reason.
+	var escapedTokens, codeTokens map[string]string
+	var mathTokens map[string]mathSegment
 	counter := 0
 	nextKey := func(prefix string) string {
 		counter++
-		return fmt.Sprintf("@@%s%d@@", prefix, counter)
+		return "@@" + prefix + strconv.Itoa(counter) + "@@"
 	}
 
-	s = reEscape.ReplaceAllStringFunc(s, func(m string) string {
-		k := nextKey("ESC")
-		escapedTokens[k] = string(m[1])
-		return k
-	})
+	if strings.Contains(s, `\`) {
+		s = reEscape.ReplaceAllStringFunc(s, func(m string) string {
+			k := nextKey("ESC")
+			if escapedTokens == nil {
+				escapedTokens = make(map[string]string)
+			}
+			escapedTokens[k] = string(m[1])
+			return k
+		})
+	}
 
-	s = reCode.ReplaceAllStringFunc(s, func(m string) string {
-		k := nextKey("CODE")
-		codeTokens[k] = m[1 : len(m)-1]
-		return k
-	})
+	if strings.Contains(s, "`") {
+		s = reCode.ReplaceAllStringFunc(s, func(m string) string {
+			k := nextKey("CODE")
+			if codeTokens == nil {
+				codeTokens = make(map[string]string)
+			}
+			codeTokens[k] = m[1 : len(m)-1]
+			return k
+		})
+	}
 
-	// Display math before inline so outer $s aren't grabbed.
-	s = reMathDisplay.ReplaceAllStringFunc(s, func(m string) string {
-		k := nextKey("MATH")
-		mathTokens[k] = mathSegment{tex: m[2 : len(m)-2], displayMode: true}
-		return k
-	})
-	s = reMathInline.ReplaceAllStringFunc(s, func(m string) string {
-		k := nextKey("MATH")
-		mathTokens[k] = mathSegment{tex: m[1 : len(m)-1], displayMode: false}
-		return k
-	})
+	if strings.Contains(s, "$") {
+		// Display math before inline so outer $s aren't grabbed.
+		s = reMathDisplay.ReplaceAllStringFunc(s, func(m string) string {
+			k := nextKey("MATH")
+			if mathTokens == nil {
+				mathTokens = make(map[string]mathSegment)
+			}
+			mathTokens[k] = mathSegment{tex: m[2 : len(m)-2], displayMode: true}
+			return k
+		})
+		s = reMathInline.ReplaceAllStringFunc(s, func(m string) string {
+			k := nextKey("MATH")
+			if mathTokens == nil {
+				mathTokens = make(map[string]mathSegment)
+			}
+			mathTokens[k] = mathSegment{tex: m[1 : len(m)-1], displayMode: false}
+			return k
+		})
+	}
 
 	// Placeholders survive html.EscapeString intact.
 	s = html.EscapeString(s)
 
-	s = reImg.ReplaceAllString(s, `<img alt="$1" src="$2" />`)
+	if strings.Contains(s, "[") {
+		s = reImg.ReplaceAllString(s, `<img alt="$1" src="$2" />`)
 
-	// rel="noopener noreferrer" prevents tabnabbing and strips Referer.
-	s = reLink.ReplaceAllString(s, `<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>`)
-	s = reAutoLink.ReplaceAllString(s, `<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>`)
+		// rel="noopener noreferrer" prevents tabnabbing and strips Referer.
+		s = reLink.ReplaceAllString(s, `<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>`)
+	}
+	if strings.Contains(s, "&lt;http") {
+		s = reAutoLink.ReplaceAllString(s, `<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>`)
+	}
 
-	s = reBoldItalic1.ReplaceAllString(s, `<strong><em>$1</em></strong>`)
-	s = reBoldItalic2.ReplaceAllString(s, `<strong><em>$1</em></strong>`)
-	s = reBold1.ReplaceAllString(s, `<strong>$1</strong>`)
-	s = reBold2.ReplaceAllString(s, `<strong>$1</strong>`)
-	s = reItalic1.ReplaceAllString(s, `<em>$1</em>`)
-	s = reItalic2.ReplaceAllString(s, `<em>$1</em>`)
-	s = reStrike.ReplaceAllString(s, `<del>$1</del>`)
-	s = reHighlight.ReplaceAllString(s, `<mark>$1</mark>`)
+	// Keep the original interleaved pass order — for overlapping */_ spans
+	// the order decides which wins, so grouping by marker isn't equivalent.
+	hasStar := strings.Contains(s, "*")
+	hasUnderscore := strings.Contains(s, "_")
+	if hasStar {
+		s = reBoldItalic1.ReplaceAllString(s, `<strong><em>$1</em></strong>`)
+	}
+	if hasUnderscore {
+		s = reBoldItalic2.ReplaceAllString(s, `<strong><em>$1</em></strong>`)
+	}
+	if hasStar {
+		s = reBold1.ReplaceAllString(s, `<strong>$1</strong>`)
+	}
+	if hasUnderscore {
+		s = reBold2.ReplaceAllString(s, `<strong>$1</strong>`)
+	}
+	if hasStar {
+		s = reItalic1.ReplaceAllString(s, `<em>$1</em>`)
+	}
+	if hasUnderscore {
+		s = reItalic2.ReplaceAllString(s, `<em>$1</em>`)
+	}
+	if strings.Contains(s, "~~") {
+		s = reStrike.ReplaceAllString(s, `<del>$1</del>`)
+	}
+	if strings.Contains(s, "==") {
+		s = reHighlight.ReplaceAllString(s, `<mark>$1</mark>`)
+	}
 
 	// Restore placeholders; substitution stays HTML-safe (already escaped).
+	// Keys are @@WORD<n>@@ — no HTML-escapable bytes — so the escaped form
+	// equals the key and one ReplaceAll per token suffices.
 	for k, v := range escapedTokens {
-		s = strings.ReplaceAll(s, html.EscapeString(k), html.EscapeString(v))
 		s = strings.ReplaceAll(s, k, html.EscapeString(v))
 	}
 	for k, v := range codeTokens {

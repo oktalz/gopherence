@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 )
 
 const (
@@ -64,6 +65,28 @@ type Deck struct {
 	// output without waiting for client-side JS. Returns (_, false) when no
 	// run has been recorded yet. Not persisted.
 	TerminalRunReader func(slideID, terminalElID string) (TerminalRunOutput, bool) `json:"-"`
+}
+
+// Clone returns a copy of the deck the caller can mutate freely: the Slides
+// slice and every pointer-valued config section are duplicated. The
+// runtime-only function fields are shared — they're stateless readers.
+func (d Deck) Clone() Deck {
+	out := d
+	out.Slides = slices.Clone(d.Slides)
+	if d.Transition != nil {
+		t := *d.Transition
+		out.Transition = &t
+	}
+	if d.ViewerAuth != nil {
+		va := *d.ViewerAuth
+		va.Fields = slices.Clone(d.ViewerAuth.Fields)
+		out.ViewerAuth = &va
+	}
+	if d.TempContext != nil {
+		tc := *d.TempContext
+		out.TempContext = &tc
+	}
+	return out
 }
 
 // TerminalRunLine is one captured line of a previously-run terminal element.

@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -69,7 +68,7 @@ type PresenceEvent struct {
 // Register.
 func (d *deps) initPresence() {
 	d.presStates = map[string]PresenceState{}
-	d.presSubs = map[chan PresenceEvent]struct{}{}
+	d.presSubs = map[chan []byte]struct{}{}
 	go d.presenceJanitor()
 }
 
@@ -105,11 +104,15 @@ func (d *deps) expirePresence() {
 }
 
 func (d *deps) broadcastPresence(ev PresenceEvent) {
+	frame := sseFrame("presence", ev)
+	if frame == nil {
+		return
+	}
 	d.presSubMu.Lock()
 	defer d.presSubMu.Unlock()
 	for ch := range d.presSubs {
 		select {
-		case ch <- ev:
+		case ch <- frame:
 		default: // drop on slow consumer
 		}
 	}
@@ -203,7 +206,7 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := make(chan PresenceEvent, 64)
+	ch := make(chan []byte, 64)
 	d.presSubMu.Lock()
 	d.presSubs[ch] = struct{}{}
 	d.presSubMu.Unlock()
@@ -224,8 +227,9 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	d.presMu.Unlock()
 	for _, st := range snapshot {
-		b, _ := json.Marshal(PresenceEvent{Kind: "update", State: st})
-		fmt.Fprintf(w, "event: presence\ndata: %s\n\n", b)
+		if frame := sseFrame("presence", PresenceEvent{Kind: "update", State: st}); frame != nil {
+			w.Write(frame)
+		}
 	}
 	flusher.Flush()
 
@@ -241,12 +245,11 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
-		case ev, ok := <-ch:
+		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "event: presence\ndata: %s\n\n", b)
+			w.Write(frame)
 			flusher.Flush()
 		}
 	}

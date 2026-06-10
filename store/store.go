@@ -9,9 +9,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/oktalz/slides/model"
 )
@@ -160,6 +162,38 @@ type Store struct {
 	// summary endpoint don't re-read every slide from disk on every
 	// request. See slide_cache.go for the coherence contract.
 	slideCache *slideCache
+
+	// deckCache memoizes the parsed deck.json keyed on the file's
+	// mtime+size, so hot read paths (render, slide list, viewer-auth gate)
+	// pay an os.Stat instead of a full read+parse. Stamp-keying makes the
+	// cache self-healing: any rewrite (always an atomic rename here)
+	// changes the stamp, and a stale populate loses on the next stat.
+	deckCacheMu sync.RWMutex
+	deckCache   *deckCacheEntry
+
+	// adminCache does the same for .admin-users.json, which is consulted
+	// on every presence heartbeat (adminIdentity lookup).
+	adminCacheMu sync.RWMutex
+	adminCache   *adminCacheEntry
+}
+
+// fileStamp identifies one on-disk version of a JSON sidecar: every rewrite
+// in this package goes through an atomic rename, which refreshes mtime, so a
+// matching stamp means the cached parse is still current. Size is included
+// to guard against coarse mtime granularity.
+type fileStamp struct {
+	modTime time.Time
+	size    int64
+}
+
+type deckCacheEntry struct {
+	stamp fileStamp
+	deck  model.Deck // canonical parsed copy; Clone()d on every read
+}
+
+type adminCacheEntry struct {
+	stamp fileStamp
+	users []AdminUser // cloned on every read
 }
 
 func Open(root string) (*Store, error) {
@@ -309,9 +343,26 @@ type AdminUsers struct {
 
 // ReadAdminUsers returns the named-admin list. Missing file → empty list, not
 // an error (a deck without named admins just uses the shared passcode).
+// Called on every presence heartbeat, so the parsed list is cached keyed on
+// the file's mtime+size — a hit costs one os.Stat.
 func (s *Store) ReadAdminUsers() (AdminUsers, error) {
 	var u AdminUsers
-	b, err := os.ReadFile(filepath.Join(s.root, adminUsersFile))
+	path := filepath.Join(s.root, adminUsersFile)
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return u, nil
+	}
+	if err != nil {
+		return u, err
+	}
+	stamp := fileStamp{modTime: fi.ModTime(), size: fi.Size()}
+	s.adminCacheMu.RLock()
+	c := s.adminCache
+	s.adminCacheMu.RUnlock()
+	if c != nil && c.stamp == stamp {
+		return AdminUsers{Users: slices.Clone(c.users)}, nil
+	}
+	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return u, nil
 	}
@@ -321,6 +372,9 @@ func (s *Store) ReadAdminUsers() (AdminUsers, error) {
 	if err := json.Unmarshal(b, &u); err != nil {
 		return u, fmt.Errorf("decode admin users: %w", err)
 	}
+	s.adminCacheMu.Lock()
+	s.adminCache = &adminCacheEntry{stamp: stamp, users: slices.Clone(u.Users)}
+	s.adminCacheMu.Unlock()
 	return u, nil
 }
 
@@ -334,6 +388,9 @@ func (s *Store) WriteAdminUsers(u AdminUsers) error {
 	if err := writeJSONAtomic(filepath.Join(s.root, adminUsersFile), u); err != nil {
 		return err
 	}
+	s.adminCacheMu.Lock()
+	s.adminCache = nil // next ReadAdminUsers re-stamps and re-parses
+	s.adminCacheMu.Unlock()
 	if err := s.ensureGitignore(adminUsersFile); err != nil {
 		log.Printf("warn: admin users written but .gitignore update failed: %v", err)
 	}
@@ -476,7 +533,19 @@ func (s *Store) lockFor(key string) *sync.Mutex {
 
 func (s *Store) ReadDeck() (model.Deck, error) {
 	var d model.Deck
-	b, err := os.ReadFile(filepath.Join(s.root, deckFile))
+	path := filepath.Join(s.root, deckFile)
+	fi, err := os.Stat(path)
+	if err != nil {
+		return d, err
+	}
+	stamp := fileStamp{modTime: fi.ModTime(), size: fi.Size()}
+	s.deckCacheMu.RLock()
+	c := s.deckCache
+	s.deckCacheMu.RUnlock()
+	if c != nil && c.stamp == stamp {
+		return c.deck.Clone(), nil
+	}
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return d, err
 	}
@@ -490,6 +559,12 @@ func (s *Store) ReadDeck() (model.Deck, error) {
 		d.Slides = []string{}
 	}
 	d.Root = s.root
+	// The stamp was taken before the read: if a writer raced in between, the
+	// content may be newer than the stamp claims, and the very next stat
+	// misses and re-reads — never serves stale data.
+	s.deckCacheMu.Lock()
+	s.deckCache = &deckCacheEntry{stamp: stamp, deck: d.Clone()}
+	s.deckCacheMu.Unlock()
 	return d, nil
 }
 
@@ -539,6 +614,9 @@ func (s *Store) writeDeckLocked(d model.Deck) (model.Deck, error) {
 	if err := writeJSONAtomic(filepath.Join(s.root, deckFile), d); err != nil {
 		return d, err
 	}
+	s.deckCacheMu.Lock()
+	s.deckCache = nil // next ReadDeck re-stamps and re-parses
+	s.deckCacheMu.Unlock()
 	// Best-effort snapshot: failure only costs merge a base, primary write succeeded.
 	if err := s.snapshotDeck(d); err != nil {
 		log.Printf("warn: deck history snapshot v%d failed: %v", d.Version, err)

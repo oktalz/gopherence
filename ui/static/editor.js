@@ -1457,7 +1457,7 @@ function renderPresenceRailDots() {
 // only repaints once.
 let deckSubscribed = false;
 let deckRefreshTimer = null;
-let pendingRemote = { rail: false, currentID: null };
+let pendingRemote = { rail: false, currentID: null, slideIDs: new Set(), allThumbs: false };
 function ensureDeckEvents() {
   if (deckSubscribed) return;
   deckSubscribed = true;
@@ -1466,6 +1466,17 @@ function ensureDeckEvents() {
     try { payload = JSON.parse(e.data); } catch { return; }
     if (!payload || payload.origin === SLIDES_ORIGIN) return;
     pendingRemote.rail = true;
+    // Track *which* thumbnails the event invalidates so the refresh renders
+    // only those instead of the whole deck. slide-delete/slide-order only
+    // change membership/order (existing thumbs stay valid); a deck-level
+    // event (title/theme/canvas) can restyle every slide, so those keep the
+    // render-everything behavior.
+    const kind = payload.kind || '';
+    if (kind === 'slide-create' || kind === 'slide-update') {
+      if (payload.slideId) pendingRemote.slideIDs.add(payload.slideId);
+    } else if (kind !== 'slide-delete' && kind !== 'slide-order') {
+      pendingRemote.allThumbs = true;
+    }
     // If the slide currently being edited changed remotely, mark it for
     // reload. Skip if the local copy is dirty — we'd rather keep the user's
     // unsaved edits than clobber them with the remote version.
@@ -1483,7 +1494,9 @@ function ensureDeckEvents() {
 async function applyRemoteDeckChange() {
   const wantRail = pendingRemote.rail;
   const reloadID = pendingRemote.currentID;
-  pendingRemote = { rail: false, currentID: null };
+  const changedThumbs = pendingRemote.slideIDs;
+  const allThumbs = pendingRemote.allThumbs;
+  pendingRemote = { rail: false, currentID: null, slideIDs: new Set(), allThumbs: false };
   if (!wantRail) return;
   try {
     const fresh = await api.deck();
@@ -1512,7 +1525,7 @@ async function applyRemoteDeckChange() {
         banner.classList.remove('clean');
       }
     }
-    await refreshThumbs();
+    await refreshThumbs(allThumbs ? undefined : [...changedThumbs]);
   } catch (e) {
     console.warn('remote deck refresh failed', e);
   }
@@ -1688,10 +1701,32 @@ function stripAutoplay(html) {
 
 // ---------- Rail ----------
 
-async function refreshThumbs() {
-  for (const id of state.slideIDs) {
+// refreshThumbs re-renders rail thumbnails and the slide-summary state, then
+// repaints the rail. With no argument every slide is re-rendered (boot, theme
+// or canvas changes, asset rewrites). With an array only those ids — plus any
+// slide that has no thumbnail yet (e.g. created remotely) — are re-rendered,
+// so a remote edit of one slide no longer re-renders the whole deck. Renders
+// run in parallel instead of one-at-a-time.
+async function refreshThumbs(ids) {
+  let want;
+  if (Array.isArray(ids)) {
+    const w = new Set(ids.filter(id => state.slideIDs.includes(id)));
+    for (const id of state.slideIDs) {
+      if (!(id in state.thumbHTML)) w.add(id);
+    }
+    want = [...w];
+  } else {
+    want = state.slideIDs;
+  }
+  await Promise.all(want.map(async id => {
     try { state.thumbHTML[id] = stripAutoplay(await api.render(id)); }
     catch (e) { console.warn('render', id, e); }
+  }));
+  // Drop thumbnails of slides that no longer exist so renderRail's
+  // change-detection (and memory) stays clean.
+  const live = new Set(state.slideIDs);
+  for (const id of Object.keys(state.thumbHTML)) {
+    if (!live.has(id)) delete state.thumbHTML[id];
   }
   const list = await fetch('/api/slides').then(r => r.json());
   state.slideTitles = {};
@@ -1705,13 +1740,19 @@ async function refreshThumbs() {
   renderRail();
 }
 
+// renderRail reconciles the thumbnail rail against state.slideIDs instead of
+// tearing it down and rebuilding every thumb. Existing thumbs are reused and
+// only the bits that changed are touched; in particular the expensive frame
+// repaint (server HTML + Prism/mermaid/KaTeX/QR/chart decorators) runs only
+// when that slide's thumbnail HTML (or the deck theme the decorators read)
+// actually changed. Listeners are delegated to the rail container, so none
+// are re-attached here.
 function renderRail() {
   const rail = $('rail-list');
-  rail.innerHTML = '';
-  // After the rail is rebuilt, presence rail dots need to be re-painted
-  // because they live as children of .thumb nodes that were just thrown out.
-  // We schedule the repaint on the next microtask so renderRail finishes
-  // first; renderPresenceRailDots is idempotent.
+  ensureRailDelegates(rail);
+  // After the rail is reconciled, presence dots are re-painted: any thumb
+  // whose skeleton was rebuilt lost its dot. Microtask so renderRail
+  // finishes first; renderPresenceRailDots is idempotent.
   queueMicrotask(() => { try { renderPresenceRailDots(); } catch {} });
   // fitThumb during the loop below runs before this batch of thumbs has its
   // final laid-out width (clientWidth can be 0 on first paint / load), so its
@@ -1719,16 +1760,47 @@ function renderRail() {
   requestAnimationFrame(() => {
     document.querySelectorAll('#rail-list .thumb-frame').forEach(fitThumb);
   });
+  // Chart thumbnails take the deck theme as an out-of-band input, so a theme
+  // change must invalidate frames even when the slide HTML is identical.
+  const themeKey = JSON.stringify((state.deck && state.deck.theme) || {});
+  const byID = new Map();
+  rail.querySelectorAll(':scope > .thumb').forEach(n => byID.set(n.dataset.id, n));
+  const seen = new Set();
+  let cursor = rail.firstElementChild;
   state.slideIDs.forEach((id, i) => {
-    const t = document.createElement('div');
-    const hidden = !!state.slideHidden[id];
-    t.className = 'thumb' + (id === state.currentID ? ' active' : '') + (hidden ? ' hidden-slide' : '');
-    t.draggable = true;
-    t.dataset.id = id;
+    seen.add(id);
+    let t = byID.get(id);
+    if (!t) {
+      t = document.createElement('div');
+      t.dataset.id = id;
+      t.draggable = true;
+    }
+    updateThumb(t, id, i, themeKey);
+    // Keyed reorder: when the thumb is already in place, just advance;
+    // otherwise insert (or move) it before the cursor.
+    if (t === cursor) {
+      cursor = cursor.nextElementSibling;
+    } else {
+      rail.insertBefore(t, cursor);
+    }
+  });
+  byID.forEach((n, id) => { if (!seen.has(id)) n.remove(); });
+}
+
+// updateThumb brings one rail thumb up to date. The skeleton (buttons, badges,
+// label) is rebuilt only when its inputs change; the slide number and active
+// highlight are patched in place; the frame is repainted only when the
+// thumbnail HTML or theme changed.
+function updateThumb(t, id, i, themeKey) {
+  const hidden = !!state.slideHidden[id];
+  const isTpl = !!(state.slideTemplates && state.slideTemplates[id]);
+  const title = (state.slideTitles && state.slideTitles[id]) || '';
+  t.className = 'thumb' + (id === state.currentID ? ' active' : '') + (hidden ? ' hidden-slide' : '');
+  const sig = hidden + '|' + isTpl + '|' + title;
+  if (t._railSig !== sig) {
+    t._railSig = sig;
     const hideTitle = hidden ? 'Show in viewer' : 'Hide from viewer';
     const hideIcon = hidden ? '👁' : '⦸';
-    const title = (state.slideTitles && state.slideTitles[id]) || '';
-    const isTpl = !!(state.slideTemplates && state.slideTemplates[id]);
     t.innerHTML = `
       <div class="thumb-num">${i + 1}</div>
       <div class="thumb-actions">
@@ -1742,18 +1814,90 @@ function renderRail() {
       <div class="thumb-frame"></div>
       <div class="thumb-label" title="${escAttr(title)}">${title ? escHTML(title) : ''}</div>
     `;
-    const frame = t.querySelector('.thumb-frame');
-    paintThumbFrame(frame, id);
-    t.onclick = ev => {
-      if (ev.target.closest('button')) return;
-      selectSlide(id);
-    };
-    t.querySelector('[data-act=add]').onclick = e => { e.stopPropagation(); addSlideAfter(id, e.currentTarget); };
-    t.querySelector('[data-act=hide]').onclick = e => { e.stopPropagation(); toggleSlideHidden(id); };
-    t.querySelector('[data-act=dup]').onclick = e => { e.stopPropagation(); duplicate(id); };
-    t.querySelector('[data-act=del]').onclick = e => { e.stopPropagation(); deleteSlide(id); };
-    wireRailDrag(t);
-    rail.appendChild(t);
+    t._thumbKey = undefined; // frame node was just recreated — force repaint
+  } else {
+    const num = t.querySelector('.thumb-num');
+    if (num && num.textContent !== String(i + 1)) num.textContent = String(i + 1);
+  }
+  const key = themeKey + '\u0000' + (state.thumbHTML[id] || '');
+  if (t._thumbKey !== key) {
+    t._thumbKey = key;
+    paintThumbFrame(t.querySelector('.thumb-frame'), id);
+  }
+}
+
+// ensureRailDelegates attaches one set of delegated listeners to the rail
+// container — replacing the five per-thumb listeners the old renderRail
+// re-attached on every rebuild. Idempotent.
+function ensureRailDelegates(rail) {
+  if (rail._delegated) return;
+  rail._delegated = true;
+  rail.addEventListener('click', e => {
+    const t = e.target.closest('.thumb');
+    if (!t) return;
+    const id = t.dataset.id;
+    const btn = e.target.closest('button[data-act]');
+    if (btn) {
+      e.stopPropagation();
+      switch (btn.dataset.act) {
+        case 'add':  addSlideAfter(id, btn); break;
+        case 'hide': toggleSlideHidden(id); break;
+        case 'dup':  duplicate(id); break;
+        case 'del':  deleteSlide(id); break;
+      }
+      return;
+    }
+    if (e.target.closest('button')) return;
+    selectSlide(id);
+  });
+  rail.addEventListener('dragstart', e => {
+    const t = e.target.closest('.thumb');
+    if (!t) return;
+    e.dataTransfer.setData('text/plain', t.dataset.id);
+    e.dataTransfer.effectAllowed = 'move';
+    t.classList.add('dragging');
+    startRailAutoScroll();
+  });
+  rail.addEventListener('dragend', e => {
+    const t = e.target.closest('.thumb');
+    if (t) t.classList.remove('dragging');
+    document.querySelectorAll('.thumb').forEach(x => x.classList.remove('drop-above', 'drop-below'));
+    stopRailAutoScroll();
+  });
+  rail.addEventListener('dragover', e => {
+    const t = e.target.closest('.thumb');
+    if (!t) return;
+    e.preventDefault();
+    const r = t.getBoundingClientRect();
+    const above = e.clientY < r.top + r.height / 2;
+    t.classList.toggle('drop-above', above);
+    t.classList.toggle('drop-below', !above);
+  });
+  rail.addEventListener('dragleave', e => {
+    const t = e.target.closest('.thumb');
+    if (!t) return;
+    // Ignore moves between a thumb's own children.
+    if (e.relatedTarget && t.contains(e.relatedTarget)) return;
+    t.classList.remove('drop-above', 'drop-below');
+  });
+  rail.addEventListener('drop', async e => {
+    const t = e.target.closest('.thumb');
+    if (!t) return;
+    e.preventDefault();
+    stopRailAutoScroll();
+    const draggedID = e.dataTransfer.getData('text/plain');
+    const targetID = t.dataset.id;
+    if (draggedID === targetID) return;
+    const r = t.getBoundingClientRect();
+    const above = e.clientY < r.top + r.height / 2;
+    const targetIdx = state.slideIDs.indexOf(targetID);
+    let to = above ? targetIdx : targetIdx + 1;
+    const fromIdx = state.slideIDs.indexOf(draggedID);
+    if (fromIdx < to) to -= 1;
+    const updated = await api.move(draggedID, to);
+    state.deck = updated;
+    state.slideIDs = updated.slides;
+    renderRail();
   });
 }
 
@@ -1822,45 +1966,6 @@ function scrollRailToActive() {
   };
   // Defer to next frame so thumbnail heights have settled after renderRail().
   requestAnimationFrame(run);
-}
-
-function wireRailDrag(el) {
-  el.addEventListener('dragstart', e => {
-    e.dataTransfer.setData('text/plain', el.dataset.id);
-    e.dataTransfer.effectAllowed = 'move';
-    el.classList.add('dragging');
-    startRailAutoScroll();
-  });
-  el.addEventListener('dragend', () => {
-    el.classList.remove('dragging');
-    document.querySelectorAll('.thumb').forEach(x => x.classList.remove('drop-above', 'drop-below'));
-    stopRailAutoScroll();
-  });
-  el.addEventListener('dragover', e => {
-    e.preventDefault();
-    const r = el.getBoundingClientRect();
-    const above = e.clientY < r.top + r.height / 2;
-    el.classList.toggle('drop-above', above);
-    el.classList.toggle('drop-below', !above);
-  });
-  el.addEventListener('dragleave', () => el.classList.remove('drop-above', 'drop-below'));
-  el.addEventListener('drop', async e => {
-    e.preventDefault();
-    stopRailAutoScroll();
-    const draggedID = e.dataTransfer.getData('text/plain');
-    const targetID = el.dataset.id;
-    if (draggedID === targetID) return;
-    const r = el.getBoundingClientRect();
-    const above = e.clientY < r.top + r.height / 2;
-    const targetIdx = state.slideIDs.indexOf(targetID);
-    let to = above ? targetIdx : targetIdx + 1;
-    const fromIdx = state.slideIDs.indexOf(draggedID);
-    if (fromIdx < to) to -= 1;
-    const updated = await api.move(draggedID, to);
-    state.deck = updated;
-    state.slideIDs = updated.slides;
-    renderRail();
-  });
 }
 
 // Native HTML5 drag-and-drop doesn't auto-scroll inner overflow containers
@@ -1994,7 +2099,9 @@ function renderCanvas(skipFit) {
       // render in canvas-absolute coords (the scaler is the canvas root), so
       // we add the parent's top-left as an offset.
       const offset = parentOriginInCanvas(r);
-      scaler.appendChild(buildHandles(sel, offset));
+      const hw = buildHandles(sel, offset);
+      hw.dataset.handles = '1'; // findable by refreshSelectionHandles
+      scaler.appendChild(hw);
     }
   }
   // Step-order badges: one per click-trigger action across all elements.
@@ -2101,6 +2208,88 @@ function flushRenderCanvasRAF() {
     cancelAnimationFrame(_rcRAF);
     _rcFlush();
   }
+}
+
+// refreshSelectionHandles re-seats the selection handles against the current
+// element geometry without a full canvas rebuild. Used by the inspector's
+// keystroke path.
+function refreshSelectionHandles() {
+  const scaler = $('canvas-scaler');
+  if (!scaler) return;
+  scaler.querySelectorAll(':scope > [data-handles]').forEach(n => n.remove());
+  if (!state.selectedElID || !handlesAllowedFor(state.selectedElID)) return;
+  const r = findElementAndOwner(state.selectedElID);
+  if (!r || !r.el) return;
+  const hw = buildHandles(r.el, parentOriginInCanvas(r));
+  hw.dataset.handles = '1';
+  scaler.appendChild(hw);
+}
+
+// slideHasLineBoundTo reports whether any line on the slide (top level, in a
+// container, or in a table container-cell) has an endpoint bound to elID —
+// in which case moving elID must reflow that line, so the cheap single-node
+// patch below can't be used.
+function slideHasLineBoundTo(sl, elID) {
+  const bound = list => list.some(e => isLine(e) && ['from', 'to'].some(k => {
+    const pt = e.content && e.content[k];
+    return pt && pt.bind && pt.bind.elementId === elID;
+  }));
+  if (bound(sl.elements)) return true;
+  for (const e of sl.elements) {
+    if (e.type === 'container') {
+      if (bound(containerChildren(e))) return true;
+    } else if (e.type === 'table') {
+      for (const cc of tableContainerCells(e)) {
+        if (bound(cc.elements)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// patchInspectorGeometry is the keystroke path for the inspector's numeric
+// geometry fields (x/y/w/h, scale, rotate, skew, z, opacity, padding):
+// restyle the edited element's node in place and re-seat the selection
+// handles, instead of tearing down and rebuilding every element on the slide
+// (renderCanvas re-runs Prism/mermaid/KaTeX/chart for everything). Falls back
+// to a coalesced full rebuild whenever the geometry influences more than the
+// element's own box: lines (their SVG must be redrawn), end-state view, slide
+// actions targeting the element (ghosts / step badges / init-adjusted views),
+// or a connector bound to it. The inputs' change/blur runs a full
+// renderCanvas() to normalize everything.
+function patchInspectorGeometry(el) {
+  const sl = state.currentSlide;
+  const esc = window.CSS && CSS.escape ? CSS.escape(el.id) : el.id;
+  const node = sl && document.querySelector('#canvas-scaler .el[data-id="' + esc + '"]');
+  const acts = (sl && Array.isArray(sl.actions)) ? sl.actions : [];
+  if (!node || state.showEndState || isLine(el) || el.customCSS ||
+      acts.some(a => a.target === el.id) ||
+      slideHasLineBoundTo(sl, el.id)) {
+    renderCanvasRAF(true);
+    return;
+  }
+  // Only the pure-geometry subset of applyElementStyle: the fill* renderers
+  // (container, table, math) override display/alignment/overflow on the same
+  // node, so re-applying the full base style would corrupt them.
+  const s = node.style;
+  s.left = el.position.x + 'px';
+  s.top = el.position.y + 'px';
+  s.width = el.size.w + 'px';
+  s.height = el.size.h + 'px';
+  s.zIndex = el.z || 0;
+  s.opacity = (el.opacity !== undefined && el.opacity !== null) ? el.opacity : '';
+  const sx = el.transform.scale.x || 1;
+  const sy = el.transform.scale.y || 1;
+  s.transform = `rotate(${el.transform.rotate || 0}deg) scale(${sx},${sy}) skew(${el.transform.skew.x || 0}deg,${el.transform.skew.y || 0}deg)`;
+  const p = el.padding;
+  if (p && ((p.top|0) || (p.right|0) || (p.bottom|0) || (p.left|0))) {
+    s.padding = `${p.top|0}px ${p.right|0}px ${p.bottom|0}px ${p.left|0}px`;
+  } else {
+    s.padding = '';
+  }
+  refreshSelectionHandles();
+  // Another user may have this element selected — keep their ring tracking.
+  queueMicrotask(() => { try { renderPresenceRings(); } catch {} });
 }
 
 function buildElementNode(el) {
@@ -8510,7 +8699,15 @@ function wireElementInspector(el) {
     markDirty();
     renderActionsPanel();
   };
-  const num = (id, set) => { const n = $(id); if (n) n.oninput = () => { set(parseFloat(n.value) || 0); markDirty(); renderCanvas(); }; };
+  // Numeric geometry fields: per keystroke only the edited element's node is
+  // restyled (patchInspectorGeometry); the full rebuild that re-runs every
+  // heavy content renderer waits for change/blur.
+  const num = (id, set) => {
+    const n = $(id);
+    if (!n) return;
+    n.oninput = () => { set(parseFloat(n.value) || 0); markDirty(); patchInspectorGeometry(el); };
+    n.onchange = () => renderCanvas();
+  };
   // X/Y/W/H edit the element's *base* position/size. Init actions are
   // edited from the Init actions section below — the canvas reflects
   // their effect, but the base values stay independently editable up here.
@@ -8532,8 +8729,9 @@ function wireElementInspector(el) {
         if (hN && document.activeElement !== hN) hN.value = String(el.size.h);
       }
       el.size.w = newW;
-      markDirty(); renderCanvas();
+      markDirty(); patchInspectorGeometry(el);
     };
+    $('i-w').onchange = () => renderCanvas();
   }
   if ($('i-h')) {
     $('i-h').oninput = () => {
@@ -8545,8 +8743,9 @@ function wireElementInspector(el) {
         if (wN && document.activeElement !== wN) wN.value = String(el.size.w);
       }
       el.size.h = newH;
-      markDirty(); renderCanvas();
+      markDirty(); patchInspectorGeometry(el);
     };
+    $('i-h').onchange = () => renderCanvas();
   }
   if ($('i-lock-ratio')) {
     $('i-lock-ratio').onchange = () => {
@@ -8572,8 +8771,9 @@ function wireElementInspector(el) {
       el.opacity = parseFloat(e.target.value);
       e.target.previousElementSibling.textContent = `Opacity (${Math.round(el.opacity * 100)}%)`;
       markDirty();
-      renderCanvas();
+      patchInspectorGeometry(el);
     };
+    $('i-op').onchange = () => renderCanvas();
   }
 
   // Align/Padding controls are absent for lines (1-D) — guard their wiring.
@@ -8605,10 +8805,12 @@ function wireElementInspector(el) {
     // Drop the field entirely when all sides are 0 — keeps slide JSON clean.
     const p = el.padding;
     if (!p.top && !p.right && !p.bottom && !p.left) delete el.padding;
-    markDirty(); renderCanvas();
+    markDirty(); patchInspectorGeometry(el);
   }
   for (const [side, id] of Object.entries(padIDs)) {
-    if ($(id)) $(id).oninput = () => writePadding(side, $(id).value);
+    if (!$(id)) continue;
+    $(id).oninput = () => writePadding(side, $(id).value);
+    $(id).onchange = () => renderCanvas();
   }
 
   if ($('i-css')) {
@@ -9767,7 +9969,7 @@ async function saveNow() {
       mergeConflicts.push({ kind: 'deck', conflicts: res.conflicts });
     }
     if (res.body.slides && res.body.slides.length !== document.querySelectorAll('.thumb').length) {
-      await refreshThumbs();
+      await refreshThumbs([]); // membership changed; only missing thumbs need a render
     }
   })();
 
@@ -9968,7 +10170,7 @@ function addSlideAfter(afterId, anchorEl) {
 async function afterSlideCreate(created) {
   state.deck = await api.deck();
   state.slideIDs = state.deck.slides;
-  await refreshThumbs();
+  await refreshThumbs([created.id]);
   await selectSlide(created.id);
 }
 
@@ -10303,7 +10505,7 @@ async function duplicate(id) {
   const created = await api.duplicate(id);
   state.deck = await api.deck();
   state.slideIDs = state.deck.slides;
-  await refreshThumbs();
+  await refreshThumbs([created.id]);
   await selectSlide(created.id);
 }
 

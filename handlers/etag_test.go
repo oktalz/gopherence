@@ -4,6 +4,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/oktalz/slides/model"
+	"github.com/oktalz/slides/store"
 )
 
 func TestWriteETagIfMatch(t *testing.T) {
@@ -41,5 +44,102 @@ func TestWriteETagIfMatch(t *testing.T) {
 				t.Errorf("status = %d, want 304", rec.Code)
 			}
 		})
+	}
+}
+
+// get performs a GET against handler with an optional If-None-Match header and
+// returns the recorder.
+func get(t *testing.T, handler http.HandlerFunc, target, ifNoneMatch string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	return rec
+}
+
+// TestGetDeckETag checks GET /api/deck 304s on a matching If-None-Match and
+// that a deck write (version bump) invalidates the tag.
+func TestGetDeckETag(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	d := &deps{st: st}
+
+	rec := get(t, d.getDeck, "/api/deck", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	tag := rec.Header().Get("ETag")
+	if tag == "" {
+		t.Fatal("no ETag on GET /api/deck")
+	}
+
+	if rec := get(t, d.getDeck, "/api/deck", tag); rec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET = %d, want 304", rec.Code)
+	}
+
+	deck, _ := st.ReadDeck()
+	deck.Title = "renamed"
+	if _, err := st.WriteDeck(deck); err != nil {
+		t.Fatalf("WriteDeck: %v", err)
+	}
+	rec = get(t, d.getDeck, "/api/deck", tag)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET after write = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("ETag") == tag {
+		t.Fatal("ETag unchanged after deck write")
+	}
+}
+
+// TestListSlidesETag checks GET /api/slides 304s on a match and that the tag
+// changes when a slide's content changes — even though that bumps only the
+// slide version, not the deck version.
+func TestListSlidesETag(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	sl, err := st.WriteSlide(model.Slide{ID: store.NewID(), Title: "first", Elements: []model.Element{}})
+	if err != nil {
+		t.Fatalf("WriteSlide: %v", err)
+	}
+	deck, _ := st.ReadDeck()
+	deck.Slides = []string{sl.ID}
+	if _, err := st.WriteDeck(deck); err != nil {
+		t.Fatalf("WriteDeck: %v", err)
+	}
+	d := &deps{st: st}
+
+	rec := get(t, d.listSlides, "/api/slides", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	tag := rec.Header().Get("ETag")
+	if tag == "" {
+		t.Fatal("no ETag on GET /api/slides")
+	}
+
+	if rec := get(t, d.listSlides, "/api/slides", tag); rec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET = %d, want 304", rec.Code)
+	}
+
+	// Slide-only change: deck.json is untouched, list output (title) changes.
+	sl.Title = "renamed"
+	if _, err := st.WriteSlide(sl); err != nil {
+		t.Fatalf("WriteSlide 2: %v", err)
+	}
+	rec = get(t, d.listSlides, "/api/slides", tag)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET after slide write = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("ETag") == tag {
+		t.Fatal("ETag unchanged after slide content change")
 	}
 }

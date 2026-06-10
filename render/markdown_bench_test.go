@@ -34,6 +34,15 @@ const benchInlineInput = "A line with **bold**, *italic*, `code`, $x^2$ math, [a
 func BenchmarkRenderMarkdown(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
+		_ = renderMarkdownUncached(benchBlockInput)
+	}
+}
+
+// BenchmarkRenderMarkdownMemoized measures the cache-hit path: everything
+// after the first iteration is an LRU lookup.
+func BenchmarkRenderMarkdownMemoized(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
 		_ = renderMarkdown(benchBlockInput)
 	}
 }
