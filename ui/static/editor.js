@@ -3549,7 +3549,7 @@ function renderQRCodeInto(host, text, opts) {
   const ec = (opts && opts.ec) || 'M';
   const bg = (opts && opts.bg) || '#ffffff';
   const fg = (opts && opts.fg) || '#000000';
-  const margin = opts && Number.isFinite(opts.margin) ? opts.margin : 4;
+  const margin = opts && Number.isFinite(opts.margin) ? opts.margin : 1;
   host.innerHTML = '';
   const data = (text == null || text === '') ? ' ' : text;
   try {
@@ -3610,7 +3610,7 @@ function fillQRCode(node, el) {
     ec: c.errorCorrection,
     bg,
     fg: c.foreground,
-    margin: Number.isFinite(c.margin) ? c.margin : 4,
+    margin: Number.isFinite(c.margin) ? c.margin : 1,
   });
 }
 
@@ -9276,7 +9276,7 @@ function wireElementInspector(el) {
       $('c-ec').onchange = () => { el.content.errorCorrection = $('c-ec').value; markDirty(); renderCanvas(); };
       $('c-margin').oninput = () => {
         const v = parseInt($('c-margin').value, 10);
-        el.content.margin = Number.isFinite(v) && v >= 0 ? v : 4;
+        el.content.margin = Number.isFinite(v) && v >= 0 ? v : 1;
         markDirty(); renderCanvas();
       };
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
@@ -9815,6 +9815,7 @@ function addElement(type, opts) {
   // square/proportional (the default shape is a 320×320 square). An explicit
   // shape variant from the toolbar quick-pick overrides the rect default.
   // Lines are the exception: they're 1-D (endpoints, no ratio) — see below.
+  // QR codes are inherently square, so they also lock their ratio.
   if (type === 'shape') {
     if (opts && opts.shape) el.content.shape = opts.shape;
     if (el.content.shape === 'line') {
@@ -9823,6 +9824,9 @@ function addElement(type, opts) {
     } else {
       el.lockRatio = true;
     }
+  }
+  if (type === 'qrcode') {
+    el.lockRatio = true;
   }
   // A size from the toolbar table picker overrides the 2×2 default.
   if (type === 'table' && opts && opts.rows && opts.cols) {
@@ -9868,7 +9872,7 @@ function defaultContent(type) {
       errorCorrection: 'M',
       background: '#ffffff',
       foreground: '#000000',
-      margin: 4,
+      margin: 1,
     };
     case 'container': return {
       children: [],

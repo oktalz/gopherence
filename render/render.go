@@ -1490,8 +1490,8 @@ func renderQRCode(b io.Writer, el model.Element, c model.QRCodeContent) {
 	bg := orDef(c.Background, "#ffffff")
 	fg := orDef(c.Foreground, "#000000")
 	margin := c.Margin
-	if margin < 0 {
-		margin = 0
+	if margin <= 0 {
+		margin = 1
 	}
 	_, _ = io.WriteString(b, `<div class="el el-qrcode"`)
 	writeAnimAttrs(b, el)

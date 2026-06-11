@@ -803,7 +803,7 @@ type QRCodeContent struct {
 	ErrorCorrection string `json:"errorCorrection,omitempty"` // L | M | Q | H (default M)
 	Background      string `json:"background,omitempty"`      // default #ffffff
 	Foreground      string `json:"foreground,omitempty"`      // default #000000
-	Margin          int    `json:"margin,omitempty"`          // module-count margin; default 4
+	Margin          int    `json:"margin,omitempty"`          // module-count margin; default 1
 }
 
 // ChartContent is a data-driven graph rendered as inline SVG by ui/chart.js.

@@ -1270,12 +1270,12 @@ function wireQRCodes(root) {
     const ec = node.dataset.ec || 'M';
     const bg = node.dataset.bg || '#ffffff';
     const fg = node.dataset.fg || '#000000';
-    const margin = parseInt(node.dataset.margin || '4', 10);
+    const margin = parseInt(node.dataset.margin || '1', 10);
     try {
       const qr = qrcode(0, ec);
       qr.addData(text === '' ? ' ' : text);
       qr.make();
-      host.innerHTML = qr.createSvgTag({ cellSize: 1, margin: Number.isFinite(margin) ? margin : 4, scalable: true });
+      host.innerHTML = qr.createSvgTag({ cellSize: 1, margin: Number.isFinite(margin) ? margin : 1, scalable: true });
       const svg = host.querySelector('svg');
       if (svg) {
         svg.style.width = '100%';
