@@ -4773,6 +4773,13 @@ let lastClick = { id: null, t: 0, wasSelected: false };
 function onElementMouseDown(ev, el) {
   if (ev.target.closest('.handle')) return;
   if (ev.target.classList.contains('editing-text')) return;
+  // While an element is being inline-edited (text/code/mermaid), ignore mouse
+  // interactions anywhere inside it — clicking padding/scrollbars must not start
+  // a drag or change selection. A click truly outside fires on another node and
+  // blurs the editor, which commits the edit. Tables don't get the 'editing'
+  // class (cell edits are guarded by 'editing-text' above), so this is a no-op
+  // for them.
+  if (ev.currentTarget.classList.contains('editing')) return;
   ev.stopPropagation();
 
   // Snapshot the selection state *before* this click handles selection,
@@ -4784,7 +4791,15 @@ function onElementMouseDown(ev, el) {
   // Container double-click detection (manual — see comment on lastClick).
   // Only triggers when the same container is clicked twice in a row, not
   // already entered, and the second click lands on the container's own body.
-  const now = Date.now();
+  //
+  // Use ev.timeStamp (when the click actually happened), NOT Date.now() (when
+  // this handler runs). Selecting an element re-renders the whole canvas; for
+  // heavy elements like mermaid the diagram re-renders asynchronously and keeps
+  // the main thread busy, so the second click's handler can run >350ms after the
+  // first even when the user double-clicked quickly. Date.now() measured here
+  // would then exceed DBLCLICK_MS and the double-click would be missed; the
+  // event timestamp reflects the real inter-click interval regardless of lag.
+  const now = ev.timeStamp;
   if (
     el.type === 'container' &&
     state.activeContainerID !== el.id &&
@@ -4841,6 +4856,9 @@ function onElementMouseDown(ev, el) {
     startTextEdit(ev, el);
     return;
   }
+  // NOTE: code & mermaid inline-edit is handled by a capture-phase document
+  // listener (see lastEditClick / startCodeEdit / startMermaidEdit), not here —
+  // their large empty boxes make the per-node detector unreliable.
   lastClick = { id: el.id, t: now, wasSelected: wasSelectedBefore };
 
   // Active-cell cross-table behavior: clicking another element clears the
@@ -5224,6 +5242,148 @@ function startCellEdit(el, ri, ci) {
     td.addEventListener('keydown', onKey);
   });
 }
+
+// Double-click a code element → edit its source in place. We make the rendered
+// <code> contentEditable, swap the Prism-highlighted spans for the raw source,
+// and re-highlight via renderCanvas on commit. Mirrors startTextEdit; Tab
+// inserts two spaces (handy for code) instead of moving focus. `node` is the
+// element's .el-code DOM node (supplied by the double-click detector).
+function startCodeEdit(el, node) {
+  if (!node) return;
+  const code = node.querySelector('pre > code');
+  if (!code) return;
+  node.classList.add('editing');
+  code.classList.add('editing-text');
+  code.contentEditable = 'true';
+  code.spellcheck = false;
+  // display:block + pre-wrap give predictable caret/line behavior while typing,
+  // regardless of Prism's inline <code> defaults. renderCanvas rebuilds the node
+  // on finish, so there's no inline style to clean up.
+  code.style.display = 'block';
+  code.style.whiteSpace = 'pre-wrap';
+  code.style.outline = 'none';
+  code.textContent = (el.content && el.content.source) || '';
+  code.focus();
+  const sel = window.getSelection();
+  const rng = document.createRange();
+  rng.selectNodeContents(code);
+  sel.removeAllRanges();
+  sel.addRange(rng);
+
+  function finish() {
+    el.content = el.content || {};
+    const newText = code.innerText.replace(/\r\n?/g, '\n');
+    if (newText !== (el.content.source || '')) {
+      el.content.source = newText;
+      markDirty();
+    }
+    code.contentEditable = 'false';
+    code.classList.remove('editing-text');
+    code.removeEventListener('blur', finish);
+    code.removeEventListener('keydown', onKey);
+    renderCanvas();
+    renderInspector();
+  }
+  function onKey(e) {
+    e.stopPropagation();
+    if (e.key === 'Escape') { e.preventDefault(); finish(); return; }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); finish(); return; }
+    if (e.key === 'Tab') { e.preventDefault(); document.execCommand('insertText', false, '  '); }
+  }
+  code.addEventListener('blur', finish);
+  code.addEventListener('keydown', onKey);
+}
+
+// Double-click a mermaid element → edit its source in place. The canvas normally
+// shows the rendered diagram, so we replace the node's contents with a raw-source
+// editor and re-render the diagram on commit (via renderCanvas → fillMermaid).
+// `node` is the element's .el-mermaid DOM node (supplied by the detector).
+function startMermaidEdit(el, node) {
+  if (!node) return;
+  node.classList.add('editing');
+  node.innerHTML = '';
+  const editor = document.createElement('div');
+  editor.className = 'el-mermaid-edit editing-text';
+  editor.contentEditable = 'true';
+  editor.spellcheck = false;
+  editor.textContent = (el.content && el.content.source) || '';
+  node.appendChild(editor);
+  editor.focus();
+  const sel = window.getSelection();
+  const rng = document.createRange();
+  rng.selectNodeContents(editor);
+  sel.removeAllRanges();
+  sel.addRange(rng);
+
+  function finish() {
+    el.content = el.content || {};
+    const newText = editor.innerText.replace(/\r\n?/g, '\n');
+    if (newText !== (el.content.source || '')) {
+      el.content.source = newText;
+      markDirty();
+    }
+    editor.removeEventListener('blur', finish);
+    editor.removeEventListener('keydown', onKey);
+    renderCanvas();
+    renderInspector();
+  }
+  function onKey(e) {
+    e.stopPropagation();
+    if (e.key === 'Escape') { e.preventDefault(); finish(); return; }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); finish(); return; }
+    if (e.key === 'Tab') { e.preventDefault(); document.execCommand('insertText', false, '  '); }
+  }
+  editor.addEventListener('blur', finish);
+  editor.addEventListener('keydown', onKey);
+}
+
+// Robust double-click-to-edit for code & mermaid.
+//
+// These two element types render a large box that's mostly empty around their
+// content (the code text, or the diagram shapes), so the per-node mousedown
+// detector used by text/table is unreliable for them: selecting on the first
+// click rebuilds the whole canvas, and the second mousedown frequently fails to
+// reach the freshly-rebuilt node when it lands on empty box area — the symptom
+// being "double-click only works on the characters, not on the box". Native
+// 'dblclick' is no help either (the first click's re-render destroys the node,
+// so the browser never fires it).
+//
+// A capture-phase listener on the document sidesteps all of that: it observes
+// every mousedown before any node handler and is never torn down, so both clicks
+// of a double-click are always seen no matter where in the box they land or how
+// many times the canvas re-rendered in between. ev.timeStamp (real click time,
+// not handler-run time) keeps the interval honest even when a heavy mermaid
+// re-render delays handler execution.
+let lastEditClick = { id: null, t: 0 };
+document.addEventListener('mousedown', ev => {
+  if (!(ev.target instanceof Element)) return;
+  if (ev.target.closest('.handle')) return;        // resize handle, not an edit
+  if (ev.target.closest('.editing-text')) return;  // already inside an editor
+  const node = ev.target.closest('.el-code, .el-mermaid');
+  if (!node) { lastEditClick = { id: null, t: 0 }; return; }
+  const id = node.dataset.id;
+  const found = id && findElementAndOwner(id);
+  const el = found && found.el;
+  if (!el) { lastEditClick = { id: null, t: 0 }; return; }
+  const editable =
+    (el.type === 'code' && !(el.content && el.content.dynamic)) ||
+    el.type === 'mermaid';
+  if (!editable) { lastEditClick = { id: null, t: 0 }; return; }
+  const now = ev.timeStamp;
+  if (lastEditClick.id === id && now - lastEditClick.t < DBLCLICK_MS) {
+    // Second click → enter edit. Stop the event so the node's own mousedown
+    // (selection + drag) never runs, and prevent the browser's text-selection /
+    // focus default (we place the caret ourselves).
+    lastEditClick = { id: null, t: 0 };
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (el.type === 'mermaid') startMermaidEdit(el, node);
+    else startCodeEdit(el, node);
+    return;
+  }
+  // First click → record it and let selection/drag proceed normally.
+  lastEditClick = { id, t: now };
+}, true);
 
 // ---------- Inspector ----------
 
@@ -11508,29 +11668,49 @@ function codeElementPickerHTML(id, selectedID) {
   return `<select id="${id}" style="width:100%">${opts}</select>`;
 }
 
+// Font picker options, grouped. "Embedded" fonts ship with the app (see
+// ui/static/fonts.css + ui/static/fonts/*.woff2): they render identically in
+// editor, viewer and PDF/PNG export on every OS, and cover latin-ext (Croatian
+// č ć ž š đ …). "System" fonts depend on what the viewer's machine has
+// installed, so they are NOT WYSIWYG across machines and will fall back at
+// export time — kept for convenience but separated so the distinction is clear.
+const FONT_PICKER_GROUPS = [
+  { label: 'Embedded (export-safe)', options: [
+    { value: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Inter (default)' },
+    { value: "'Roboto', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Roboto' },
+    { value: "'Open Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Open Sans' },
+    { value: "'Noto Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Noto Sans' },
+    { value: "'Albert Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Albert Sans' },
+    { value: "'Liberation Sans', Arial, Helvetica, sans-serif", label: 'Liberation Sans (Arial)' },
+  ]},
+  { label: 'System (not export-safe)', options: [
+    { value: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif", label: 'System Sans-serif' },
+    { value: "Georgia, 'Times New Roman', Times, serif", label: 'System Serif' },
+    { value: "ui-monospace, SFMono-Regular, Menlo, monospace", label: 'System Monospace' },
+    { value: "Arial, Helvetica, sans-serif", label: 'Arial' },
+    { value: "'Courier New', Courier, monospace", label: 'Courier New' },
+    { value: "'Comic Sans MS', 'Comic Sans', cursive", label: 'Comic Sans' },
+    { value: "Impact, fantasy", label: 'Impact' },
+  ]},
+];
+
+// Flat list of every preset value, derived from the groups so it can never
+// drift out of sync with what the dropdown actually offers.
+const FONT_PICKER_VALUES = FONT_PICKER_GROUPS.flatMap(g => g.options.map(o => o.value));
+
 function fontFamilyPickerHTML(id, val) {
-  const isPreset = !val || [
-    "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-    "ui-monospace, SFMono-Regular, Menlo, monospace",
-    "Georgia, 'Times New Roman', Times, serif",
-    "Arial, Helvetica, sans-serif",
-    "'Courier New', Courier, monospace",
-    "'Comic Sans MS', 'Comic Sans', cursive",
-    "Impact, fantasy",
-    "'Open Sans', Arial, sans-serif"
-  ].includes(val);
+  const isPreset = !val || FONT_PICKER_VALUES.includes(val);
+  const groups = FONT_PICKER_GROUPS.map(g => `
+      <optgroup label="${escAttr(g.label)}">
+        ${g.options.map(o =>
+          `<option value="${escAttr(o.value)}" ${val === o.value ? 'selected' : ''}>${escHTML(o.label)}</option>`
+        ).join('')}
+      </optgroup>`).join('');
 
   return `
     <select id="${id}-sel" style="width:100%">
       <option value="" ${!val ? 'selected' : ''}>Default</option>
-      <option value="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" ${val === "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" ? 'selected' : ''}>System Sans-serif</option>
-      <option value="'Open Sans', Arial, sans-serif" ${val === "'Open Sans', Arial, sans-serif" ? 'selected' : ''}>Open Sans</option>
-      <option value="Arial, Helvetica, sans-serif" ${val === "Arial, Helvetica, sans-serif" ? 'selected' : ''}>Arial</option>
-      <option value="Georgia, 'Times New Roman', Times, serif" ${val === "Georgia, 'Times New Roman', Times, serif" ? 'selected' : ''}>System Serif</option>
-      <option value="ui-monospace, SFMono-Regular, Menlo, monospace" ${val === "ui-monospace, SFMono-Regular, Menlo, monospace" ? 'selected' : ''}>System Monospace</option>
-      <option value="'Courier New', Courier, monospace" ${val === "'Courier New', Courier, monospace" ? 'selected' : ''}>Courier New</option>
-      <option value="'Comic Sans MS', 'Comic Sans', cursive" ${val === "'Comic Sans MS', 'Comic Sans', cursive" ? 'selected' : ''}>Comic Sans</option>
-      <option value="Impact, fantasy" ${val === "Impact, fantasy" ? 'selected' : ''}>Impact</option>
+      ${groups}
       <option value="custom" ${!isPreset ? 'selected' : ''}>Custom…</option>
     </select>
     <input type="text" id="${id}" value="${escAttr(val || '')}" placeholder="Type font name..." style="display:${!isPreset ? 'block' : 'none'}; margin-top:4px; width:100%">

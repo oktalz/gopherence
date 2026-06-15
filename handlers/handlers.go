@@ -999,8 +999,23 @@ func (d *deps) servePresenter(w http.ResponseWriter, _ *http.Request) {
 const printReadyScript = `<script>(function(){` +
 	`var done=function(){window.__printReady=true;` +
 	`document.documentElement.setAttribute('data-print-ready','1');};` +
+	// Explicitly kick off every embedded UI font in regular+bold, upright and
+	// italic. @font-face is font-display:block and only loads on demand, so a
+	// family a slide actually uses (or a weight/style it uses) could otherwise
+	// stay unrequested and document.fonts.ready would resolve before it is in,
+	// letting the capture measure the server's fallback font. Force the loads,
+	// wait for them (ignore failures), then fonts.ready, then two frames so
+	// layout settles. This is what makes the headless export use the embedded
+	// metrics instead of DejaVu/Liberation.
+	`var fp=Promise.resolve();` +
+	`if(document.fonts&&document.fonts.load){` +
+	`var fams=["Inter","Roboto","Open Sans","Noto Sans","Albert Sans","Liberation Sans"];` +
+	`var specs=["400 1em","700 1em","italic 400 1em","italic 700 1em"];var ps=[];` +
+	`fams.forEach(function(fm){specs.forEach(function(sp){` +
+	`ps.push(document.fonts.load(sp+' "'+fm+'"'));});});` +
+	`fp=Promise.all(ps).catch(function(){});}` +
 	`var f=(document.fonts&&document.fonts.ready)?document.fonts.ready:Promise.resolve();` +
-	`f.then(function(){return new Promise(function(r){` +
+	`fp.then(function(){return f;}).then(function(){return new Promise(function(r){` +
 	`requestAnimationFrame(function(){requestAnimationFrame(r);});});}).then(done);` +
 	`})();</script>`
 

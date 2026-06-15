@@ -42,7 +42,7 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg-app);
   color: var(--fg);
   overflow: hidden;
@@ -618,6 +618,27 @@ html, body {
 .canvas-scaler .el.editing {
   cursor: text;
   outline: 2px solid #4caf50;
+}
+
+/* Raw-source editor shown while a mermaid element is edited in place (see
+   startMermaidEdit). The element normally renders an SVG diagram; during edit
+   we swap in this monospace text surface and re-render the diagram on commit. */
+.canvas-scaler .el-mermaid .el-mermaid-edit {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 16px;
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 24px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow: auto;
+  cursor: text;
+  outline: none;
+  background: #ffffff;
+  color: #222222;
+  text-align: left;
 }
 
 .handle {
