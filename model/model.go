@@ -964,7 +964,17 @@ func ValidateCharts(elements []Element) error {
 }
 
 type TerminalContent struct {
-	Command       string `json:"command"`
+	Command string `json:"command"`
+	// Prepare runs once before Command, on the same shell session (same working
+	// dir, environment, FS root / tmp context — a `cd` or `export` here is
+	// visible to Command). Its output is NOT streamed to the client nor
+	// persisted; use it for setup (write fixtures, clone a repo, seed a context).
+	Prepare string `json:"prepare,omitempty"`
+	// Cleanup runs after Command on the same shell session, even when Command
+	// failed or the client disconnected mid-run. Its output is NOT streamed nor
+	// persisted; use it for teardown. It is bounded by a timeout and cancelled on
+	// server shutdown.
+	Cleanup       string `json:"cleanup,omitempty"`
 	Cwd           string `json:"cwd,omitempty"`
 	AutoRun       bool   `json:"autoRun,omitempty"`
 	HideCommand   bool   `json:"hideCommand,omitempty"`

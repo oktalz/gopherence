@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oktalz/slides/model"
@@ -2366,6 +2367,8 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	}()
 	var req struct {
 		Command string `json:"command"`
+		Prepare string `json:"prepare"` // setup; runs before Command, not streamed
+		Cleanup string `json:"cleanup"` // teardown; runs after Command, not streamed
 		Cwd     string `json:"cwd"`
 		SlideID string `json:"slideId"`
 		ElID    string `json:"elId"`
@@ -2501,10 +2504,26 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	stdoutW := newSSELineWriter(w, flusher, &mu, "stdout", capture)
 	stderrW := newSSELineWriter(w, flusher, &mu, "stderr", capture)
 
+	// Prepare and Cleanup run on the SAME runner as Command (so a `cd`/`export`
+	// in prepare is visible to the command), but their output is neither
+	// streamed nor persisted. The gate below feeds the SSE line writers only
+	// while the command phase is active; prepare/cleanup bytes are dropped.
+	// This avoids re-applying interp options after Run (unsupported) — we wire
+	// the gate in once at construction and just flip the flag between phases.
+	var streaming atomic.Bool
+	gate := func(dst io.Writer) io.Writer {
+		return writerFunc(func(p []byte) (int, error) {
+			if !streaming.Load() {
+				return len(p), nil // discard prepare/cleanup output
+			}
+			return dst.Write(p)
+		})
+	}
+
 	runner, err := interp.New(
 		interp.Dir(workDir),
 		interp.Env(nil),
-		interp.StdIO(nil, stdoutW, stderrW),
+		interp.StdIO(nil, gate(stdoutW), gate(stderrW)),
 		interp.OpenHandler(rootOpenHandler(root)),
 		interp.StatHandler(rootStatHandler(root)),
 		interp.ReadDirHandler2(rootReadDirHandler(root)),
@@ -2517,7 +2536,6 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	exitCode := 0
 	runCtx, stop := context.WithCancel(r.Context())
 	defer stop()
 	go func() {
@@ -2528,6 +2546,30 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// runAux parses and runs an auxiliary (prepare/cleanup) script on the shared
+	// runner. Output is gated off, so nothing reaches the client or the persisted
+	// run; parse/run failures are logged server-side, not surfaced to the viewer.
+	runAux := func(ctx context.Context, label, script string) {
+		if strings.TrimSpace(script) == "" {
+			return
+		}
+		aux, perr := syntax.NewParser().Parse(strings.NewReader(script), "")
+		if perr != nil {
+			log.Printf("slides: terminal %s parse error slide=%s el=%s: %v", label, req.SlideID, req.ElID, perr)
+			return
+		}
+		if rerr := runner.Run(ctx, aux); rerr != nil {
+			log.Printf("slides: terminal %s slide=%s el=%s: %v", label, req.SlideID, req.ElID, rerr)
+		}
+	}
+
+	// 1) Setup — same shell session, output discarded. Bounded by the client/
+	// shutdown context like the command.
+	runAux(runCtx, "prepare", req.Prepare)
+
+	// 2) Command — the only streamed + persisted phase.
+	streaming.Store(true)
+	exitCode := 0
 	if err := runner.Run(runCtx, prog); err != nil {
 		var status interp.ExitStatus
 		if errors.As(err, &status) {
@@ -2540,9 +2582,30 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	stdoutW.flush()
 	stderrW.flush()
+	streaming.Store(false)
 	d.persistRun(req.SlideID, req.ElID, req.Context, captured, exitCode)
+
+	// 3) Teardown — same shell session, output discarded. Runs even if the
+	// command failed or the client already disconnected (runCtx is cancelled on
+	// disconnect, so cleanup gets its own context derived from shutdown), so a
+	// terminal that mutates a shared context can reliably undo itself. Bounded by
+	// a timeout so a hung teardown can't pin the request open forever.
+	cleanupCtx, cleanupCancel := context.WithTimeout(d.shutdownCtx, terminalCleanupTimeout)
+	defer cleanupCancel()
+	runAux(cleanupCtx, "cleanup", req.Cleanup)
+
 	sseWriteJSON(w, flusher, "done", map[string]int{"code": exitCode})
 }
+
+// terminalCleanupTimeout bounds a terminal element's cleanup script. Cleanup
+// runs detached from the client request (so a disconnect doesn't skip teardown),
+// so it needs its own ceiling; it is still cancelled early on server shutdown.
+const terminalCleanupTimeout = 2 * time.Minute
+
+// writerFunc adapts a function to io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // readTerminalFile resolves a path under the most recent useTmp run for the
 // given (slide, terminal-element) pair and returns its bytes. Returns

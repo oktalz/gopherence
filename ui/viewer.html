@@ -1326,6 +1326,8 @@ function wireTerminals(root) {
     if (box.dataset.wired) return;
     box.dataset.wired = '1';
     const cmd = box.dataset.cmd || '';
+    const prepare = box.dataset.prepare || '';
+    const cleanup = box.dataset.cleanup || '';
     const cwd = box.dataset.cwd || '';
     const useCodeID = box.dataset.useCodeId || '';
     const commandFromCodeID = box.dataset.commandFromCodeId || '';
@@ -1476,7 +1478,7 @@ function wireTerminals(root) {
         runCmd = code.source || '';
       }
 
-      abortCtrl = streamRun(runCmd, cwd, { slideID, elID, useTmp, tmpContext }, {
+      abortCtrl = streamRun(runCmd, cwd, { slideID, elID, useTmp, tmpContext, prepare, cleanup }, {
         onLine: (line, stream) => {
           const d = document.createElement('div');
           if (stream === 'stderr') d.style.color = '#ff8888';
@@ -1512,6 +1514,8 @@ function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       command, cwd: cwd || '',
+      prepare: (ids && ids.prepare) || '',
+      cleanup: (ids && ids.cleanup) || '',
       slideId: (ids && ids.slideID) || '',
       elId:    (ids && ids.elID) || '',
       useTmp:  !!(ids && ids.useTmp),
@@ -1578,12 +1582,15 @@ async function playCluster(cluster) {
 
 // Media playback positions, keyed by element data-el-id. Captured before the
 // outgoing slide is torn down and restored on the next visit so returning to
-// a slide picks up where the audio/video left off. Lives only in memory —
+// a slide picks up where the audio/video left off. We remember both the time
+// and whether it was playing, so a track that was running resumes (continues)
+// on return rather than just seeking and sitting paused. Lives only in memory —
 // reload starts fresh.
-const mediaPositions = new Map();
+const mediaPositions = new Map();   // id -> { t: seconds, playing: bool }
 
-// captureMediaPositions walks the given root and records currentTime for
-// each audio/video element keyed by its wrapping element's data-el-id.
+// captureMediaPositions walks the given root and records currentTime (and
+// whether it was playing) for each audio/video element keyed by its wrapping
+// element's data-el-id.
 function captureMediaPositions(root) {
   if (!root) return;
   root.querySelectorAll('.el-audio, .el-video').forEach(wrap => {
@@ -1592,14 +1599,17 @@ function captureMediaPositions(root) {
     const m = wrap.querySelector('audio, video');
     if (!m) return;
     // currentTime can be 0 if the user never started it — still store it
-    // so a one-frame seek doesn't surprise on return.
-    mediaPositions.set(id, m.currentTime || 0);
+    // so a one-frame seek doesn't surprise on return. playing drives whether
+    // we resume playback on return; an ended track is not "playing".
+    mediaPositions.set(id, { t: m.currentTime || 0, playing: !m.paused && !m.ended });
   });
 }
 
 // restoreMediaPositions seeks each media element on the new slide to its
 // saved position (if any) and suppresses any autoplay attributes/markers so
-// the element doesn't restart from 0 on return.
+// the element doesn't restart from 0 on return. If the media was playing when
+// we left, it resumes from the saved position (honoring the mute choice);
+// otherwise it stays paused at that position.
 function restoreMediaPositions(root) {
   if (!root) return;
   root.querySelectorAll('.el-audio, .el-video').forEach(wrap => {
@@ -1609,15 +1619,25 @@ function restoreMediaPositions(root) {
     const m = wrap.querySelector('audio, video');
     if (!m) return;
     // Suppress autoplay (native and delayed) so this visit doesn't restart
-    // from 0. The element stays paused; the user (or actions) can resume.
+    // from 0 — we drive playback ourselves from the captured state below.
     m.removeAttribute('autoplay');
     m.removeAttribute('data-autoplay-delay');
     m.autoplay = false;
-    const t = mediaPositions.get(id);
-    const seek = () => { try { m.currentTime = t; } catch {} };
-    // Seeking requires metadata; if it's not ready yet, defer.
-    if (m.readyState >= 1) seek();
-    else m.addEventListener('loadedmetadata', seek, { once: true });
+    const saved = mediaPositions.get(id);
+    const resume = () => {
+      try { m.currentTime = saved.t; } catch {}
+      if (!saved.playing) return;
+      // Continue playing from where we left off. Respect a 'mute' consent
+      // choice so a muted deck stays silent. A gesture already happened
+      // (the track was playing), so .play() should be allowed; swallow any
+      // rejection just in case.
+      if (getAudioChoice() === 'mute') { m.muted = true; m.setAttribute('muted', ''); }
+      const p = m.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    };
+    // Seeking/playing requires metadata; if it's not ready yet, defer.
+    if (m.readyState >= 1) resume();
+    else m.addEventListener('loadedmetadata', resume, { once: true });
   });
 }
 

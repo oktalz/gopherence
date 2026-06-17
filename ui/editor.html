@@ -20,9 +20,62 @@
   <div class="toolbar">
     <span class="title">slides</span>
     <input type="text" id="deck-title" class="deck-title" placeholder="Deck title">
+    <div class="add-menu" id="add-menu">
+      <button id="btn-add-el">+ Element</button>
+      <div class="add-menu-list">
+        <button data-add="gif">GIF</button>
+        <button data-add="video">Video</button>
+        <button data-add="audio">Audio</button>
+        <button data-add="tts">TTS</button>
+        <button data-add="code">Code</button>
+        <button data-add="embed">Embed</button>
+        <button data-add="iframe">Iframe</button>
+        <button data-add="url">URL</button>
+        <button data-add="terminal">Terminal</button>
+        <button data-add="mermaid">Mermaid</button>
+        <button data-add="math">Math</button>
+        <button data-add="qrcode">QR Code</button>
+        <button data-add="container">Container</button>
+        <button data-add="chart">Chart</button>
+      </div>
+    </div>
+    <button class="quick-add" data-add="text" title="Add text">Text</button>
+    <button class="quick-add" data-add="image" title="Add image">Image</button>
+    <div class="add-menu" id="shape-menu">
+      <button id="btn-add-shape" class="quick-add">Shape ▾</button>
+      <div class="add-menu-list shape-picker" id="shape-picker-list"></div>
+    </div>
+    <div class="add-menu" id="table-menu">
+      <button id="btn-add-table" class="quick-add">Table ▾</button>
+      <div class="add-menu-list table-picker" id="table-picker">
+        <div class="table-grid" id="table-grid"></div>
+        <div class="tg-label" id="table-grid-label">Pick size</div>
+      </div>
+    </div>
+    <div class="align-bar" id="align-bar">
+      <button data-align="left"   title="Align left">⇤</button>
+      <button data-align="center" title="Align horizontal center">↔</button>
+      <button data-align="right"  title="Align right">⇥</button>
+      <button data-align="top"    title="Align top">⇡</button>
+      <button data-align="middle" title="Align vertical middle">↕</button>
+      <button data-align="bottom" title="Align bottom">⇣</button>
+      <button data-align="dist-h" title="Distribute horizontally">⇿</button>
+      <button data-align="dist-v" title="Distribute vertically">⇳</button>
+      <button id="btn-group" title="Group (Ctrl/Cmd+G)">⌗</button>
+      <button id="btn-ungroup" title="Ungroup (Ctrl/Cmd+Shift+G)">⌹</button>
+    </div>
     <span class="spacer"></span>
     <button id="btn-undo" title="Undo (Ctrl+Z)">↶</button>
     <button id="btn-redo" title="Redo (Ctrl+Shift+Z)">↷</button>
+    <div class="play-bar">
+      <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;user-select:none;">
+        <input type="checkbox" id="btn-end-state" style="margin:0">
+        End state
+      </label>
+      <button id="btn-actions" title="Toggle actions panel">Actions</button>
+      <button id="btn-play" title="Preview slide actions">▶ Play</button>
+      <button id="btn-stop" title="Stop preview" style="display:none">■ Stop</button>
+    </div>
     <button id="btn-assets" title="Assets browser">📁 Assets</button>
     <button id="btn-theme" title="Toggle light/dark">◐</button>
     <button id="btn-keybindings" title="Toggle keybindings panel">Keys</button>
@@ -63,65 +116,29 @@
   <div id="rail-handle" class="rail-handle" title="Drag to resize"></div>
 
   <div id="canvas-area" class="canvas-area">
-    <div class="canvas-toolbar">
-      <div class="add-menu" id="add-menu">
-        <button id="btn-add-el">+ Element</button>
-        <div class="add-menu-list">
-          <button data-add="gif">GIF</button>
-          <button data-add="video">Video</button>
-          <button data-add="audio">Audio</button>
-          <button data-add="tts">TTS</button>
-          <button data-add="code">Code</button>
-          <button data-add="embed">Embed</button>
-          <button data-add="iframe">Iframe</button>
-          <button data-add="url">URL</button>
-          <button data-add="terminal">Terminal</button>
-          <button data-add="mermaid">Mermaid</button>
-          <button data-add="math">Math</button>
-          <button data-add="qrcode">QR Code</button>
-          <button data-add="container">Container</button>
-          <button data-add="chart">Chart</button>
-        </div>
-      </div>
-      <button class="quick-add" data-add="text" title="Add text">Text</button>
-      <button class="quick-add" data-add="image" title="Add image">Image</button>
-      <div class="add-menu" id="shape-menu">
-        <button id="btn-add-shape" class="quick-add">Shape ▾</button>
-        <div class="add-menu-list shape-picker" id="shape-picker-list"></div>
-      </div>
-      <div class="add-menu" id="table-menu">
-        <button id="btn-add-table" class="quick-add">Table ▾</button>
-        <div class="add-menu-list table-picker" id="table-picker">
-          <div class="table-grid" id="table-grid"></div>
-          <div class="tg-label" id="table-grid-label">Pick size</div>
-        </div>
-      </div>
-      <div class="align-bar" id="align-bar">
-        <button data-align="left"   title="Align left">⇤</button>
-        <button data-align="center" title="Align horizontal center">↔</button>
-        <button data-align="right"  title="Align right">⇥</button>
-        <button data-align="top"    title="Align top">⇡</button>
-        <button data-align="middle" title="Align vertical middle">↕</button>
-        <button data-align="bottom" title="Align bottom">⇣</button>
-        <button data-align="dist-h" title="Distribute horizontally">⇿</button>
-        <button data-align="dist-v" title="Distribute vertically">⇳</button>
-        <button id="btn-group" title="Group (Ctrl/Cmd+G)">⌗</button>
-        <button id="btn-ungroup" title="Ungroup (Ctrl/Cmd+Shift+G)">⌹</button>
-      </div>
-      <div class="play-bar" style="margin-left:auto">
-        <label style="display:inline-flex;align-items:center;gap:4px;margin-right:8px;font-size:12px;cursor:pointer;user-select:none;">
-          <input type="checkbox" id="btn-end-state" style="margin:0">
-          End state
-        </label>
-        <button id="btn-actions" title="Toggle actions panel">Actions</button>
-        <button id="btn-play" title="Preview slide actions">▶ Play</button>
-        <button id="btn-stop" title="Stop preview" style="display:none">■ Stop</button>
-      </div>
-    </div>
     <div class="canvas-stage">
       <div id="canvas-scaler" class="canvas-scaler"></div>
     </div>
     <div id="canvas-empty" class="canvas-empty">Loading…</div>
+
+    <!-- Speaker-notes pane docked below the slide. Always reflects the current
+         slide's `notes`; edits sync with the inspector's Notes field (both
+         write sl.notes). Collapsible (▾/▴) and resizable (drag the top edge);
+         both states persist to localStorage. The slide canvas (.canvas-stage)
+         reserves space for it via the --notes-h custom property, and fitCanvas
+         rescales the slide into the remaining height. Wired in initNotesPane(). -->
+    <div id="notes-pane" class="notes-pane">
+      <div id="notes-resize" class="notes-resize" title="Drag to resize notes"></div>
+      <div class="notes-pane-head">
+        <span class="notes-pane-title">Speaker notes</span>
+        <span style="flex:1"></span>
+        <button id="notes-font-dec" class="notes-pane-btn" type="button" title="Smaller notes font">A−</button>
+        <button id="notes-font-inc" class="notes-pane-btn" type="button" title="Larger notes font">A+</button>
+        <button id="notes-pane-toggle" class="notes-pane-btn" type="button" title="Hide notes">▾</button>
+      </div>
+      <textarea id="notes-pane-text" class="notes-pane-text"
+                placeholder="Speaker notes for this slide — shown in the presenter view, not on the slide."></textarea>
+    </div>
   </div>
 
 <div id="inspector-handle" class="inspector-handle" title="Drag to resize"></div>

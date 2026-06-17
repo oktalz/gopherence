@@ -1534,12 +1534,12 @@ async function applyRemoteDeckChange() {
 // Stream a server-side command via SSE. Calls onLine(text, stream) for every
 // stdout/stderr line, onDone(exitCode) at end, onError(message) on transport
 // failure. Returns an AbortController so callers can cancel.
-function runTerminalCommand(command, cwd, { onLine, onDone, onError, useTmp, context } = {}) {
+function runTerminalCommand(command, cwd, { onLine, onDone, onError, useTmp, context, prepare, cleanup } = {}) {
   const ctrl = new AbortController();
   (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)('/api/terminal/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command, cwd: cwd || '', useTmp: !!useTmp, context: context || '' }),
+    body: JSON.stringify({ command, cwd: cwd || '', useTmp: !!useTmp, context: context || '', prepare: prepare || '', cleanup: cleanup || '' }),
     signal: ctrl.signal,
   }).then(async resp => {
     if (!resp.ok) {
@@ -2042,6 +2042,8 @@ function renderCanvas(skipFit) {
   if (_rcRAF && !_rcRunning) { cancelAnimationFrame(_rcRAF); _rcRAF = 0; _rcAfter = []; _rcSkipFit = true; }
   const scaler = $('canvas-scaler');
   const empty = $('canvas-empty');
+  // Keep the bottom speaker-notes pane in step with the slide we're showing.
+  renderNotesPane();
   // Re-paint other-user selection rings on the next microtask. Doing it after
   // the canvas finishes its work keeps rings synced with element geometry.
   queueMicrotask(() => { try { renderPresenceRings(); } catch {} });
@@ -6068,7 +6070,13 @@ function wireSlideInspector(sl) {
     if (v) sl.customCSS = v; else delete sl.customCSS;
     markDirty(); renderCanvas();
   };
-  $('i-notes').oninput = () => { sl.notes = $('i-notes').value; markDirty(); };
+  $('i-notes').oninput = () => {
+    sl.notes = $('i-notes').value;
+    markDirty();
+    // Keep the bottom notes pane (if not being typed into) in step.
+    const paneTa = $('notes-pane-text');
+    if (paneTa && paneTa !== document.activeElement) paneTa.value = sl.notes;
+  };
 
   $('i-tr-type').onchange = () => {
     const type = $('i-tr-type').value;
@@ -7138,6 +7146,10 @@ function contentEditorHTML(el) {
       <textarea id="c-cmd" style="min-height:80px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" ${c.commandFromCodeId ? 'disabled' : ''}>${escHTML(c.command || '')}</textarea>
       <label style="margin-top:6px">Read command from code element (live; ignores the textarea above when set)</label>
       ${codeElementPickerHTML('c-cmdfrom-id', c.commandFromCodeId || '')}
+      <label style="margin-top:6px">Prepare (runs before the command in the same setup — output is not shown)</label>
+      <textarea id="c-prepare" style="min-height:50px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" placeholder="e.g. git clone … . ; npm ci">${escHTML(c.prepare || '')}</textarea>
+      <label style="margin-top:6px">Cleanup (runs after the command in the same setup, even on failure — output is not shown)</label>
+      <textarea id="c-cleanup" style="min-height:50px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" placeholder="e.g. rm -rf node_modules">${escHTML(c.cleanup || '')}</textarea>
       <div style="margin-top:6px"><label>Working dir (relative to deck)</label><input type="text" id="c-cwd" value="${escAttr(c.cwd || '')}" placeholder="."></div>
       <div style="margin-top:6px"><label>Prompt</label><input type="text" id="c-prompt" value="${escAttr(c.prompt || '$ ')}"></div>
       <div style="margin-top:6px">
@@ -9453,6 +9465,8 @@ function wireElementInspector(el) {
       break;
     case 'terminal':
       $('c-cmd').oninput = () => { el.content.command = $('c-cmd').value; markDirty(); renderCanvas(); };
+      $('c-prepare').oninput = () => { el.content.prepare = $('c-prepare').value; markDirty(); };
+      $('c-cleanup').oninput = () => { el.content.cleanup = $('c-cleanup').value; markDirty(); };
       $('c-cwd').oninput = () => { el.content.cwd = $('c-cwd').value; markDirty(); renderCanvas(); };
       $('c-prompt').oninput = () => { el.content.prompt = $('c-prompt').value; markDirty(); renderCanvas(); };
       $('c-auto').onchange = () => { el.content.autoRun = $('c-auto').checked; markDirty(); };
@@ -9482,6 +9496,8 @@ function wireElementInspector(el) {
         runTerminalCommand(el.content.command, el.content.cwd, {
           useTmp: !!el.content.useTmp,
           context: el.content.context || '',
+          prepare: el.content.prepare || '',
+          cleanup: el.content.cleanup || '',
           onLine: (line, stream) => {
             const span = document.createElement('div');
             if (stream === 'stderr') span.style.color = '#ff8888';
@@ -11018,6 +11034,127 @@ async function deleteSlide(id) {
 
 // ---------- Layout ----------
 
+// renderNotesPane mirrors the current slide's `notes` into the bottom pane's
+// textarea. Cheap; called from renderCanvas on every slide/selection change.
+// Never clobbers the caret while the author is typing in the pane itself.
+function renderNotesPane() {
+  const ta = $('notes-pane-text');
+  if (!ta) return;
+  const sl = state.currentSlide;
+  if (!sl) {
+    ta.disabled = true;
+    if (document.activeElement !== ta) ta.value = '';
+    return;
+  }
+  ta.disabled = false;
+  const v = sl.notes || '';
+  if (document.activeElement !== ta && ta.value !== v) ta.value = v;
+}
+
+// initNotesPane wires the bottom speaker-notes pane: editing (synced with the
+// inspector's Notes field), the collapse toggle, the drag-to-resize grip, and
+// the A−/A+ font-size buttons. Collapse state, expanded height, and font size
+// each persist to localStorage. The first two feed --notes-h on .canvas-area,
+// which the stage subtracts so the slide rescales into the space that's left.
+// Font size is editor-only (the textarea's display), not slide content.
+function initNotesPane() {
+  const pane = $('notes-pane');
+  const ta = $('notes-pane-text');
+  const toggle = $('notes-pane-toggle');
+  const grip = $('notes-resize');
+  const area = $('canvas-area');
+  if (!pane || !ta || !area) return;
+
+  const COLLAPSE_KEY = 'slides:editor:notesCollapsed';
+  const HEIGHT_KEY = 'slides:editor:notesH';
+  const FONT_KEY = 'slides:editor:notesFont';
+  const COLLAPSED_H = 30; // matches .notes-pane-head height
+  const MIN_H = 80, MAX_H = 480;
+  const MIN_FONT = 10, MAX_FONT = 32, DEFAULT_FONT = 13;
+
+  let collapsed = localStorage.getItem(COLLAPSE_KEY) === '1';
+  let height = parseInt(localStorage.getItem(HEIGHT_KEY) || '', 10);
+  if (!Number.isFinite(height)) height = 170;
+  height = Math.max(MIN_H, Math.min(MAX_H, height));
+
+  let fontSize = parseInt(localStorage.getItem(FONT_KEY) || '', 10);
+  if (!Number.isFinite(fontSize)) fontSize = DEFAULT_FONT;
+  fontSize = Math.max(MIN_FONT, Math.min(MAX_FONT, fontSize));
+  function applyFont() {
+    ta.style.fontSize = fontSize + 'px';
+    const dec = $('notes-font-dec'), inc = $('notes-font-inc');
+    if (dec) dec.disabled = fontSize <= MIN_FONT;
+    if (inc) inc.disabled = fontSize >= MAX_FONT;
+  }
+  function bumpFont(delta) {
+    fontSize = Math.max(MIN_FONT, Math.min(MAX_FONT, fontSize + delta));
+    try { localStorage.setItem(FONT_KEY, String(fontSize)); } catch {}
+    applyFont();
+  }
+  if ($('notes-font-dec')) $('notes-font-dec').onclick = () => bumpFont(-1);
+  if ($('notes-font-inc')) $('notes-font-inc').onclick = () => bumpFont(+1);
+
+  function apply() {
+    area.style.setProperty('--notes-h', (collapsed ? COLLAPSED_H : height) + 'px');
+    pane.classList.toggle('collapsed', collapsed);
+    toggle.textContent = collapsed ? '▴' : '▾';
+    toggle.title = collapsed ? 'Show notes' : 'Hide notes';
+    if (typeof fitCanvas === 'function') fitCanvas();
+  }
+
+  toggle.onclick = () => {
+    collapsed = !collapsed;
+    try { localStorage.setItem(COLLAPSE_KEY, collapsed ? '1' : '0'); } catch {}
+    apply();
+  };
+
+  ta.oninput = () => {
+    const sl = state.currentSlide;
+    if (!sl) return;
+    sl.notes = ta.value;
+    markDirty();
+    // Keep the inspector's Notes field (if open) in step.
+    const insTa = $('i-notes');
+    if (insTa && insTa !== document.activeElement) insTa.value = ta.value;
+  };
+
+  if (grip) {
+    grip.addEventListener('mousedown', e => {
+      if (collapsed) return;
+      e.preventDefault();
+      grip.classList.add('dragging');
+      const startY = e.clientY;
+      const startH = height;
+      const onMove = ev => {
+        // Drag up grows the pane (notes are anchored to the bottom).
+        let h = startH + (startY - ev.clientY);
+        h = Math.max(MIN_H, Math.min(MAX_H, h));
+        height = h;
+        area.style.setProperty('--notes-h', h + 'px');
+        if (typeof fitCanvas === 'function') fitCanvas();
+      };
+      const onUp = () => {
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        grip.classList.remove('dragging');
+        try { localStorage.setItem(HEIGHT_KEY, String(height)); } catch {}
+      };
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
+    // Double-click the grip resets to the default height.
+    grip.addEventListener('dblclick', () => {
+      height = 170;
+      try { localStorage.setItem(HEIGHT_KEY, String(height)); } catch {}
+      apply();
+    });
+  }
+
+  apply();
+  applyFont();
+  renderNotesPane();
+}
+
 function fitCanvas() {
   if (!state.deck) return;
   const cw = state.deck.canvas.width, ch = state.deck.canvas.height;
@@ -11027,14 +11164,19 @@ function fitCanvas() {
   const scaler = $('canvas-scaler');
   scaler.style.width = cw + 'px';
   scaler.style.height = ch + 'px';
-  const area = $('canvas-area');
-  const aw = Math.max(0, area.clientWidth - 32), ah = Math.max(0, area.clientHeight - 32);
+  // Measure the stage, not the whole canvas-area: the stage stops above the
+  // speaker-notes pane (its bottom is offset by --notes-h), so the slide
+  // scales into the space that's actually left for it. The scaler is
+  // absolutely positioned inside .canvas-stage (its offset parent), so its
+  // left/top are relative to the stage's box.
+  const box = document.querySelector('.canvas-stage') || $('canvas-area');
+  const aw = Math.max(0, box.clientWidth - 32), ah = Math.max(0, box.clientHeight - 32);
   const s = Math.max(0.05, Math.min(aw / cw, ah / ch));
   state.scale = s;
   scaler.style.transform = `scale(${s})`;
   scaler.style.position = 'absolute';
-  scaler.style.left = ((area.clientWidth - cw * s) / 2) + 'px';
-  scaler.style.top  = ((area.clientHeight - ch * s) / 2) + 'px';
+  scaler.style.left = ((box.clientWidth - cw * s) / 2) + 'px';
+  scaler.style.top  = ((box.clientHeight - ch * s) / 2) + 'px';
 }
 
 // ---------- Keys ----------
@@ -11224,14 +11366,14 @@ window.addEventListener('DOMContentLoaded', () => {
   const menu = $('add-menu');
   // Close every open toolbar dropdown; toggle opens one exclusively.
   const closeAddMenus = () =>
-    document.querySelectorAll('.canvas-toolbar .add-menu.open').forEach(m => m.classList.remove('open'));
+    document.querySelectorAll('.toolbar .add-menu.open').forEach(m => m.classList.remove('open'));
   const toggleMenu = m => { const open = m.classList.contains('open'); closeAddMenus(); if (!open) m.classList.add('open'); };
   $('btn-add-el').onclick = e => { e.stopPropagation(); toggleMenu(menu); };
   menu.querySelectorAll('[data-add]').forEach(b => {
     b.onclick = () => { addElement(b.dataset.add); closeAddMenus(); };
   });
   // Quick-add buttons sit directly in the toolbar (not inside a dropdown).
-  document.querySelectorAll('.canvas-toolbar > .quick-add[data-add]').forEach(b => {
+  document.querySelectorAll('.toolbar > .quick-add[data-add]').forEach(b => {
     b.onclick = () => addElement(b.dataset.add);
   });
   // Shape quick-pick: a grid of shape-preview thumbnails; clicking one creates
@@ -11292,6 +11434,7 @@ window.addEventListener('DOMContentLoaded', () => {
   initKeybindingsPanel();
   initDeckPanel();
   initHistoryPanel();
+  initNotesPane();
   wireContextMenus();
   boot();
 });

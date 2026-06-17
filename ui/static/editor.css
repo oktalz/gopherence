@@ -135,6 +135,18 @@ html, body {
   background: var(--bg-button);
 }
 
+/* Playback controls (End state / Actions / ▶ Play / ■ Stop). Moved out of the
+ * floating canvas-toolbar into the top toolbar; this keeps the group laid out
+ * inline and sets it off from the adjacent undo/redo buttons. */
+.toolbar .play-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-strong);
+}
+
 .toolbar .dirty {
   color: #e0a040;
   font-size: 12px;
@@ -501,6 +513,11 @@ html, body {
   position: relative;
   overflow: hidden;
   background: var(--bg-canvas);
+  /* Vertical space reserved at the bottom for the speaker-notes pane. JS
+   * (initNotesPane) overrides this with the saved/expanded height, or the
+   * collapsed header height when the pane is folded. The slide stage and the
+   * "Loading…" overlay both subtract it so they never sit under the notes. */
+  --notes-h: 170px;
 }
 
 .canvas-area.drag-target::after {
@@ -521,7 +538,10 @@ html, body {
 
 .canvas-stage {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: var(--notes-h, 0px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -542,7 +562,10 @@ html, body {
 
 .canvas-empty {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: var(--notes-h, 0px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -550,6 +573,77 @@ html, body {
   font-size: 16px;
   pointer-events: none;
 }
+
+/* Speaker-notes pane (markup in editor.html, behaviour in initNotesPane). */
+.notes-pane {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--notes-h, 170px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border);
+  z-index: 90;
+}
+/* Collapsed: only the header bar shows; the text area and resize grip hide. */
+.notes-pane.collapsed .notes-pane-text,
+.notes-pane.collapsed .notes-resize { display: none; }
+
+.notes-resize {
+  flex: 0 0 5px;
+  height: 5px;
+  cursor: row-resize;
+  background: transparent;
+  transition: background 0.15s;
+}
+.notes-resize:hover,
+.notes-resize.dragging { background: var(--accent, #007acc); }
+
+.notes-pane-head {
+  flex: 0 0 30px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  user-select: none;
+}
+.notes-pane-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--fg-muted, #888);
+}
+.notes-pane-btn {
+  background: var(--bg-button);
+  color: var(--fg);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 8px;
+}
+.notes-pane-btn:hover { background: var(--bg-button-hover); }
+
+.notes-pane-text {
+  flex: 1;
+  min-height: 0;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 0 10px 10px;
+  box-sizing: border-box;
+}
+.notes-pane-text:disabled { color: var(--fg-dim); }
 
 .canvas-scaler .el {
   cursor: pointer;
@@ -803,32 +897,6 @@ html, body {
 }
 .table-grid .tg-cell.on { background: var(--accent); border-color: var(--accent); }
 .table-picker .tg-label { text-align: center; font-size: 12px; color: var(--fg-muted); }
-
-.canvas-toolbar {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  z-index: 100;
-  display: flex;
-  gap: 6px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  padding: 4px 6px;
-  border-radius: 4px;
-}
-
-.canvas-toolbar button {
-  background: var(--bg-button);
-  color: var(--fg);
-  border: 1px solid var(--border-strong);
-  padding: 4px 8px;
-  border-radius: 3px;
-  cursor: pointer;
-  font: inherit;
-  font-size: 12px;
-}
-
-.canvas-toolbar button:hover { background: var(--bg-button-hover); }
 
 .align-bar {
   display: flex;

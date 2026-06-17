@@ -1581,6 +1581,10 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	writeEsc(b, c.TargetFile)
 	_, _ = io.WriteString(b, `" data-command-from-code-id="`)
 	writeEsc(b, c.CommandFromCodeID)
+	_, _ = io.WriteString(b, `" data-prepare="`)
+	writeEsc(b, c.Prepare)
+	_, _ = io.WriteString(b, `" data-cleanup="`)
+	writeEsc(b, c.Cleanup)
 	_, _ = io.WriteString(b, `"`)
 	if c.AutoRun {
 		_, _ = io.WriteString(b, ` data-autorun="1"`)
