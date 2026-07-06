@@ -23,7 +23,11 @@
     '#9933cc', '#aabb33', '#33aacc', '#ee44aa',
   ];
 
-  const DEFAULT_FONT_FAMILY = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  // Default to the embedded text font (Inter) rather than system-ui: chart text
+  // renders as SVG and must match between the viewer and the headless PDF/PNG
+  // export, which has no system-ui/Segoe UI. The emoji fallback is appended to
+  // the resolved family in resolveTheme so emoji in labels render in export too.
+  const DEFAULT_FONT_FAMILY = '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
   const DEFAULT_FONT_SIZE = 48;       // px, used as the base; titles scale up.
   const DEFAULT_TEXT_COLOR = '#222';
   const DEFAULT_AXIS_COLOR = '#666';
@@ -124,7 +128,9 @@
     return {
       palette: style.palette && style.palette.length ? style.palette
               : (t.chartPalette && t.chartPalette.length ? t.chartPalette : DEFAULT_PALETTE),
-      fontFamily: style.fontFamily || t.fontFamily || DEFAULT_FONT_FAMILY,
+      // Append the embedded color-emoji face so emoji in labels/titles render
+      // in the headless export (which has no OS emoji font), same as text.
+      fontFamily: (style.fontFamily || t.fontFamily || DEFAULT_FONT_FAMILY) + ', "Noto Color Emoji"',
       fontSize,
       color: style.color || t.color || DEFAULT_TEXT_COLOR,
       axisColor: DEFAULT_AXIS_COLOR,

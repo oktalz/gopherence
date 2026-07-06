@@ -1061,6 +1061,31 @@ function wireScrollToEnd(root) {
   });
 }
 
+// Wire "copy to clipboard" buttons on code boxes flagged data-copy="1". The
+// source of truth is the textarea value while editing, otherwise the <code>'s
+// text (Prism highlighting wraps tokens in spans but textContent stays plain).
+function wireCopyButtons(root) {
+  root.querySelectorAll('.el-code[data-copy="1"] button.el-code-copy').forEach(btn => {
+    if (btn.dataset.wired) return;
+    btn.dataset.wired = '1';
+    btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      const node = btn.closest('.el-code');
+      if (!node) return;
+      const ta = node.querySelector('textarea.el-code-edit');
+      const codeEl = node.querySelector('pre code');
+      const text = (ta && ta.style.display !== 'none') ? ta.value
+                 : (codeEl ? codeEl.textContent : '');
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.classList.add('copied');
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('copied'); }, 1200);
+      } catch (_) { /* clipboard unavailable (insecure context) — no-op */ }
+    });
+  });
+}
+
 // (or after a typing pause), we re-highlight from the textarea's value and
 // swap the <pre> back into view.
 function wireEditableCodes(root) {
@@ -1193,25 +1218,28 @@ function wireMermaids(root) {
     const source = src.textContent || '';
     const theme = node.dataset.mermaidTheme || 'default';
     const id = 'mermaid-v-' + (++mermaidViewerSeq);
-    try {
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme });
-      mermaid.render(id, source).then(({ svg }) => {
-        host.innerHTML = svg;
-        const sv = host.querySelector('svg');
-        if (sv) {
-          sv.style.maxWidth = '100%';
-          sv.style.maxHeight = '100%';
-          sv.style.width = '100%';
-          sv.style.height = '100%';
-        }
-      }).catch(err => {
-        host.textContent = 'Mermaid error: ' + (err && err.message || err);
-        host.style.color = '#c00';
-        host.style.whiteSpace = 'pre-wrap';
-      });
-    } catch (err) {
+    // Render only after fonts settle: mermaid sizes nodes to measured label
+    // text, so measuring before the embedded Inter loads would size nodes to
+    // fallback metrics. Gating on fonts.ready keeps node sizing identical to
+    // the export (which does the same).
+    const fonts = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
+    fonts.then(() => {
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme, fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });
+      return mermaid.render(id, source);
+    }).then(({ svg }) => {
+      host.innerHTML = svg;
+      const sv = host.querySelector('svg');
+      if (sv) {
+        sv.style.maxWidth = '100%';
+        sv.style.maxHeight = '100%';
+        sv.style.width = '100%';
+        sv.style.height = '100%';
+      }
+    }).catch(err => {
       host.textContent = 'Mermaid error: ' + (err && err.message || err);
-    }
+      host.style.color = '#c00';
+      host.style.whiteSpace = 'pre-wrap';
+    });
   });
 }
 
@@ -1762,6 +1790,7 @@ async function renderCurrent(opts = {}) {
   if (window.Prism) Prism.highlightAllUnder(inactiveScaler);
   if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(inactiveScaler);
   wireEditableCodes(inactiveScaler);
+  wireCopyButtons(inactiveScaler);
   wireScrollToEnd(inactiveScaler);
   wireTerminals(inactiveScaler);
   // Heavy renderers are loaded on demand: only fetch the library when this

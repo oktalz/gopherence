@@ -52,6 +52,61 @@
   }
   consumeHandoff();
 
+  // ---------- Cross-tab session sharing ----------
+  // sessionStorage is per-tab by design (so an editor tab and a viewer tab
+  // don't clobber each other). But a presenter who opens or refreshes a
+  // *second* tab of the same deck in the same browser shouldn't have to log in
+  // again. We bridge tabs with a BroadcastChannel: a tab with no session asks
+  // its siblings for one, and any tab that logs in announces its session. We
+  // only ever *fill in* a missing session — never overwrite one a tab already
+  // holds — so per-tab isolation still holds for a tab that deliberately
+  // carries a different login. Cross-origin/other-browser tabs share nothing,
+  // which is the intended boundary.
+  const SYNC_CHANNEL = 'slides:auth-sync';
+  function snapshotSession() {
+    return {
+      token: sessionStorage.getItem(TOKEN_KEY) || '',
+      csrf:  sessionStorage.getItem(CSRF_KEY)  || '',
+      role:  sessionStorage.getItem(ROLE_KEY)  || '',
+      user:  sessionStorage.getItem(USER_KEY)  || '',
+    };
+  }
+  function adoptSession(s) {
+    if (!s || !s.token) return false;
+    if (sessionStorage.getItem(TOKEN_KEY)) return false; // never clobber
+    sessionStorage.setItem(TOKEN_KEY, s.token);
+    if (s.csrf) sessionStorage.setItem(CSRF_KEY, s.csrf);
+    if (s.role) sessionStorage.setItem(ROLE_KEY, s.role);
+    if (s.user) sessionStorage.setItem(USER_KEY, s.user);
+    return true;
+  }
+  let syncChannel = null;
+  try { syncChannel = new BroadcastChannel(SYNC_CHANNEL); } catch {}
+  if (syncChannel) {
+    syncChannel.onmessage = ev => {
+      const m = (ev && ev.data) || {};
+      if (m.type === 'request') {
+        const s = snapshotSession();
+        if (s.token) syncChannel.postMessage({ type: 'session', session: s });
+      } else if (m.type === 'session') {
+        // Silently fill in a missing session; it takes effect on this tab's
+        // next load (the viewer derives its rights once at load, on purpose).
+        adoptSession(m.session);
+      }
+    };
+  }
+  function broadcastSession() {
+    if (!syncChannel) return;
+    const s = snapshotSession();
+    if (s.token) syncChannel.postMessage({ type: 'session', session: s });
+  }
+  // Ask sibling tabs for a session if this tab loaded without one. The reply
+  // arrives asynchronously and is stored silently; it takes effect on this
+  // tab's next load (the viewer derives its rights once at load, on purpose).
+  if (syncChannel && !sessionStorage.getItem(TOKEN_KEY)) {
+    syncChannel.postMessage({ type: 'request' });
+  }
+
   // Build an href that carries the current tab's session in its fragment.
   // Used by the editor for its View/Presenter/Print/Admin links so the new
   // tab inherits the session without prompting. Caller-side guard: only
@@ -201,6 +256,11 @@
       if (!resp.ok) { showError(await resp.text() || 'Incorrect passcode.'); return; }
       const j = await resp.json();
       setToken(j.token, j.csrf, username);
+      // Persist the role so editor-only affordances (terminal Run buttons,
+      // presenting) can distinguish an editor login from a viewer one, and
+      // share the fresh session with sibling tabs of this browser.
+      if (j.role) sessionStorage.setItem(ROLE_KEY, j.role);
+      broadcastSession();
       hideModal();
       if (modalResolve) { modalResolve(j.token); modalResolve = null; }
     } catch (e) { showError('Network error: ' + e.message); }

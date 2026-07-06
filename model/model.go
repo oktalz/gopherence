@@ -195,6 +195,14 @@ type Theme struct {
 	FontSize   string `json:"fontSize,omitempty"`
 	Color      string `json:"color,omitempty"`
 	CodeTheme  string `json:"codeTheme,omitempty"`
+	// TerminalFontFamily / TerminalFontSize are the deck-wide defaults for
+	// terminal elements that don't set their own. Empty means "use the built-in
+	// default" (DefaultTerminalFontFamily / DefaultThemeFontSize). Terminals are
+	// given their own deck-level knobs — separate from Theme.FontFamily/FontSize,
+	// which target plain text — because a deck's body font and its monospace
+	// terminal font are almost never the same.
+	TerminalFontFamily string `json:"terminalFontFamily,omitempty"`
+	TerminalFontSize   string `json:"terminalFontSize,omitempty"`
 	// OutsideColor paints the letterbox area shown by the viewer and print
 	// pages when the viewport doesn't match the canvas aspect ratio. Empty
 	// keeps the built-in defaults (#111 viewer, #555 print).
@@ -223,6 +231,42 @@ const DefaultThemeFontSize = "64px"
 func ThemeFontSize(deck Deck, elFontSize string) string {
 	if elFontSize != "" {
 		return elFontSize
+	}
+	if deck.Theme.FontSize != "" {
+		return deck.Theme.FontSize
+	}
+	return DefaultThemeFontSize
+}
+
+// DefaultTerminalFontFamily is the built-in monospace stack used by terminal
+// elements when neither the element nor the deck theme sets one. Liberation
+// Mono ships embedded (ui/static/fonts.css) so editor, viewer and PDF/PNG
+// export render it with identical metrics on every OS; the rest are system
+// fallbacks. Keep this in sync with DEFAULT_TERMINAL_FONT in ui/static/editor.js.
+const DefaultTerminalFontFamily = `"Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace`
+
+// TerminalFontFamily returns the cascade for a terminal element's font:
+// element override > deck Theme.TerminalFontFamily > built-in default.
+func TerminalFontFamily(deck Deck, elFontFamily string) string {
+	if elFontFamily != "" {
+		return elFontFamily
+	}
+	if deck.Theme.TerminalFontFamily != "" {
+		return deck.Theme.TerminalFontFamily
+	}
+	return DefaultTerminalFontFamily
+}
+
+// TerminalFontSize returns the cascade for a terminal element's font size:
+// element override > deck Theme.TerminalFontSize > deck Theme.FontSize >
+// built-in default. The Theme.FontSize tier is retained for backward-compat
+// with decks authored before a terminal-specific default existed.
+func TerminalFontSize(deck Deck, elFontSize string) string {
+	if elFontSize != "" {
+		return elFontSize
+	}
+	if deck.Theme.TerminalFontSize != "" {
+		return deck.Theme.TerminalFontSize
 	}
 	if deck.Theme.FontSize != "" {
 		return deck.Theme.FontSize
@@ -506,11 +550,21 @@ type CodeContent struct {
 	Background string `json:"background,omitempty"`
 	Editable   bool   `json:"editable,omitempty"`
 	Dynamic    bool   `json:"dynamic,omitempty"`
+	// Copy, when true, renders a "copy to clipboard" button in the top-right
+	// corner of the code box (viewer + editor preview). Clicking it copies the
+	// element's current source text.
+	Copy       bool   `json:"copy,omitempty"`
 	// ScrollToEnd, when true, scrolls the rendered code box to its bottom on
 	// load so the tail of a long snippet (e.g. the interesting part of a big
 	// Go example) is visible without manual scrolling. The box still scrolls
 	// freely afterwards.
 	ScrollToEnd bool   `json:"scrollToEnd,omitempty"`
+	// HideScrollbarX / HideScrollbarY hide the horizontal / vertical scrollbar
+	// chrome of the code box while keeping it scrollable. Handy on slides where
+	// a scrollbar is visual noise. Honored in editor, viewer and PDF/PNG export
+	// (all Chrome-based); Firefox can only hide both axes at once.
+	HideScrollbarX bool   `json:"hideScrollbarX,omitempty"`
+	HideScrollbarY bool   `json:"hideScrollbarY,omitempty"`
 	File        string `json:"file,omitempty"`
 	StartLine  int    `json:"startLine,omitempty"`
 	Lines      int    `json:"lines,omitempty"`
@@ -994,6 +1048,11 @@ type TerminalContent struct {
 	// prompt line is suppressed — the linked code element already shows it.
 	CommandFromCodeID string `json:"commandFromCodeId,omitempty"`
 	ShowExitCode      bool   `json:"showExitCode,omitempty"`
+	// HideScrollbarX / HideScrollbarY hide the horizontal / vertical scrollbar
+	// chrome of the terminal box while keeping it scrollable. Same behavior and
+	// browser support as the identically-named CodeContent fields.
+	HideScrollbarX bool `json:"hideScrollbarX,omitempty"`
+	HideScrollbarY bool `json:"hideScrollbarY,omitempty"`
 	// UseTmp routes the run into a fresh /tmp/slides-<ULID> directory created
 	// per invocation, rooted via os.Root the same way assets-mode is. The
 	// directory is removed on server shutdown. Cwd, when set, is then

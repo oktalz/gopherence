@@ -85,6 +85,30 @@ function themeFontSize(elFontSize) {
   return DEFAULT_THEME_FONT_SIZE;
 }
 
+// DEFAULT_TERMINAL_FONT mirrors model.DefaultTerminalFontFamily — the built-in
+// monospace stack for terminals when neither the element nor the deck theme
+// sets one. Liberation Mono is embedded (ui/static/fonts.css) so it renders
+// identically in editor, viewer and export.
+const DEFAULT_TERMINAL_FONT = '"Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+// terminalFontFamily / terminalFontSize return the deck cascade for terminal
+// elements, mirroring model.TerminalFontFamily / model.TerminalFontSize:
+// element override > deck theme terminal default > built-in default. Size keeps
+// the deck text-size tier below the terminal default for backward-compat.
+function terminalFontFamily(elFontFamily) {
+  if (elFontFamily) return elFontFamily;
+  const t = state.deck && state.deck.theme;
+  if (t && t.terminalFontFamily) return t.terminalFontFamily;
+  return DEFAULT_TERMINAL_FONT;
+}
+function terminalFontSize(elFontSize) {
+  if (elFontSize) return elFontSize;
+  const t = state.deck && state.deck.theme;
+  if (t && t.terminalFontSize) return t.terminalFontSize;
+  if (t && t.fontSize) return t.fontSize;
+  return DEFAULT_THEME_FONT_SIZE;
+}
+
 // normalizeFontSize coerces a user-typed value to a CSS length. Bare numbers
 // (e.g. "64", "64.5") become "64px". Values that already carry a CSS unit
 // (px, rem, em, %, vmin, vmax, vh, vw, ch, ex, pt, pc, in, cm, mm) or are
@@ -3326,7 +3350,9 @@ function fillCode(node, el) {
   pre.style.padding = '16px';
   pre.style.boxSizing = 'border-box';
   pre.style.overflow = 'auto';
-  pre.style.fontFamily = c.fontFamily || 'ui-monospace, SFMono-Regular, Menlo, monospace';
+  if (c.hideScrollbarX) pre.classList.add('hide-scroll-x');
+  if (c.hideScrollbarY) pre.classList.add('hide-scroll-y');
+  pre.style.fontFamily = (c.fontFamily || '"Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace') + ', "Noto Color Emoji"';
   pre.style.fontSize = themeFontSize(c.fontSize);
   // Re-assert text-align on the pre: Prism stylesheets set text-align:left
   // on pre[class*="language-"] which would otherwise win over parent
@@ -3341,6 +3367,18 @@ function fillCode(node, el) {
   code.className = 'language-' + lang;
   pre.appendChild(code);
   node.appendChild(pre);
+
+  // Copy-to-clipboard button preview. Visual only on the canvas (pointer-events
+  // off so it never hijacks element drag); the viewer wires the real click.
+  if (c.copy) {
+    node.dataset.copy = '1';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'el-code-copy';
+    btn.textContent = 'Copy';
+    btn.style.pointerEvents = 'none';
+    node.appendChild(btn);
+  }
 
   // Scroll the box to its bottom on load when requested, so the tail of a long
   // snippet is visible. Deferred a frame so Prism layout settles first. Mirrors
@@ -3447,25 +3485,26 @@ function renderMermaidInto(host, source, theme) {
     return;
   }
   const id = 'mermaid-' + (++mermaidSeq);
-  try {
-    mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: theme || 'default' });
-    mermaid.render(id, source || '').then(({ svg }) => {
-      host.innerHTML = svg;
-      const sv = host.querySelector('svg');
-      if (sv) {
-        sv.style.maxWidth = '100%';
-        sv.style.maxHeight = '100%';
-        sv.style.width = '100%';
-        sv.style.height = '100%';
-      }
-    }).catch(err => {
-      host.textContent = 'Mermaid error: ' + (err && err.message || err);
-      host.style.color = '#c00';
-      host.style.whiteSpace = 'pre-wrap';
-    });
-  } catch (err) {
+  // Render after fonts settle so mermaid sizes nodes with the embedded Inter
+  // metrics, matching the viewer/export.
+  const fonts = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
+  fonts.then(() => {
+    mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: theme || 'default', fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });
+    return mermaid.render(id, source || '');
+  }).then(({ svg }) => {
+    host.innerHTML = svg;
+    const sv = host.querySelector('svg');
+    if (sv) {
+      sv.style.maxWidth = '100%';
+      sv.style.maxHeight = '100%';
+      sv.style.width = '100%';
+      sv.style.height = '100%';
+    }
+  }).catch(err => {
     host.textContent = 'Mermaid error: ' + (err && err.message || err);
-  }
+    host.style.color = '#c00';
+    host.style.whiteSpace = 'pre-wrap';
+  });
 }
 
 function fillMermaid(node, el) {
@@ -3658,9 +3697,11 @@ function fillTerminal(node, el) {
   box.style.padding = '16px';
   box.style.background = c.background || '#1e1e1e';
   box.style.color = c.color || '#f0f0f0';
-  box.style.fontFamily = c.fontFamily || 'ui-monospace, SFMono-Regular, Menlo, monospace';
-  box.style.fontSize = themeFontSize(c.fontSize);
+  box.style.fontFamily = terminalFontFamily(c.fontFamily) + ', "Noto Color Emoji"';
+  box.style.fontSize = terminalFontSize(c.fontSize);
   box.style.overflow = 'auto';
+  if (c.hideScrollbarX) box.classList.add('hide-scroll-x');
+  if (c.hideScrollbarY) box.classList.add('hide-scroll-y');
   box.style.whiteSpace = 'pre-wrap';
   box.style.wordBreak = 'break-all';
 
@@ -5961,6 +6002,19 @@ function deckSettingsHTML(d) {
         ${fontSizeInputHTML('d-theme-fs', d.theme?.fontSize, '64px')}
       </div>
     </div>
+    <div class="grid-2" style="margin-top:6px">
+      <div>
+        <label>Terminal font family</label>
+        ${fontFamilyPickerHTML('d-theme-tff', d.theme?.terminalFontFamily, FONT_PICKER_DEFAULT_MONO)}
+      </div>
+      <div>
+        <label>Terminal font size</label>
+        ${fontSizeInputHTML('d-theme-tfs', d.theme?.terminalFontSize, '64px')}
+      </div>
+    </div>
+    <div class="row"><div style="flex:1">
+      <div class="empty-msg">Deck-wide defaults for <code>terminal</code> elements that don't set their own. "Default" is the embedded Liberation Mono (export-safe on any OS). A per-terminal font/size still overrides this.</div>
+    </div></div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Theme custom CSS (all slides)</label>
       <textarea id="d-theme-customcss" rows="3" placeholder="background-image: radial-gradient(circle at bottom center, #0c2244 20%, #000000 100%);">${escHTML(d.theme?.customCSS || '')}</textarea>
@@ -6143,6 +6197,16 @@ function wireDeckSettings() {
   wireFontSizeInput('d-theme-fs', v => {
     d.theme = d.theme || {};
     if (v) d.theme.fontSize = v; else delete d.theme.fontSize;
+    markDirty(); renderCanvas();
+  });
+  wireFontFamilyPicker('d-theme-tff', val => {
+    d.theme = d.theme || {};
+    if (val) d.theme.terminalFontFamily = val; else delete d.theme.terminalFontFamily;
+    markDirty(); renderCanvas();
+  });
+  wireFontSizeInput('d-theme-tfs', v => {
+    d.theme = d.theme || {};
+    if (v) d.theme.terminalFontSize = v; else delete d.theme.terminalFontSize;
     markDirty(); renderCanvas();
   });
   $('d-theme-customcss').oninput = () => {
@@ -6984,13 +7048,20 @@ function contentEditorHTML(el) {
       </div></div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, '64px')}</div>
-        <div style="grid-column: 1 / -1"><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
+        <div style="grid-column: 1 / -1"><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily, FONT_PICKER_DEFAULT_MONO)}</div>
       </div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-edit" ${c.editable ? 'checked' : ''}> Editable in viewer</label>
       </div>
       <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-copy" ${c.copy ? 'checked' : ''}> Copy button (copy code to clipboard)</label>
+      </div>
+      <div style="margin-top:6px">
         <label><input type="checkbox" id="c-scroll-end" ${c.scrollToEnd ? 'checked' : ''}> Scroll to end on load (show last lines)</label>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-hide-scroll-y" ${c.hideScrollbarY ? 'checked' : ''}> Hide vertical scrollbar</label>
+        <label style="margin-left:12px"><input type="checkbox" id="c-hide-scroll-x" ${c.hideScrollbarX ? 'checked' : ''}> Hide horizontal scrollbar</label>
       </div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-dyn" ${c.dynamic ? 'checked' : ''}> Dynamic source (load from file)</label>
@@ -7162,6 +7233,10 @@ function contentEditorHTML(el) {
         <label><input type="checkbox" id="c-show-exit" ${c.showExitCode ? 'checked' : ''}> Show exit code</label>
       </div>
       <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-hide-scroll-y" ${c.hideScrollbarY ? 'checked' : ''}> Hide vertical scrollbar</label>
+        <label style="margin-left:12px"><input type="checkbox" id="c-hide-scroll-x" ${c.hideScrollbarX ? 'checked' : ''}> Hide horizontal scrollbar</label>
+      </div>
+      <div style="margin-top:6px">
         <label><input type="checkbox" id="c-usetmp" ${c.useTmp ? 'checked' : ''}> Run in fresh <code>/tmp/slides-&lt;id&gt;</code> (cwd is relative to it)</label>
       </div>
       <div style="margin-top:6px">
@@ -7180,7 +7255,7 @@ function contentEditorHTML(el) {
       </div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, '64px')}</div>
-        <div><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily)}</div>
+        <div><label>Font family</label>${fontFamilyPickerHTML('c-ff', c.fontFamily, FONT_PICKER_DEFAULT_MONO)}</div>
       </div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '', '#1e1e1e')}</div>
@@ -9358,7 +9433,10 @@ function wireElementInspector(el) {
       };
       wireSelectArrows('c-theme', 'c-theme-prev', 'c-theme-next');
       $('c-edit').onchange = () => { el.content.editable = $('c-edit').checked; markDirty(); renderCanvas(); };
+      $('c-copy').onchange = () => { el.content.copy = $('c-copy').checked; markDirty(); renderCanvas(); };
       $('c-scroll-end').onchange = () => { el.content.scrollToEnd = $('c-scroll-end').checked; markDirty(); renderCanvas(); };
+      $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
+      $('c-hide-scroll-x').onchange = () => { el.content.hideScrollbarX = $('c-hide-scroll-x').checked; markDirty(); renderCanvas(); };
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
       $('c-dyn').onchange = () => {
         el.content.dynamic = $('c-dyn').checked;
@@ -9472,6 +9550,8 @@ function wireElementInspector(el) {
       $('c-auto').onchange = () => { el.content.autoRun = $('c-auto').checked; markDirty(); };
       $('c-hide').onchange = () => { el.content.hideCommand = $('c-hide').checked; markDirty(); renderCanvas(); };
       $('c-show-exit').onchange = () => { el.content.showExitCode = $('c-show-exit').checked; markDirty(); };
+      $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
+      $('c-hide-scroll-x').onchange = () => { el.content.hideScrollbarX = $('c-hide-scroll-x').checked; markDirty(); renderCanvas(); };
       $('c-usetmp').onchange = () => { el.content.useTmp = $('c-usetmp').checked; markDirty(); renderCanvas(); };
       $('c-tmpctx').oninput = () => { el.content.context = $('c-tmpctx').value.trim(); markDirty(); renderCanvas(); };
       $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
@@ -9956,7 +10036,7 @@ function addElement(type, opts) {
   if (type === 'image') { w = 512; h = 512; }                   // square placeholder
   if (type === 'container') { w = 800; h = 600; }
   if (type === 'video' || type === 'gif') { w = 960; h = 540; } // 16:9
-  if (type === 'audio') { w = 600; h = 80; }                    // skinny control bar
+  if (type === 'audio') { w = 80;  h = 80; }                    // round play/pause button
   if (type === 'tts')   { w = 80;  h = 80; }                    // round play button
   if (type === 'chart')   { w = 900; h = 600; }                 // give axes room
   // Tables fill their box (table height = 100%), so the box must be tall enough
@@ -10021,7 +10101,7 @@ function defaultContent(type) {
     case 'image': return { src: '', fit: 'contain' };
     case 'gif':   return { src: '', fit: 'contain' };
     case 'video': return { src: '', fit: 'contain', controls: true };
-    case 'audio': return { src: '', controls: true };
+    case 'audio': return { src: '', controls: true, display: 'button' };
     case 'tts':   return { text: 'Hello from this slide.', rate: 1, pitch: 1, volume: 1 };
     case 'shape': return { shape: 'rect', fill: '#3366ff', radius: 16 };
     case 'code':  return { language: 'go', source: 'fmt.Println("hello")' };
@@ -11819,12 +11899,13 @@ function codeElementPickerHTML(id, selectedID) {
 // export time — kept for convenience but separated so the distinction is clear.
 const FONT_PICKER_GROUPS = [
   { label: 'Embedded (export-safe)', options: [
-    { value: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Inter (default)' },
+    { value: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Inter' },
     { value: "'Roboto', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Roboto' },
     { value: "'Open Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Open Sans' },
     { value: "'Noto Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Noto Sans' },
     { value: "'Albert Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", label: 'Albert Sans' },
     { value: "'Liberation Sans', Arial, Helvetica, sans-serif", label: 'Liberation Sans (Arial)' },
+    { value: "'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, monospace", label: 'Liberation Mono' },
   ]},
   { label: 'System (not export-safe)', options: [
     { value: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif", label: 'System Sans-serif' },
@@ -11841,13 +11922,27 @@ const FONT_PICKER_GROUPS = [
 // drift out of sync with what the dropdown actually offers.
 const FONT_PICKER_VALUES = FONT_PICKER_GROUPS.flatMap(g => g.options.map(o => o.value));
 
-function fontFamilyPickerHTML(id, val) {
+// The two "(default)" targets, by context. fontFamilyPickerHTML appends
+// " (default)" to whichever option matches, so text-like elements mark Inter
+// and monospace elements (code, terminal) mark Liberation Mono — instead of a
+// single hard-coded label that's wrong half the time. Must match the option
+// values above verbatim.
+const FONT_PICKER_DEFAULT_TEXT = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+const FONT_PICKER_DEFAULT_MONO = "'Liberation Mono', ui-monospace, SFMono-Regular, Menlo, monospace";
+
+// `defaultValue` is the font the element falls back to when unset — the option
+// matching it gets " (default)" appended. Text-like pickers pass Inter (the
+// implicit default); code/terminal pickers pass Liberation Mono. This keeps the
+// "(default)" marker honest per context instead of hard-coding it on Inter,
+// which is wrong for monospace elements.
+function fontFamilyPickerHTML(id, val, defaultValue = FONT_PICKER_DEFAULT_TEXT) {
   const isPreset = !val || FONT_PICKER_VALUES.includes(val);
   const groups = FONT_PICKER_GROUPS.map(g => `
       <optgroup label="${escAttr(g.label)}">
-        ${g.options.map(o =>
-          `<option value="${escAttr(o.value)}" ${val === o.value ? 'selected' : ''}>${escHTML(o.label)}</option>`
-        ).join('')}
+        ${g.options.map(o => {
+          const label = o.value === defaultValue ? o.label + ' (default)' : o.label;
+          return `<option value="${escAttr(o.value)}" ${val === o.value ? 'selected' : ''}>${escHTML(label)}</option>`;
+        }).join('')}
       </optgroup>`).join('');
 
   return `

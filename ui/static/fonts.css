@@ -193,3 +193,67 @@
   font-display: block;
   src: url("/static/fonts/LiberationSans-BoldItalic.woff2") format("woff2");
 }
+
+/* ---- Liberation Mono (monospace, for code + terminal) ----
+ * Same story as the sans-serif fonts above, but for the monospace stack used by
+ * `code` blocks, inline `code`, and `terminal` elements. Their font-family was a
+ * bare system stack (ui-monospace, SFMono-Regular, Menlo, monospace) with no
+ * embedded fallback: the editor/viewer in a desktop browser resolved it to SF
+ * Mono / Menlo / Cascadia, but the headless-Chrome PDF/PNG exporter on a Linux
+ * server has none of those and fell back to DejaVu/Liberation Mono with different
+ * metrics — so code and terminal output looked different in the export than in
+ * the editor. Embedding Liberation Mono and putting it first in every monospace
+ * stack (see the .el-code / .el-terminal rules in viewer.css / print.html /
+ * editor.css and the terminal default in render/render.go) makes all three lay
+ * monospace text out identically regardless of OS. It is the metric-compatible
+ * mate of Liberation Sans, covers the same latin-ext range (Croatian diacritics,
+ * €, smart quotes), and printReadyScript force-loads it so the export waits for
+ * it. font-display:block, as with the rest. */
+@font-face {
+  font-family: "Liberation Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url("/static/fonts/LiberationMono-Regular.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Liberation Mono";
+  font-style: italic;
+  font-weight: 400;
+  font-display: block;
+  src: url("/static/fonts/LiberationMono-Italic.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Liberation Mono";
+  font-style: normal;
+  font-weight: 700;
+  font-display: block;
+  src: url("/static/fonts/LiberationMono-Bold.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Liberation Mono";
+  font-style: italic;
+  font-weight: 700;
+  font-display: block;
+  src: url("/static/fonts/LiberationMono-BoldItalic.woff2") format("woff2");
+}
+
+/* ---- Noto Color Emoji (COLRv1 vector) ----
+ * Emoji (❌ ✅ 😀 …) are the emoji equivalent of the story above: the editor and
+ * viewer render them from the OS emoji font (Apple Color Emoji / Segoe UI Emoji
+ * / system Noto), but a headless-Chrome PDF/PNG export on a typical Linux server
+ * has no emoji font and drew tofu. Embedding one makes export match. The COLRv1
+ * (vector) flavour keeps the file ~2 MB and scales to any canvas resolution
+ * (the bitmap CBDT flavour is ~10 MB). A single face covers the whole weight
+ * range so emoji never get faux-bolded. This family is APPENDED as a last
+ * resort to every text stack (see emojiFontFallback in render/render.go and the
+ * .el rules in print.html / viewer.css / editor.css); it only ever supplies
+ * glyphs the primary font lacks, so it never changes Latin text. printReadyScript
+ * force-loads it with an emoji sample so the export waits for it. */
+@font-face {
+  font-family: "Noto Color Emoji";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: block;
+  src: url("/static/fonts/NotoColorEmoji.woff2") format("woff2");
+}

@@ -12,7 +12,7 @@
 <script src="/static/prism/loader.js"></script>
 <script src="/static/prism/scoped-loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
-<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
+<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });</script>
 <link rel="stylesheet" href="/static/katex/katex.min.css">
 <script src="/static/katex/katex.min.js"></script>
 <script src="/static/katex/macros.js"></script>
@@ -97,7 +97,7 @@
   .toolbar button:hover { filter: brightness(1.15); }
 
   .el {
-    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji";
   }
   .el-text-inner {
     width: 100%;
@@ -107,21 +107,27 @@
   .el-code pre {
     margin: 0; width: 100%; height: 100%;
     padding: 16px; box-sizing: border-box;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace, "Noto Color Emoji";
     overflow: hidden;
   }
   /* Override Prism defaults so print matches viewer/editor: same monospace
    * stack, no text-shadow, tighter line-height. */
   .el-code pre[class*="language-"],
   .el-code code[class*="language-"] {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace, "Noto Color Emoji";
     text-shadow: none;
     line-height: 1.35;
   }
+  /* Per-axis "hide scrollbar" options for code/terminal boxes (mirrors
+     viewer.css / editor.css). */
+  .hide-scroll-x::-webkit-scrollbar:horizontal { display: none; }
+  .hide-scroll-y::-webkit-scrollbar:vertical { display: none; }
+  .hide-scroll-x.hide-scroll-y::-webkit-scrollbar { display: none; }
+  .hide-scroll-x.hide-scroll-y { scrollbar-width: none; }
   /* Inline markdown `code` and ==highlight==; bare-element scoped so Prism
    * code blocks are untouched. Matches viewer.css / editor.css. */
   .el code:not([class]) {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace, "Noto Color Emoji";
     font-size: 0.9em;
     background: rgba(135, 131, 120, 0.18);
     padding: 0.1em 0.35em;
@@ -133,6 +139,8 @@
     padding: 0.05em 0.2em;
     border-radius: 0.2em;
   }
+  /* The interactive "copy code" button is meaningless on paper/PDF. */
+  .el-code-copy { display: none !important; }
   .page-num {
     position: absolute;
     right: 1.5%;
@@ -195,21 +203,28 @@ if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(documen
 </script>
 
 <script>
-// Render mermaid diagrams. Done up-front so layout settles before print.
+// Render mermaid diagrams. Gated on fonts.ready so mermaid measures label text
+// with the embedded Inter metrics (it sizes nodes to that measurement) — the
+// same as the viewer, so node sizing matches. The render promise is registered
+// on window.__slidesRenderWaits so the export readiness gate (printReadyScript)
+// waits for the diagrams before capturing; otherwise delaying the render past
+// fonts.ready could let the capture fire before the SVG is in.
 (function renderMermaids() {
   if (!window.mermaid) return;
   const nodes = document.querySelectorAll('.el-mermaid');
-  let seq = 0;
-  nodes.forEach(node => {
-    const src = node.querySelector('.el-mermaid-source');
-    const host = node.querySelector('.el-mermaid-render');
-    if (!src || !host) return;
-    const source = src.textContent || '';
-    const theme = node.dataset.mermaidTheme || 'default';
-    const id = 'mermaid-p-' + (++seq);
-    try {
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme });
-      mermaid.render(id, source).then(({ svg }) => {
+  if (!nodes.length) return;
+  const done = (async () => {
+    await (document.fonts ? document.fonts.ready : Promise.resolve());
+    let seq = 0;
+    await Promise.all([...nodes].map(node => {
+      const src = node.querySelector('.el-mermaid-source');
+      const host = node.querySelector('.el-mermaid-render');
+      if (!src || !host) return Promise.resolve();
+      const source = src.textContent || '';
+      const theme = node.dataset.mermaidTheme || 'default';
+      const id = 'mermaid-p-' + (++seq);
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme, fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });
+      return mermaid.render(id, source).then(({ svg }) => {
         host.innerHTML = svg;
         const sv = host.querySelector('svg');
         if (sv) {
@@ -221,10 +236,9 @@ if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(documen
       }).catch(err => {
         host.textContent = 'Mermaid error: ' + (err && err.message || err);
       });
-    } catch (err) {
-      host.textContent = 'Mermaid error: ' + (err && err.message || err);
-    }
-  });
+    }));
+  })();
+  (window.__slidesRenderWaits = window.__slidesRenderWaits || []).push(done);
 })();
 
 // Render KaTeX math for print. Synchronous — KaTeX has no async path,
@@ -335,6 +349,8 @@ if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(documen
       d.textContent = '[exit ' + saved.exit + ']';
       out.appendChild(d);
     }
+    // Anchor to the latest output, like the viewer's paintTerminalOutput.
+    box.scrollTop = box.scrollHeight;
   };
   const boxes = Array.from(document.querySelectorAll('.el-terminal-box'));
   await Promise.all(boxes.map(async box => {
@@ -355,6 +371,20 @@ if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(documen
     }
     if (saved) paint(box, saved);
   }));
+})();
+
+// Pin scrollable boxes to the same resting state the viewer shows: code boxes
+// flagged "scroll to end on load" (data-scroll-end), and every terminal box
+// (the viewer keeps terminal output scrolled to its latest line). So the tail
+// shows instead of the top. For PDF/PNG export the injected readiness script
+// re-applies this right before capture (after fonts settle); this pass covers
+// the on-screen /print page and browser Ctrl+P. Deferred until fonts are ready
+// so line metrics are final.
+(function scrollToResting() {
+  const apply = () => document.querySelectorAll('.el-code[data-scroll-end="1"] pre,.el-terminal-box')
+    .forEach(box => { box.scrollTop = box.scrollHeight; });
+  const fonts = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
+  fonts.then(() => requestAnimationFrame(() => { apply(); requestAnimationFrame(apply); }));
 })();
 </script>
 <!--PDF_SCRIPT-->

@@ -24,6 +24,7 @@ const (
 	adminUsersFile  = ".admin-users.json"
 	viewerPassFile  = ".viewer-passcode.json"
 	viewerUsersFile = ".viewer-users.json"
+	authTokensFile  = ".auth-tokens.json"
 	slidesDir       = "slides"
 	assetsDir       = "assets"
 	historyDir      = ".history" // sibling of slides/, holds versioned snapshots
@@ -483,6 +484,56 @@ func (s *Store) WriteViewerUsers(u ViewerUsers) error {
 	}
 	if err := s.ensureGitignore(viewerUsersFile); err != nil {
 		log.Printf("warn: viewer users written but .gitignore update failed: %v", err)
+	}
+	return nil
+}
+
+// AuthToken is the on-disk shape of one persisted editor/viewer session in
+// .auth-tokens.json. It mirrors the handlers package's in-memory authToken but
+// with exported fields and the bearer string carried inline (it's the map key
+// in memory). Persisting these lets sessions survive a server restart instead
+// of logging every connected user out — the file is gitignored because the
+// tokens are live credentials.
+type AuthToken struct {
+	Token    string            `json:"token"`
+	Username string            `json:"username"`
+	Expires  time.Time         `json:"expires"`
+	CSRF     string            `json:"csrf"`
+	Role     string            `json:"role,omitempty"`
+	Fields   map[string]string `json:"fields,omitempty"`
+}
+
+// ReadAuthTokens returns the persisted session tokens. A missing file is not an
+// error (no sessions have been minted yet) — it returns an empty slice. The
+// caller is responsible for dropping expired entries.
+func (s *Store) ReadAuthTokens() ([]AuthToken, error) {
+	b, err := os.ReadFile(filepath.Join(s.root, authTokensFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var toks []AuthToken
+	if err := json.Unmarshal(b, &toks); err != nil {
+		return nil, fmt.Errorf("decode auth tokens: %w", err)
+	}
+	return toks, nil
+}
+
+// WriteAuthTokens replaces the persisted session set atomically. The caller
+// passes the full live set (already pruned of expired entries); this is a full
+// overwrite, not an append. Keeps the file gitignored so live tokens never get
+// committed.
+func (s *Store) WriteAuthTokens(toks []AuthToken) error {
+	m := s.lockFor("@auth-tokens")
+	m.Lock()
+	defer m.Unlock()
+	if err := writeJSONAtomic(filepath.Join(s.root, authTokensFile), toks); err != nil {
+		return err
+	}
+	if err := s.ensureGitignore(authTokensFile); err != nil {
+		log.Printf("warn: auth tokens written but .gitignore update failed: %v", err)
 	}
 	return nil
 }

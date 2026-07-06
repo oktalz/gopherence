@@ -42,7 +42,7 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji";
   background: var(--bg-app);
   color: var(--fg);
   overflow: hidden;
@@ -1336,16 +1336,39 @@ html, body {
  * text-shadow + 1.5 line-height. */
 .el-code pre[class*="language-"],
 .el-code code[class*="language-"] {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace, "Noto Color Emoji";
   text-shadow: none;
   line-height: 1.35;
+}
+
+/* Per-axis "hide scrollbar" options for code/terminal boxes (mirrors
+ * viewer.css / print.html). Box stays scrollable; only the bar is hidden. */
+.hide-scroll-x::-webkit-scrollbar:horizontal { display: none; }
+.hide-scroll-y::-webkit-scrollbar:vertical { display: none; }
+.hide-scroll-x.hide-scroll-y::-webkit-scrollbar { display: none; }
+.hide-scroll-x.hide-scroll-y { scrollbar-width: none; }
+
+/* Canvas preview of the code "copy" button. Kept visible (the viewer fades it
+ * in on hover) so the author can see the button is enabled; click is wired only
+ * in the viewer, so here it's pointer-events:none and purely cosmetic. */
+.el-code-copy {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  padding: 4px 10px;
+  font: 600 13px/1 ui-sans-serif, system-ui, sans-serif;
+  color: #f0f0f0;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 6px;
 }
 
 /* Inline markdown `code` and ==highlight==. Scoped to bare elements (no
  * class) so Prism's `code.language-*` in code blocks is never touched.
  * Must match viewer.css / print.html so the canvas previews what ships. */
 .el code:not([class]) {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace, "Noto Color Emoji";
   font-size: 0.9em;
   background: rgba(135, 131, 120, 0.18);
   padding: 0.1em 0.35em;

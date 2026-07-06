@@ -69,6 +69,53 @@ func writeEsc(w io.Writer, s string) {
 	}
 }
 
+// emojiFontFallback is appended after every element font-family the renderer
+// emits so emoji codepoints (❌ ✅ …) the chosen text font lacks resolve to the
+// embedded color-emoji face (ui/static/fonts/NotoColorEmoji.woff2, declared in
+// fonts.css). Without it the headless-Chrome PDF/PNG exporter — which has no
+// system emoji font — renders them as tofu, even though the OS-emoji-equipped
+// editor/viewer looked fine (same class of bug the embedded Latin faces fixed;
+// see ui/static/fonts.css). Appending a last-resort fallback never changes the
+// primary font: it only catches glyphs earlier families don't provide.
+const emojiFontFallback = `,"Noto Color Emoji"`
+
+// writeFontFamily emits `font-family:<value><emojiFontFallback>;`. All font
+// stacks reaching the DOM must go through here (or include the fallback in CSS)
+// so exported emoji match the viewer.
+//
+// The value AND the fallback are escaped together: emojiFontFallback contains
+// double quotes (,"Noto Color Emoji"), and this whole string is written into a
+// double-quoted inline style="..." attribute. Emitting the quotes raw truncated
+// the attribute at the first `"`, which left font-family with a trailing comma
+// (invalid → the browser dropped it entirely) and discarded every property
+// after it, e.g. font-size. Escaping to &#34; keeps the attribute valid; the
+// HTML parser decodes it back to a proper CSS string before CSS parsing. This
+// was invisible for text (the body font-family in CSS masked it) but terminals
+// have no CSS font backstop, so it made a terminal's font and size unchangeable.
+func writeFontFamily(w io.Writer, value string) {
+	_, _ = io.WriteString(w, "font-family:")
+	writeEsc(w, value+emojiFontFallback)
+	_, _ = io.WriteString(w, ";")
+}
+
+// scrollHideClasses returns the space-separated CSS classes that visually hide
+// the requested scrollbar axes on a scrollable box (code <pre>, terminal box).
+// The classes are defined in viewer.css / editor.css / print.html; the box
+// stays scrollable, only the scrollbar chrome is hidden. Empty when neither
+// axis is hidden. A leading space is included so it can be concatenated after
+// an existing class name.
+func scrollHideClasses(hideX, hideY bool) string {
+	switch {
+	case hideX && hideY:
+		return " hide-scroll-x hide-scroll-y"
+	case hideX:
+		return " hide-scroll-x"
+	case hideY:
+		return " hide-scroll-y"
+	}
+	return ""
+}
+
 // shapePatternSeq is a process-wide counter used to suffix shape image-fill
 // pattern IDs. Element IDs are short random strings (not always globally
 // unique across slides) and the print page renders every slide into the same
@@ -186,7 +233,7 @@ func slideBackground(d model.Deck, sl model.Slide) string {
 			html.EscapeString(assetURL(image)))
 	}
 	if d.Theme.FontFamily != "" {
-		fmt.Fprintf(&s, "font-family:%s;", html.EscapeString(d.Theme.FontFamily))
+		writeFontFamily(&s, d.Theme.FontFamily)
 	}
 	if d.Theme.Color != "" {
 		fmt.Fprintf(&s, "color:%s;", html.EscapeString(d.Theme.Color))
@@ -499,9 +546,7 @@ func renderText(b io.Writer, d model.Deck, el model.Element, c model.TextContent
 		_, _ = io.WriteString(b, `;`)
 	}
 	if c.FontFamily != "" {
-		_, _ = io.WriteString(b, `font-family:`)
-		writeEsc(b, c.FontFamily)
-		_, _ = io.WriteString(b, `;`)
+		writeFontFamily(b, c.FontFamily)
 	}
 	if c.Bold {
 		_, _ = io.WriteString(b, `font-weight:700;`)
@@ -977,9 +1022,7 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 	writeEsc(&preStyle, model.ThemeFontSize(d, c.FontSize))
 	preStyle.WriteString(";")
 	if c.FontFamily != "" {
-		preStyle.WriteString("font-family:")
-		writeEsc(&preStyle, c.FontFamily)
-		preStyle.WriteString(";")
+		writeFontFamily(&preStyle, c.FontFamily)
 	}
 
 	// Override Prism CSS to prevent scrollbars.
@@ -1016,6 +1059,9 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 	if c.Editable {
 		_, _ = io.WriteString(b, ` data-editable="1"`)
 	}
+	if c.Copy {
+		_, _ = io.WriteString(b, ` data-copy="1"`)
+	}
 	if c.ScrollToEnd {
 		_, _ = io.WriteString(b, ` data-scroll-end="1"`)
 	}
@@ -1032,9 +1078,20 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 	_, _ = io.WriteString(b, ` style="`)
 	writeElementStyle(b, el)
 	_, _ = io.WriteString(b, `">`)
+	scrollCls := scrollHideClasses(c.HideScrollbarX, c.HideScrollbarY)
+	writePreClass := func() {
+		if scrollCls == "" {
+			return
+		}
+		_, _ = io.WriteString(b, ` class="`)
+		_, _ = io.WriteString(b, strings.TrimSpace(scrollCls))
+		_, _ = io.WriteString(b, `"`)
+	}
 	if c.Editable {
 		// Stack pre and textarea, show one at a time to avoid glyph alignment issues.
-		_, _ = io.WriteString(b, `<div class="el-code-edit-wrap" style="position:relative;width:100%;height:100%;"><pre style="`)
+		_, _ = io.WriteString(b, `<div class="el-code-edit-wrap" style="position:relative;width:100%;height:100%;"><pre`)
+		writePreClass()
+		_, _ = io.WriteString(b, ` style="`)
 		_, _ = io.WriteString(b, preStyle.String())
 		_, _ = io.WriteString(b, `position:absolute;inset:0;cursor:text;"><code class="language-`)
 		writeEsc(b, lang)
@@ -1042,19 +1099,25 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 		writeEsc(b, source)
 		_, _ = io.WriteString(b, `</code></pre><textarea class="el-code-edit language-`)
 		writeEsc(b, lang)
+		_, _ = io.WriteString(b, scrollCls)
 		_, _ = io.WriteString(b, `" spellcheck="false" wrap="off" style="`)
 		_, _ = io.WriteString(b, preStyle.String())
 		_, _ = io.WriteString(b, `position:absolute;inset:0;border:0;outline:none;resize:none;display:none;white-space:pre;tab-size:4;">`)
 		writeEsc(b, source)
 		_, _ = io.WriteString(b, `</textarea></div>`)
 	} else {
-		_, _ = io.WriteString(b, `<pre style="`)
+		_, _ = io.WriteString(b, `<pre`)
+		writePreClass()
+		_, _ = io.WriteString(b, ` style="`)
 		_, _ = io.WriteString(b, preStyle.String())
 		_, _ = io.WriteString(b, `"><code class="language-`)
 		writeEsc(b, lang)
 		_, _ = io.WriteString(b, `">`)
 		writeEsc(b, source)
 		_, _ = io.WriteString(b, `</code></pre>`)
+	}
+	if c.Copy {
+		_, _ = io.WriteString(b, `<button type="button" class="el-code-copy" aria-label="Copy code">Copy</button>`)
 	}
 	_, _ = io.WriteString(b, `</div>`)
 }
@@ -1076,9 +1139,7 @@ func renderTable(b io.Writer, d model.Deck, el model.Element, c model.TableConte
 	writeEsc(b, model.ThemeFontSize(d, c.FontSize))
 	_, _ = io.WriteString(b, `;`)
 	if c.FontFamily != "" {
-		_, _ = io.WriteString(b, `font-family:`)
-		writeEsc(b, c.FontFamily)
-		_, _ = io.WriteString(b, `;`)
+		writeFontFamily(b, c.FontFamily)
 	}
 	if c.Color != "" {
 		_, _ = io.WriteString(b, `color:`)
@@ -1226,9 +1287,7 @@ func renderTable(b io.Writer, d model.Deck, el model.Element, c model.TableConte
 				_, _ = io.WriteString(b, `;`)
 			}
 			if cell.FontFamily != "" {
-				_, _ = io.WriteString(b, `font-family:`)
-				writeEsc(b, cell.FontFamily)
-				_, _ = io.WriteString(b, `;`)
+				writeFontFamily(b, cell.FontFamily)
 			}
 			if isHeader {
 				_, _ = io.WriteString(b, `font-weight:700;`)
@@ -1530,9 +1589,7 @@ func renderURL(b io.Writer, d model.Deck, el model.Element, c model.URLContent) 
 		_, _ = io.WriteString(b, `;`)
 	}
 	if c.FontFamily != "" {
-		_, _ = io.WriteString(b, `font-family:`)
-		writeEsc(b, c.FontFamily)
-		_, _ = io.WriteString(b, `;`)
+		writeFontFamily(b, c.FontFamily)
 	}
 	if c.Bold {
 		_, _ = io.WriteString(b, `font-weight:700;`)
@@ -1548,8 +1605,8 @@ func renderURL(b io.Writer, d model.Deck, el model.Element, c model.URLContent) 
 func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.TerminalContent) {
 	bg := orDef(c.Background, "#1e1e1e")
 	color := orDef(c.Color, "#f0f0f0")
-	font := orDef(c.FontFamily, "ui-monospace, SFMono-Regular, Menlo, monospace")
-	fontSize := orDef(c.FontSize, orDef(d.Theme.FontSize, model.DefaultThemeFontSize))
+	font := model.TerminalFontFamily(d, c.FontFamily)
+	fontSize := model.TerminalFontSize(d, c.FontSize)
 	prompt := orDef(c.Prompt, "$ ")
 
 	runH := c.RunButtonH
@@ -1563,7 +1620,9 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` style="`)
 	writeElementStyle(b, el)
-	_, _ = io.WriteString(b, `"><div class="el-terminal-box" data-el-id="`)
+	_, _ = io.WriteString(b, `"><div class="el-terminal-box`)
+	_, _ = io.WriteString(b, scrollHideClasses(c.HideScrollbarX, c.HideScrollbarY))
+	_, _ = io.WriteString(b, `" data-el-id="`)
 	writeEsc(b, el.ID)
 	_, _ = io.WriteString(b, `" data-cmd="`)
 	writeEsc(b, c.Command)
@@ -1604,9 +1663,9 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	writeEsc(b, bg)
 	_, _ = io.WriteString(b, `;color:`)
 	writeEsc(b, color)
-	_, _ = io.WriteString(b, `;font-family:`)
-	writeEsc(b, font)
-	_, _ = io.WriteString(b, `;font-size:`)
+	_, _ = io.WriteString(b, `;`)
+	writeFontFamily(b, font)
+	_, _ = io.WriteString(b, `font-size:`)
 	writeEsc(b, fontSize)
 	_, _ = io.WriteString(b, `;overflow:auto;white-space:pre-wrap;word-break:break-all;position:relative;">`)
 	// Suppress duplicate prompt when command is sourced from linked code element.

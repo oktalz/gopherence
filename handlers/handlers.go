@@ -63,9 +63,11 @@ type deps struct {
 	snapMu    sync.Mutex
 	snapshots map[string][]byte
 
-	// Auth: tokens issued by /api/passcode/verify. In-memory only — restarting
-	// the server invalidates every active session, which is the right default
-	// for a local dev tool with infrequent restarts.
+	// Auth: tokens issued by /api/passcode/verify. Held in memory for the hot
+	// path, but mirrored to .auth-tokens.json (loadTokens on startup,
+	// persistTokens on mint / janitor / shutdown) so a server restart no longer
+	// logs every connected user out — the editor/viewer tab's sessionStorage
+	// token is matched back to a restored session.
 	authMu sync.RWMutex
 	tokens map[string]authToken
 
@@ -193,6 +195,16 @@ const (
 	roleViewer = "viewer"
 )
 
+// tokenTTL is how long a minted session stays valid. Sessions are now persisted
+// across restarts (see persistTokens), so a restart no longer logs everyone
+// out — but the session itself still ages out after this window.
+const tokenTTL = 12 * time.Hour
+
+// tokenJanitorInterval is how often expired sessions are pruned from memory and
+// the live set is flushed to disk. Logins also flush immediately; this loop is
+// the backstop that ages out expirations and captures evictions.
+const tokenJanitorInterval = 5 * time.Minute
+
 type TerminalLine struct {
 	Stream string `json:"stream"` // stdout | stderr | status
 	Text   string `json:"text"`
@@ -316,6 +328,8 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	}
 	d.initPresence()
 	d.loadCachedRuns()
+	d.loadTokens()
+	go d.tokenJanitor()
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
@@ -423,6 +437,8 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 
 func (d *deps) Shutdown() {
 	d.shutdownCancel()
+	// Capture the final session set so an immediate restart restores it.
+	d.persistTokens()
 	d.subMu.Lock()
 	for ch := range d.subscribers {
 		close(ch)
@@ -922,13 +938,105 @@ func (d *deps) issueRoleTokenFields(username, role string, fields map[string]str
 	d.authMu.Lock()
 	d.tokens[token] = authToken{
 		username: username,
-		expires:  time.Now().Add(12 * time.Hour),
+		expires:  time.Now().Add(tokenTTL),
 		csrf:     csrf,
 		role:     role,
 		fields:   fields,
 	}
 	d.authMu.Unlock()
+	// Flush immediately so a brand-new login survives an instant restart — logins
+	// are infrequent, so the synchronous write is cheap.
+	d.persistTokens()
 	return token, csrf
+}
+
+// loadTokens restores persisted sessions on startup, dropping any that have
+// already expired. No-op under --no-admin (there are no sessions then).
+func (d *deps) loadTokens() {
+	if d.noAdmin {
+		return
+	}
+	toks, err := d.st.ReadAuthTokens()
+	if err != nil {
+		log.Printf("warn: load persisted auth tokens: %v", err)
+		return
+	}
+	now := time.Now()
+	n := 0
+	d.authMu.Lock()
+	for _, t := range toks {
+		if t.Token == "" || t.CSRF == "" || now.After(t.Expires) {
+			continue
+		}
+		d.tokens[t.Token] = authToken{
+			username: t.Username,
+			expires:  t.Expires,
+			csrf:     t.CSRF,
+			role:     t.Role,
+			fields:   t.Fields,
+		}
+		n++
+	}
+	d.authMu.Unlock()
+	if n > 0 {
+		log.Printf("auth: restored %d session(s) from disk", n)
+	}
+}
+
+// persistTokens snapshots the live (unexpired) session set and writes it to
+// disk. Snapshotting under RLock keeps the write itself off the lock. No-op
+// under --no-admin.
+func (d *deps) persistTokens() {
+	if d.noAdmin {
+		return
+	}
+	now := time.Now()
+	d.authMu.RLock()
+	out := make([]store.AuthToken, 0, len(d.tokens))
+	for tok, e := range d.tokens {
+		if now.After(e.expires) {
+			continue
+		}
+		out = append(out, store.AuthToken{
+			Token:    tok,
+			Username: e.username,
+			Expires:  e.expires,
+			CSRF:     e.csrf,
+			Role:     e.role,
+			Fields:   e.fields,
+		})
+	}
+	d.authMu.RUnlock()
+	if err := d.st.WriteAuthTokens(out); err != nil {
+		log.Printf("warn: persist auth tokens: %v", err)
+	}
+}
+
+// tokenJanitor periodically ages out expired sessions and flushes the live set
+// to disk (so evictions and expirations eventually reach the file even though
+// only mint flushes synchronously). Exits on shutdown.
+func (d *deps) tokenJanitor() {
+	if d.noAdmin {
+		return
+	}
+	t := time.NewTicker(tokenJanitorInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.shutdownCtx.Done():
+			return
+		case <-t.C:
+			now := time.Now()
+			d.authMu.Lock()
+			for tok, e := range d.tokens {
+				if now.After(e.expires) {
+					delete(d.tokens, tok)
+				}
+			}
+			d.authMu.Unlock()
+			d.persistTokens()
+		}
+	}
 }
 
 // fieldsFromRequest returns the extra fields attached to the request's
@@ -1010,14 +1118,32 @@ const printReadyScript = `<script>(function(){` +
 	// metrics instead of DejaVu/Liberation.
 	`var fp=Promise.resolve();` +
 	`if(document.fonts&&document.fonts.load){` +
-	`var fams=["Inter","Roboto","Open Sans","Noto Sans","Albert Sans","Liberation Sans"];` +
+	`var fams=["Inter","Roboto","Open Sans","Noto Sans","Albert Sans","Liberation Sans","Liberation Mono"];` +
 	`var specs=["400 1em","700 1em","italic 400 1em","italic 700 1em"];var ps=[];` +
 	`fams.forEach(function(fm){specs.forEach(function(sp){` +
 	`ps.push(document.fonts.load(sp+' "'+fm+'"'));});});` +
+	// The color-emoji fallback is font-display:block too, and has no Latin
+	// glyphs, so a bare load() with the default test text would never fetch it.
+	// Force it with actual emoji chars (❌ ✅) so any slide using emoji has the
+	// face in before capture — otherwise export shows tofu the OS-emoji-equipped
+	// viewer never does.
+	`ps.push(document.fonts.load('400 1em "Noto Color Emoji"','❌✅'));` +
 	`fp=Promise.all(ps).catch(function(){});}` +
 	`var f=(document.fonts&&document.fonts.ready)?document.fonts.ready:Promise.resolve();` +
-	`fp.then(function(){return f;}).then(function(){return new Promise(function(r){` +
-	`requestAnimationFrame(function(){requestAnimationFrame(r);});});}).then(done);` +
+	// Wait for fonts, THEN for any async renders that must run after fonts settle
+	// (mermaid gates on fonts.ready and registers its render promise on
+	// window.__slidesRenderWaits so we don't capture a half-drawn/empty diagram),
+	// THEN pin scrollable boxes to the state the viewer shows: code boxes flagged
+	// "scroll to end on load" (data-scroll-end) and every terminal box (the
+	// viewer keeps terminal output scrolled to its latest line). One more frame
+	// lets the scroll paint before capture. Without this the exporter captured
+	// the top of the box (first lines) instead of the tail the viewer sees.
+	`fp.then(function(){return f;})` +
+	`.then(function(){return Promise.all(window.__slidesRenderWaits||[]).catch(function(){});})` +
+	`.then(function(){return new Promise(function(r){` +
+	`requestAnimationFrame(function(){` +
+	`document.querySelectorAll('.el-code[data-scroll-end="1"] pre,.el-terminal-box').forEach(function(p){p.scrollTop=p.scrollHeight;});` +
+	`requestAnimationFrame(r);});});}).then(done);` +
 	`})();</script>`
 
 func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
@@ -1494,9 +1620,6 @@ func (d *deps) duplicateSlide(w http.ResponseWriter, r *http.Request) {
 	}
 	src.ID = store.NewID()
 	src.Version = 0 // let writeSlideLocked start fresh at 1
-	if src.Title != "" {
-		src.Title = src.Title + " (copy)"
-	}
 	written, err := d.st.WriteSlide(src)
 	if err != nil {
 		httpErr(w, err)
