@@ -42,6 +42,16 @@ type Options struct {
 	URL string
 	// ChromePath overrides binary discovery. Empty → Find().
 	ChromePath string
+	// ExtraHeaders is attached to every request the page makes (navigation and
+	// all subresources) via Network.setExtraHTTPHeaders. The slim export uses
+	// this to tell the server's own /assets handler to serve recompressed
+	// images without touching any asset URL in the rendered HTML.
+	ExtraHeaders map[string]string
+	// DisableTaggedPDF turns off Chrome's tagged (accessible) PDF output —
+	// headless emits the accessibility structure tree by default, which is
+	// pure size overhead when a small file is the goal. Leave false to keep
+	// the embedder default (accessible PDFs).
+	DisableTaggedPDF bool
 }
 
 // ScreenshotOptions / ScreenshotJob configure PNG capture.
@@ -55,6 +65,10 @@ type ScreenshotOptions struct {
 type ScreenshotJob struct {
 	URL           string
 	Width, Height int
+	// Format selects the capture encoding: "png" (default) or "jpeg".
+	Format string
+	// Quality is the JPEG quality 1–100 (ignored for PNG; 0 → Chrome default).
+	Quality int
 }
 
 // Generate renders opts.URL to PDF bytes. The supplied context bounds the whole
@@ -79,10 +93,13 @@ func Generate(ctx context.Context, opts Options) ([]byte, error) {
 	}
 	defer b.closePage(targetID)
 
+	if err := b.setExtraHeaders(pageCtx, sessionID, opts.ExtraHeaders); err != nil {
+		return nil, err
+	}
 	if err := b.navigateAndWait(pageCtx, sessionID, opts.URL, 0, 0); err != nil {
 		return nil, err
 	}
-	return b.printPDF(pageCtx, sessionID)
+	return b.printPDF(pageCtx, sessionID, opts.DisableTaggedPDF)
 }
 
 // Screenshot renders one URL to a PNG. Thin wrapper over CaptureBatch.
@@ -187,5 +204,5 @@ func (b *browser) capturePNG(ctx context.Context, job ScreenshotJob) ([]byte, er
 	if err := b.navigateAndWait(pageCtx, sessionID, job.URL, job.Width, job.Height); err != nil {
 		return nil, err
 	}
-	return b.screenshot(pageCtx, sessionID)
+	return b.screenshot(pageCtx, sessionID, job.Format, job.Quality)
 }

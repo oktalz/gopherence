@@ -1059,11 +1059,16 @@ function currentVisibleIndex() {
 // Export actions. All share the single toolbar "Export" button as their busy
 // indicator (downloadExport disables it and swaps its label while running).
 //   downloadPDF        — whole deck to PDF (server drives headless /print?for=pdf)
-//   downloadPDFRange   — same, but only the slides in a user-supplied page range
+//   downloadPDFSlim    — same vector PDF (text selectable) with images
+//                        recompressed server-side, much smaller
+//   downloadPDFCompact — smallest: raster PDF, one JPEG per page, no text selection
+//   downloadPDFRange   — full-fidelity PDF of only a user-supplied page range
 //   downloadHTML       — self-contained, offline HTML bundle (.zip)
 //   downloadPNG        — one PNG image per slide, zipped (server screenshots each)
 //   downloadPNGCurrent — just the current slide as a PNG (single-slide zip)
 const downloadPDF = () => downloadExport('/api/export/pdf', 'btn-export', 'PDF', 'slides.pdf');
+const downloadPDFSlim = () => downloadExport('/api/export/pdf?slim=1', 'btn-export', 'PDF', 'slides-slim.pdf');
+const downloadPDFCompact = () => downloadExport('/api/export/pdf?compact=1', 'btn-export', 'PDF', 'slides-compact.pdf');
 const downloadHTML = () => downloadExport('/api/export/html', 'btn-export', 'HTML', 'slides.zip');
 const downloadPNG = () => downloadExport('/api/export/png', 'btn-export', 'PNG', 'slides-png.zip');
 const downloadPDFRange = async () => {
@@ -11415,6 +11420,8 @@ window.addEventListener('DOMContentLoaded', () => {
       exportMenu.classList.remove('open');
       switch (b.dataset.export) {
         case 'pdf':         downloadPDF(); break;
+        case 'pdf-slim':    downloadPDFSlim(); break;
+        case 'pdf-compact': downloadPDFCompact(); break;
         case 'pdf-range':   downloadPDFRange(); break;
         case 'png-current': downloadPNGCurrent(); break;
         case 'png':         downloadPNG(); break;

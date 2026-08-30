@@ -58,6 +58,22 @@ func (b *browser) closePage(targetID string) {
 	_, _ = b.cdp.call(ctx, "", "Target.closeTarget", map[string]any{"targetId": targetID})
 }
 
+// setExtraHeaders attaches headers to every request the target makes
+// (navigation and subresources). No-op for an empty map. Must run before
+// navigation so the first document request already carries them.
+func (b *browser) setExtraHeaders(ctx context.Context, sessionID string, headers map[string]string) error {
+	if len(headers) == 0 {
+		return nil
+	}
+	if _, err := b.cdp.call(ctx, sessionID, "Network.enable", nil); err != nil {
+		return err
+	}
+	_, err := b.cdp.call(ctx, sessionID, "Network.setExtraHTTPHeaders", map[string]any{
+		"headers": headers,
+	})
+	return err
+}
+
 // navigateAndWait enables the Page domain, navigates to url, and blocks until
 // window.__printReady === true (or ctx expires). For screenshots, viewport is
 // pinned via Emulation.setDeviceMetricsOverride so the PNG is exactly w×h.
@@ -123,26 +139,49 @@ func (b *browser) waitPrintReady(ctx context.Context, sessionID string) error {
 	}
 }
 
-// screenshot captures the current page as a PNG at the pinned viewport size.
-func (b *browser) screenshot(ctx context.Context, sessionID string) ([]byte, error) {
-	res, err := b.cdp.call(ctx, sessionID, "Page.captureScreenshot", map[string]any{"format": "png"})
+// screenshot captures the current page at the pinned viewport size. format is
+// "png" (default) or "jpeg"; quality applies to JPEG only (1–100, 0 → Chrome's
+// default).
+func (b *browser) screenshot(ctx context.Context, sessionID, format string, quality int) ([]byte, error) {
+	params := map[string]any{"format": "png"}
+	magic, kind := "\x89PNG\r\n\x1a\n", "PNG"
+	if format == "jpeg" {
+		params["format"] = "jpeg"
+		if quality > 0 {
+			params["quality"] = quality
+		}
+		magic, kind = "\xff\xd8\xff", "JPEG"
+	}
+	res, err := b.cdp.call(ctx, sessionID, "Page.captureScreenshot", params)
 	if err != nil {
 		return nil, err
 	}
-	return decodeCDPData(res, "\x89PNG\r\n\x1a\n", "PNG")
+	return decodeCDPData(res, magic, kind)
 }
 
 // printPDF captures the current page as a PDF, honoring the page's own
 // @page { size } CSS (preferCSSPageSize) so the output keeps the deck's ratio.
-func (b *browser) printPDF(ctx context.Context, sessionID string) ([]byte, error) {
-	res, err := b.cdp.call(ctx, sessionID, "Page.printToPDF", map[string]any{
-		"printBackground":   true,
-		"preferCSSPageSize": true,
-	})
+// disableTagged omits the accessibility structure tree (smaller file).
+func (b *browser) printPDF(ctx context.Context, sessionID string, disableTagged bool) ([]byte, error) {
+	res, err := b.cdp.call(ctx, sessionID, "Page.printToPDF", printPDFParams(disableTagged))
 	if err != nil {
 		return nil, err
 	}
 	return decodeCDPData(res, "%PDF-", "PDF")
+}
+
+// printPDFParams builds the Page.printToPDF arguments. Split out so tests can
+// assert the tagged-PDF switch: when disableTagged is false the key is absent
+// entirely, leaving Chrome's embedder default (accessible PDFs) in charge.
+func printPDFParams(disableTagged bool) map[string]any {
+	params := map[string]any{
+		"printBackground":   true,
+		"preferCSSPageSize": true,
+	}
+	if disableTagged {
+		params["generateTaggedPDF"] = false
+	}
+	return params
 }
 
 // decodeCDPData pulls the base64 "data" field out of a capture result, decodes

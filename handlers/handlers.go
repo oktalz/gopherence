@@ -1373,6 +1373,24 @@ func (d *deps) serveAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// Slim PDF export: the headless browser tags every request with
+	// slimImagesHeader (see exportPDF), and loopback peers get a downscaled,
+	// recompressed rendition of raster images. Any miss — non-image, decode
+	// trouble, savings too small — falls through to the normal byte-for-byte
+	// path below.
+	if v := r.Header.Get(slimImagesHeader); v != "" && remoteIsLoopback(r) {
+		if maxPx, quality, ok := parseSlimHeader(v); ok {
+			if orig, err := fs.ReadFile(d.st.AssetsRoot().FS(), rel); err == nil {
+				if data, ct, ok := slimAsset(orig, maxPx, quality); ok {
+					w.Header().Set("Content-Type", ct)
+					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+					w.Header().Set("Cache-Control", "no-store")
+					_, _ = w.Write(data)
+					return
+				}
+			}
+		}
+	}
 	// assetsRoot.FS() enforces the boundary: kernel rejects "..", absolute
 	// paths, and symlinks escaping the root.
 	http.ServeFileFS(w, r, d.st.AssetsRoot().FS(), rel)

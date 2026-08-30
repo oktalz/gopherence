@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -147,7 +148,26 @@ func (d *deps) printGate(h http.HandlerFunc) http.HandlerFunc {
 // Editor-gated (it can trigger server-side terminal/dynamic-code rendering and
 // exposes full deck content). The page is sized to the deck's aspect ratio, so
 // the PDF keeps whatever ratio the deck was authored in — never paper-fitted.
+//
+// Two size-reduction variants share this endpoint. Chrome's Page.printToPDF
+// embeds every raster asset losslessly at intrinsic resolution (it never
+// downsamples or re-compresses), so image-heavy decks blow up; each variant
+// attacks that differently:
+//
+//   - ?slim=1 keeps the vector pipeline (text stays selectable) but has the
+//     headless browser tag every request with slimImagesHeader, so serveAsset
+//     feeds it downscaled/recompressed images instead of the originals, and
+//     skips the tagged-PDF structure tree. ?quality= (1–100, default 82) and
+//     ?maxpx= (longest image side, default = the deck canvas's longest side)
+//     tune the trade-off.
+//   - ?compact=1 switches to the raster pipeline (exportPDFCompact): one JPEG
+//     per page, smallest output, no selectable text.
 func (d *deps) exportPDF(w http.ResponseWriter, r *http.Request) {
+	if v := r.URL.Query().Get("compact"); v == "1" || v == "true" {
+		d.exportPDFCompact(w, r)
+		return
+	}
+	slim := r.URL.Query().Get("slim") == "1" || r.URL.Query().Get("slim") == "true"
 	deck, err := d.st.ReadDeck()
 	if err != nil {
 		httpErr(w, err)
@@ -182,7 +202,29 @@ func (d *deps) exportPDF(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 
-	data, err := pdf.Generate(ctx, pdf.Options{URL: pageURL})
+	opts := pdf.Options{URL: pageURL}
+	filename := pdfFilename(deck.Title)
+	if slim {
+		// Longest canvas side is the natural resolution ceiling: a full-bleed
+		// image at exactly canvas size matches what the viewer shows, and the
+		// PDF page maps the canvas 1:1.
+		maxPx := max(deck.Canvas.Width, deck.Canvas.Height)
+		if n, err := strconv.Atoi(r.URL.Query().Get("maxpx")); err == nil {
+			maxPx = n
+		}
+		maxPx = min(max(maxPx, 320), 8192)
+		quality := defaultSlimQuality
+		if q, err := strconv.Atoi(r.URL.Query().Get("quality")); err == nil {
+			quality = min(max(q, 1), 100)
+		}
+		opts.ExtraHeaders = map[string]string{
+			slimImagesHeader: fmt.Sprintf("maxpx=%d,q=%d", maxPx, quality),
+		}
+		opts.DisableTaggedPDF = true
+		filename = deckSlug(deck.Title) + "-slim.pdf"
+	}
+
+	data, err := pdf.Generate(ctx, opts)
 	if err != nil {
 		if errors.Is(err, pdf.ErrChromeNotFound) {
 			log.Printf("export pdf: %v", err)
@@ -197,11 +239,134 @@ func (d *deps) exportPDF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filename := pdfFilename(deck.Title)
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+	_, _ = w.Write(data)
+}
+
+// compactJPEGQuality is the default JPEG quality for ?compact=1 exports. 80 is
+// visually clean for slide content while staying a fraction of lossless size.
+const compactJPEGQuality = 80
+
+// exportPDFCompact renders each visible slide to a JPEG screenshot (same
+// /print?for=png path and single-browser batch the PNG exporter uses) and
+// assembles them into a raster PDF (pdf.RasterPDF). Output size is bounded and
+// predictable — one JPEG per page at the capture resolution — at the cost of
+// selectable text. Honours ?range=; ?quality= (1–100, default 80) tunes JPEG
+// quality and ?scale= (0.25–2, default 1) multiplies the capture resolution
+// relative to the canvas.
+func (d *deps) exportPDFCompact(w http.ResponseWriter, r *http.Request) {
+	deck, err := d.st.ReadDeck()
+	if err != nil {
+		httpErr(w, err)
+		return
+	}
+
+	// Visible slides in deck order — mirrors /print's own filtering so the
+	// 1-based range maps to the same slides the print page numbers.
+	visible := 0
+	for _, id := range deck.Slides {
+		sl, err := d.st.ReadSlide(id)
+		if err != nil {
+			log.Printf("export pdf compact: skip slide %s: %v", id, err)
+			continue
+		}
+		if sl.Hidden {
+			continue
+		}
+		visible++
+	}
+	if visible == 0 {
+		http.Error(w, "no visible slides to export", http.StatusBadRequest)
+		return
+	}
+
+	sel := parseSlideRange(r.URL.Query().Get("range"), visible)
+	if len(sel) == 0 {
+		sel = make([]int, visible)
+		for i := range sel {
+			sel[i] = i + 1
+		}
+	}
+
+	quality := compactJPEGQuality
+	if q, err := strconv.Atoi(r.URL.Query().Get("quality")); err == nil {
+		quality = min(max(q, 1), 100)
+	}
+	scale := 1.0
+	if s, err := strconv.ParseFloat(r.URL.Query().Get("scale"), 64); err == nil {
+		scale = math.Min(math.Max(s, 0.25), 2)
+	}
+
+	// Bound concurrent renders — shares the PDF/PNG semaphore so exports don't
+	// pile browsers on top of each other.
+	select {
+	case d.pdfSem <- struct{}{}:
+		defer func() { <-d.pdfSem }()
+	default:
+		http.Error(w, "an export is already running; try again in a moment", http.StatusServiceUnavailable)
+		return
+	}
+
+	tok := d.issueExportToken()
+	base := d.localAddr
+	if base == "" {
+		base = "127.0.0.1"
+		if _, port, err := net.SplitHostPort(r.Host); err == nil && port != "" {
+			base = "127.0.0.1:" + port
+		}
+	}
+
+	capW := int(math.Round(float64(deck.Canvas.Width) * scale))
+	capH := int(math.Round(float64(deck.Canvas.Height) * scale))
+
+	// One browser drives all slides as concurrent page targets; budget scales
+	// with queue depth, not raw slide count (same shape as exportPNG).
+	waves := (len(sel) + pngExportConcurrency - 1) / pngExportConcurrency
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(30+15*waves)*time.Second)
+	defer cancel()
+
+	jobs := make([]pdf.ScreenshotJob, len(sel))
+	for i, n := range sel {
+		jobs[i] = pdf.ScreenshotJob{
+			URL:     fmt.Sprintf("http://%s/print?for=png&range=%d&export_token=%s", base, n, tok),
+			Width:   capW,
+			Height:  capH,
+			Format:  "jpeg",
+			Quality: quality,
+		}
+	}
+
+	shots, err := pdf.CaptureBatch(ctx, "", jobs, pngExportConcurrency)
+	if err != nil {
+		if errors.Is(err, pdf.ErrChromeNotFound) {
+			log.Printf("export pdf compact: %v", err)
+			http.Error(w,
+				"PDF export needs Chrome or Chromium installed on the server "+
+					"(set SLIDES_CHROME to its path). Meanwhile, open /print and use the browser's Print → Save as PDF.",
+				http.StatusServiceUnavailable)
+			return
+		}
+		log.Printf("export pdf compact: %v", err)
+		http.Error(w, "PDF export failed; see server logs", http.StatusInternalServerError)
+		return
+	}
+
+	wIn, hIn := pdfPageInches(deck.Canvas.Width, deck.Canvas.Height)
+	data, err := pdf.RasterPDF(shots, wIn*72, hIn*72, deck.Title)
+	if err != nil {
+		log.Printf("export pdf compact: assemble: %v", err)
+		http.Error(w, "PDF export failed; see server logs", http.StatusInternalServerError)
+		return
+	}
+
+	filename := deckSlug(deck.Title) + "-compact.pdf"
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	_, _ = w.Write(data)
 }
 

@@ -89,7 +89,9 @@
     <div class="export-menu" id="export-menu">
       <button id="btn-export" title="Export the deck">Export ▾</button>
       <div class="export-menu-list">
-        <button data-export="pdf" title="Download a PDF of the whole deck">PDF — whole deck</button>
+        <button data-export="pdf" title="Download a full-fidelity PDF of the whole deck">PDF — whole deck</button>
+        <button data-export="pdf-slim" title="Download a smaller PDF with images recompressed; text stays selectable">PDF — compressed (selectable text)</button>
+        <button data-export="pdf-compact" title="Download the smallest PDF — each page is one JPEG image; text not selectable">PDF — smallest (raster)</button>
         <button data-export="pdf-range" title="Download a PDF of selected slides">PDF — page range…</button>
         <button data-export="png-current" title="Download a PNG of the current slide">PNG — current slide</button>
         <button data-export="png" title="Download one PNG image per slide (.zip)">PNG — all slides (.zip)</button>
