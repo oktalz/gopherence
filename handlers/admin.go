@@ -128,6 +128,14 @@ func sanitizeAuthFields(in []model.ViewerAuthField) []model.ViewerAuthField {
 	return out
 }
 
+// minPasscodeLen is the floor for every human-set passcode/password (admin
+// rotation, admin users, viewer shared passcode, viewer users). The login
+// rate limiter can be weakened by forwarding-header spoofing on exposed
+// deployments, so entropy — not throttling — has to carry the brute-force
+// defense. The bootstrap-generated passcode (32 hex chars) clears this
+// easily; only human-chosen replacements are affected.
+const minPasscodeLen = 10
+
 // changeAdminPasscode rotates the admin (editor) passcode. Body shape:
 // {oldPasscode: "...", newPasscode: "..."}. The caller must already be
 // authenticated, AND must prove possession of the current passcode — that
@@ -145,8 +153,8 @@ func (d *deps) changeAdminPasscode(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
-	if len(req.NewPasscode) < 6 {
-		http.Error(w, "new passcode too short (min 6 chars)", http.StatusBadRequest)
+	if len(req.NewPasscode) < minPasscodeLen {
+		http.Error(w, "new passcode too short (min 10 chars)", http.StatusBadRequest)
 		return
 	}
 	p, set, err := d.st.ReadPasscode()
@@ -187,8 +195,8 @@ func (d *deps) putViewerPasscode(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
 	}
-	if len(req.Passcode) < 6 {
-		http.Error(w, "passcode too short (min 6 chars)", http.StatusBadRequest)
+	if len(req.Passcode) < minPasscodeLen {
+		http.Error(w, "passcode too short (min 10 chars)", http.StatusBadRequest)
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Passcode), 12)
@@ -234,8 +242,8 @@ func (d *deps) addViewerUser(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "username required", http.StatusBadRequest)
 		return
 	}
-	if len(req.Passcode) < 6 {
-		http.Error(w, "passcode too short (min 6 chars)", http.StatusBadRequest)
+	if len(req.Passcode) < minPasscodeLen {
+		http.Error(w, "passcode too short (min 10 chars)", http.StatusBadRequest)
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Passcode), 12)
@@ -388,8 +396,8 @@ func (d *deps) addAdminUser(w http.ResponseWriter, r *http.Request) {
 	}
 	var hash string
 	if req.Passcode != "" {
-		if len(req.Passcode) < 6 {
-			http.Error(w, "passcode too short (min 6 chars)", http.StatusBadRequest)
+		if len(req.Passcode) < minPasscodeLen {
+			http.Error(w, "passcode too short (min 10 chars)", http.StatusBadRequest)
 			return
 		}
 		h, err := bcrypt.GenerateFromPassword([]byte(req.Passcode), 12)
@@ -583,7 +591,7 @@ var adminHTML = []byte(`<!doctype html>
       </div>
       <div class="row">
         <label for="ap-new">New</label>
-        <input type="password" id="ap-new" autocomplete="new-password" placeholder="new passcode (min 6)">
+        <input type="password" id="ap-new" autocomplete="new-password" placeholder="new passcode (min 10)">
       </div>
       <div class="row">
         <label for="ap-new2">Confirm</label>
@@ -617,7 +625,7 @@ var adminHTML = []byte(`<!doctype html>
       <span id="au-editing" class="muted" style="font-size:12px;"></span>
       <span id="au-saved" class="ok"></span>
     </div>
-    <div class="mode-help" style="margin:-2px 0 10px;">New user: password required (min 6). Editing an existing user: leave password blank to keep it. Click a row to load it for editing.</div>
+    <div class="mode-help" style="margin:-2px 0 10px;">New user: password required (min 10). Editing an existing user: leave password blank to keep it. Click a row to load it for editing.</div>
     <table>
       <thead><tr><th></th><th>Name</th><th>Username</th><th></th></tr></thead>
       <tbody id="au-rows"></tbody>
@@ -643,7 +651,7 @@ var adminHTML = []byte(`<!doctype html>
     <div id="va-shared" hidden>
       <div class="row">
         <label for="va-shared-pass">Passcode</label>
-        <input type="password" id="va-shared-pass" placeholder="(at least 6 chars)" autocomplete="new-password">
+        <input type="password" id="va-shared-pass" placeholder="(at least 10 chars)" autocomplete="new-password">
         <button id="va-shared-save" class="primary">Save passcode</button>
         <span id="va-shared-saved" class="ok"></span>
       </div>
@@ -653,7 +661,7 @@ var adminHTML = []byte(`<!doctype html>
       <div class="row">
         <label for="va-user-name">Username</label>
         <input type="text" id="va-user-name" placeholder="alice@example.com">
-        <input type="password" id="va-user-pass" placeholder="password (min 6)" autocomplete="new-password">
+        <input type="password" id="va-user-pass" placeholder="password (min 10)" autocomplete="new-password">
         <button id="va-user-add" class="primary">Add / update</button>
         <span id="va-user-saved" class="ok"></span>
       </div>
@@ -1114,7 +1122,7 @@ var adminHTML = []byte(`<!doctype html>
     const newPass2 = $('ap-new2').value;
     $('ap-err').textContent = '';
     if (!oldPass) { $('ap-err').textContent = 'Enter your current passcode.'; return; }
-    if (!newPass || newPass.length < 6) { $('ap-err').textContent = 'New passcode must be at least 6 characters.'; return; }
+    if (!newPass || newPass.length < 10) { $('ap-err').textContent = 'New passcode must be at least 10 characters.'; return; }
     if (newPass !== newPass2) { $('ap-err').textContent = 'New passcode and confirmation do not match.'; return; }
     if (newPass === oldPass) { $('ap-err').textContent = 'New passcode is the same as the current one.'; return; }
     try {
@@ -1245,7 +1253,7 @@ var adminHTML = []byte(`<!doctype html>
     if (image && /^[a-z][a-z0-9+.-]*:/i.test(image) && !/^https?:/i.test(image)) {
       $('au-err').textContent = 'Image must be an http(s) URL or an assets/ path.'; return;
     }
-    if (pass && pass.length < 6) { $('au-err').textContent = 'Password too short (min 6).'; return; }
+    if (pass && pass.length < 10) { $('au-err').textContent = 'Password too short (min 10).'; return; }
     try {
       const r = await SlidesAuth.authedFetch('/api/admin/users', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1313,7 +1321,7 @@ var adminHTML = []byte(`<!doctype html>
 
   $('va-shared-save').onclick = async () => {
     const pass = $('va-shared-pass').value;
-    if (!pass || pass.length < 6) { $('va-err').textContent = 'Passcode too short.'; return; }
+    if (!pass || pass.length < 10) { $('va-err').textContent = 'Passcode too short (min 10).'; return; }
     try {
       const r = await SlidesAuth.authedFetch('/api/viewer/passcode', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1359,7 +1367,7 @@ var adminHTML = []byte(`<!doctype html>
     const username = $('va-user-name').value.trim().toLowerCase();
     const pass     = $('va-user-pass').value;
     if (!username) { $('va-err').textContent = 'Username required.'; return; }
-    if (!pass || pass.length < 6) { $('va-err').textContent = 'Passcode too short.'; return; }
+    if (!pass || pass.length < 10) { $('va-err').textContent = 'Passcode too short (min 10).'; return; }
     try {
       const r = await SlidesAuth.authedFetch('/api/viewer/users', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },

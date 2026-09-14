@@ -622,9 +622,12 @@ type MathContent struct {
 //
 //   - RenderAs: "iframe" (default), "object", or "embed". iframe is the
 //     most flexible and the only one that supports sandbox.
-//   - Sandbox: passed verbatim as the iframe sandbox attribute when
-//     RenderAs="iframe" and non-empty (e.g. "allow-scripts
-//     allow-same-origin"). Empty disables the sandbox entirely.
+//   - Sandbox: the iframe sandbox attribute when RenderAs="iframe".
+//     Empty applies the renderer's default ("allow-scripts
+//     allow-same-origin allow-forms allow-popups allow-presentation" —
+//     wide enough for YouTube/Google Docs, but blocks top-navigation and
+//     downloads). Any other value is passed verbatim; the literal "none"
+//     drops the attribute entirely (unsandboxed).
 //   - Type: MIME type hint for <object>/<embed>, e.g. "application/pdf".
 //     Ignored for iframe.
 //   - AllowFullscreen: emits the allowfullscreen attribute on iframe so

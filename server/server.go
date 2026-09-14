@@ -190,6 +190,10 @@ func Start(cfg config.Config) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
+		// No request here carries big headers (auth is a bearer token, cookies
+		// are two 32-hex gate markers), so cap header memory well below the
+		// net/http 1 MB default — per-connection cost under a connection flood.
+		MaxHeaderBytes: 64 << 10,
 	}
 
 	idle := make(chan struct{})

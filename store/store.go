@@ -30,6 +30,11 @@ const (
 	historyDir      = ".history" // sibling of slides/, holds versioned snapshots
 	deckPerm        = 0o644
 	deckDPerm       = 0o755
+	// secretPerm is for the credential sidecars (.passcode.json,
+	// .auth-tokens.json, …). They hold bcrypt hashes and — in the token
+	// file — live plaintext bearer/CSRF tokens, so unlike deck/slide JSON
+	// they must not be readable by other local users.
+	secretPerm = 0o600
 
 	// historyKeep is the number of past versions retained per entity (slide or
 	// deck). Older versions are pruned after each write. Slides are small JSON,
@@ -233,7 +238,27 @@ func Open(root string) (*Store, error) {
 	if err := s.reconcileDeck(); err != nil {
 		return nil, fmt.Errorf("reconcile deck: %w", err)
 	}
+	tightenSecretPerms(root)
 	return s, nil
+}
+
+// tightenSecretPerms chmods any pre-existing credential sidecars down to
+// owner-only. Decks written before secretPerm existed have these at 0644,
+// and only .auth-tokens.json rewrites itself often enough to self-heal —
+// .passcode.json would stay world-readable until the next rotation.
+// Missing files are fine; a failed chmod is only logged (the deck may be
+// on a filesystem without POSIX modes).
+func tightenSecretPerms(root string) {
+	for _, name := range []string{passcodeFile, adminUsersFile, viewerPassFile, viewerUsersFile, authTokensFile} {
+		p := filepath.Join(root, name)
+		fi, err := os.Stat(p)
+		if err != nil || fi.Mode().Perm() == secretPerm {
+			continue
+		}
+		if err := os.Chmod(p, secretPerm); err != nil {
+			log.Printf("warn: could not tighten permissions on %s: %v", name, err)
+		}
+	}
 }
 
 // reconcileDeck ensures the manifest's slide list is consistent with the
@@ -308,7 +333,7 @@ func (s *Store) WritePasscode(p Passcode) error {
 	m := s.lockFor("@passcode")
 	m.Lock()
 	defer m.Unlock()
-	if err := writeJSONAtomic(filepath.Join(s.root, passcodeFile), p); err != nil {
+	if err := writeJSONAtomicSecret(filepath.Join(s.root, passcodeFile), p); err != nil {
 		return err
 	}
 	// Ensure passcode file is gitignored so credentials don't get committed.
@@ -386,7 +411,7 @@ func (s *Store) WriteAdminUsers(u AdminUsers) error {
 	if u.Users == nil {
 		u.Users = []AdminUser{}
 	}
-	if err := writeJSONAtomic(filepath.Join(s.root, adminUsersFile), u); err != nil {
+	if err := writeJSONAtomicSecret(filepath.Join(s.root, adminUsersFile), u); err != nil {
 		return err
 	}
 	s.adminCacheMu.Lock()
@@ -433,7 +458,7 @@ func (s *Store) WriteViewerPasscode(p Passcode) error {
 	m := s.lockFor("@viewer-passcode")
 	m.Lock()
 	defer m.Unlock()
-	if err := writeJSONAtomic(filepath.Join(s.root, viewerPassFile), p); err != nil {
+	if err := writeJSONAtomicSecret(filepath.Join(s.root, viewerPassFile), p); err != nil {
 		return err
 	}
 	if err := s.ensureGitignore(viewerPassFile); err != nil {
@@ -479,7 +504,7 @@ func (s *Store) WriteViewerUsers(u ViewerUsers) error {
 	if u.Users == nil {
 		u.Users = []ViewerUser{}
 	}
-	if err := writeJSONAtomic(filepath.Join(s.root, viewerUsersFile), u); err != nil {
+	if err := writeJSONAtomicSecret(filepath.Join(s.root, viewerUsersFile), u); err != nil {
 		return err
 	}
 	if err := s.ensureGitignore(viewerUsersFile); err != nil {
@@ -529,7 +554,7 @@ func (s *Store) WriteAuthTokens(toks []AuthToken) error {
 	m := s.lockFor("@auth-tokens")
 	m.Lock()
 	defer m.Unlock()
-	if err := writeJSONAtomic(filepath.Join(s.root, authTokensFile), toks); err != nil {
+	if err := writeJSONAtomicSecret(filepath.Join(s.root, authTokensFile), toks); err != nil {
 		return err
 	}
 	if err := s.ensureGitignore(authTokensFile); err != nil {
@@ -1071,6 +1096,18 @@ func (s *Store) ListSlideFiles() ([]string, error) {
 }
 
 func writeJSONAtomic(path string, v any) error {
+	return writeJSONAtomicPerm(path, v, deckPerm)
+}
+
+// writeJSONAtomicSecret is writeJSONAtomic for the credential sidecars:
+// owner-only permissions so other local users can't read hashes or live
+// session tokens. The atomic rename means an existing world-readable file
+// is replaced wholesale, so a rewrite also repairs old files' modes.
+func writeJSONAtomicSecret(path string, v any) error {
+	return writeJSONAtomicPerm(path, v, secretPerm)
+}
+
+func writeJSONAtomicPerm(path string, v any, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -1088,7 +1125,7 @@ func writeJSONAtomic(path string, v any) error {
 		os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Chmod(tmpPath, deckPerm); err != nil {
+	if err := os.Chmod(tmpPath, perm); err != nil {
 		os.Remove(tmpPath)
 		return err
 	}

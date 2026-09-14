@@ -180,7 +180,7 @@
     <option value="cover">Cover (fill paper, may crop)</option>
   </select>
   <button id="apply">Apply</button>
-  <button class="primary" onclick="window.print()">Print</button>
+  <button class="primary" id="print-now">Print</button>
   <div style="font-size:11px;color:#aaa;line-height:1.4">
     In the system print dialog set <b>Margins → None</b> and
     <b>Scale → Default</b>. Most printers also have a 3–6 mm hardware
@@ -321,6 +321,9 @@ if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(documen
     u.searchParams.set('fit', fitSel.value);
     location.href = u.toString();
   };
+  // Wired here (not as an onclick= attribute): CSP script-src is hash-based
+  // with no 'unsafe-inline', so inline handler attributes don't execute.
+  document.getElementById('print-now').onclick = () => window.print();
 })();
 
 // Replay the most recent run of each terminal element. Server cache is the

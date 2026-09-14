@@ -7,6 +7,44 @@
 // updating the server-side renderer in lockstep.
 
 (function (global) {
+  // URL scheme allowlists — client mirror of render/url.go (keep in sync).
+  // Escaping stops attribute breakout but not scheme abuse: a `javascript:`
+  // href executes in this origin on click. Chars <= 0x20 are stripped before
+  // sniffing (browsers ignore tab/CR/LF anywhere in a URL), and '/', '?' or
+  // '#' before the first ':' means relative — same-origin, safe.
+  function urlScheme(raw) {
+    let s = '';
+    for (const ch of String(raw)) if (ch.charCodeAt(0) > 0x20) s += ch;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === ':') return s.slice(0, i).toLowerCase();
+      if (c === '/' || c === '?' || c === '#') return '';
+    }
+    return '';
+  }
+  function safeLinkURL(raw) {
+    switch (urlScheme(raw)) {
+      case '': case 'http': case 'https': case 'mailto': case 'tel': return raw;
+    }
+    return '#';
+  }
+  function safeImageURL(raw) {
+    const sc = urlScheme(raw);
+    if (sc === '' || sc === 'http' || sc === 'https') return raw;
+    if (sc === 'data') {
+      let s = '';
+      for (const ch of String(raw)) if (ch.charCodeAt(0) > 0x20) s += ch;
+      if (s.toLowerCase().startsWith('data:image/')) return raw;
+    }
+    return '';
+  }
+  function safeFrameURL(raw) {
+    switch (urlScheme(raw)) {
+      case '': case 'http': case 'https': return raw;
+    }
+    return '';
+  }
+
   // CSS-drawn task-list checkbox. A native <input type=checkbox disabled>
   // ignores accent-color (browsers force the disabled-gray style), so we draw
   // the box ourselves: a 1em square that inherits color via currentColor and a
@@ -196,8 +234,9 @@
 
     s = escHtml(s);
 
-    s = s.replace(/!\[(.*?)\]\((.*?)\)/g, '<img alt="$1" src="$2" />');
-    s = s.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    // Scheme-allowlist the author URL — mirrors render/markdown.go.
+    s = s.replace(/!\[(.*?)\]\((.*?)\)/g, (_, alt, url) => `<img alt="${alt}" src="${safeImageURL(url)}" />`);
+    s = s.replace(/\[(.*?)\]\((.*?)\)/g, (_, text, url) => `<a href="${safeLinkURL(url)}" target="_blank" rel="noopener noreferrer">${text}</a>`);
     s = s.replace(/<(https?:\/\/.*?)>/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
 
     s = s.replace(/\*\*\*(.*?)\*\*\*/g, '<strong><em>$1</em></strong>');
@@ -227,7 +266,13 @@
   }
 
   global.Slides = global.Slides || {};
-  global.Slides.md = { render: inlineMd, renderInline: renderInlineJS };
+  global.Slides.md = {
+    render: inlineMd,
+    renderInline: renderInlineJS,
+    safeLinkURL,
+    safeImageURL,
+    safeFrameURL,
+  };
   // Back-compat: editor.js still references inlineMd / renderInlineJS as
   // free functions in many places.
   global.inlineMd = inlineMd;

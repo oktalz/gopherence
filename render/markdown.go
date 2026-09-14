@@ -374,12 +374,23 @@ func renderInlineMarkdown(s string) string {
 	s = html.EscapeString(s)
 
 	if strings.Contains(s, "[") {
-		s = reImg.ReplaceAllString(s, `<img alt="$1" src="$2" />`)
+		// The URL group is author-controlled, so its scheme is allowlisted
+		// (safeImageURL / safeLinkURL) — a `javascript:` link would otherwise
+		// execute in the viewer's origin on click. html.EscapeString above
+		// leaves ':' alone, so scheme sniffing on the escaped text is sound.
+		s = reImg.ReplaceAllStringFunc(s, func(m string) string {
+			p := reImg.FindStringSubmatch(m)
+			return `<img alt="` + p[1] + `" src="` + safeImageURL(p[2]) + `" />`
+		})
 
 		// rel="noopener noreferrer" prevents tabnabbing and strips Referer.
-		s = reLink.ReplaceAllString(s, `<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>`)
+		s = reLink.ReplaceAllStringFunc(s, func(m string) string {
+			p := reLink.FindStringSubmatch(m)
+			return `<a href="` + safeLinkURL(p[2]) + `" target="_blank" rel="noopener noreferrer">` + p[1] + `</a>`
+		})
 	}
 	if strings.Contains(s, "&lt;http") {
+		// reAutoLink only matches http(s):// by construction — no scheme check needed.
 		s = reAutoLink.ReplaceAllString(s, `<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>`)
 	}
 

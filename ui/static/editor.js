@@ -3449,16 +3449,20 @@ function fillIframe(node, el) {
   }
   const tag = (c.renderAs === 'object' || c.renderAs === 'embed') ? c.renderAs : 'iframe';
   const f = document.createElement(tag);
+  // Scheme allowlist + default sandbox mirror render/render.go renderIframe.
+  const safeUrl = Slides.md.safeFrameURL(url);
   if (tag === 'iframe') {
-    f.setAttribute('src', url);
-    if (c.sandbox) f.setAttribute('sandbox', c.sandbox);
+    f.setAttribute('src', safeUrl);
+    const sb = (c.sandbox || '').trim()
+      || 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation';
+    if (sb.toLowerCase() !== 'none') f.setAttribute('sandbox', sb);
     if (c.allowFullscreen) f.setAttribute('allowfullscreen', '');
     if (c.referrerPolicy) f.setAttribute('referrerpolicy', c.referrerPolicy);
   } else if (tag === 'object') {
-    f.setAttribute('data', url);
+    f.setAttribute('data', safeUrl);
     if (c.type) f.setAttribute('type', c.type);
   } else { // embed
-    f.setAttribute('src', url);
+    f.setAttribute('src', safeUrl);
     if (c.type) f.setAttribute('type', c.type);
   }
   f.style.width = '100%';
@@ -3755,7 +3759,8 @@ function fillURL(node, el) {
   inner.style.wordWrap = 'break-word';
   inner.style.whiteSpace = 'pre-wrap';
   inner.style.textDecoration = 'underline';
-  inner.href = c.url || '#';
+  // Scheme allowlist mirrors render/render.go renderURL (javascript: etc. → '#').
+  inner.href = Slides.md.safeLinkURL(c.url || '#');
   inner.target = '_blank';
   inner.onclick = e => {
     // Only open the link if we hold Ctrl/Cmd to avoid accidental navigation while editing
@@ -7118,8 +7123,8 @@ function contentEditorHTML(el) {
           <input type="text" id="c-iframetype" value="${escAttr(c.type || '')}" placeholder="application/pdf">
         </div>
       </div>
-      <label style="margin-top:6px">Sandbox (iframe only, blank = no sandbox)</label>
-      <input type="text" id="c-sandbox" value="${escAttr(c.sandbox || '')}" placeholder="allow-scripts allow-same-origin">
+      <label style="margin-top:6px">Sandbox (iframe only, blank = default, "none" = unsandboxed)</label>
+      <input type="text" id="c-sandbox" value="${escAttr(c.sandbox || '')}" placeholder="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation">
       <div class="grid-2" style="margin-top:6px">
         <div>
           <label><input type="checkbox" id="c-allowfs" ${c.allowFullscreen ? 'checked' : ''}> Allow fullscreen</label>

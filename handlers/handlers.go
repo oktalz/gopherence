@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -134,6 +137,15 @@ type deps struct {
 	// the tmpDirs cleanup list.
 	tmpRoot           string
 	tmpRootPersistent bool
+
+	// tmpRoots caches open os.Root handles for the dirs readTerminalFile /
+	// readContextFile hit on every render and poll tick. See tmproots.go.
+	tmpRoots tmpRootCache
+
+	// SSE stream accounting for acquireSSESlot (see sselimit.go).
+	sseMu    sync.Mutex
+	sseTotal int
+	ssePerIP map[string]int
 
 	// pageGateOK tracks the set of valid `slides_page_ok` cookie values.
 	// See pageGate / issuePageGate. In-memory only — a server restart wipes
@@ -263,13 +275,18 @@ type DeckEvent struct {
 // without each one having to remember.
 //
 // CSP design notes:
-//   - 'unsafe-inline' is required for script-src and style-src because the
-//     editor/viewer/print pages contain inline <script> blocks (mermaid init,
-//     bootstrap glue) and the slide renderer emits inline `style=`
-//     attributes for every absolutely-positioned element. Tightening this
-//     to nonces is a future-work item — for now CSP still blocks the much
-//     larger problem (cross-origin script injection, mixed-content fetch,
-//     clickjacking via iframe).
+//   - script-src carries no 'unsafe-inline': every inline <script> block is
+//     a compile-time constant (the embedded HTML shells, adminHTML,
+//     printReadyScript), so their SHA-256 hashes are computed once at init
+//     and allowlisted individually (see buildCSPPolicy). Editing an inline
+//     script anywhere updates its hash automatically on the next build.
+//     Besides blocking injected inline <script>, this also makes the
+//     browser refuse `javascript:` URL navigation and inline on*=
+//     handler attributes — defense in depth behind the URL scheme
+//     allowlist in render/url.go.
+//   - style-src keeps 'unsafe-inline': the slide renderer emits an inline
+//     `style=` attribute for every absolutely-positioned element, and
+//     mermaid/KaTeX inject <style> nodes at runtime.
 //   - img-src/media-src allow https: so Gravatar avatars and remote video/
 //     audio assets keep working. data: and blob: cover canvas/image exports.
 //   - frame-ancestors 'self' replaces X-Frame-Options for clickjacking
@@ -281,18 +298,67 @@ type DeckEvent struct {
 //     accepts URLs, not data URIs.
 //   - object-src 'self' https: tracks frame-src so the iframe element's
 //     "render as object/embed" mode can load the same external URLs.
-const cspPolicy = "default-src 'self'; " +
-	"script-src 'self' 'unsafe-inline'; " +
-	"style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data: blob: https:; " +
-	"font-src 'self' data:; " +
-	"media-src 'self' https:; " +
-	"connect-src 'self'; " +
-	"frame-src 'self' https:; " +
-	"object-src 'self' https:; " +
-	"base-uri 'self'; " +
-	"form-action 'self'; " +
-	"frame-ancestors 'self'"
+var cspPolicy = buildCSPPolicy()
+
+// buildCSPPolicy assembles the CSP string, allowlisting each inline
+// <script> block by hash. The served page bytes are immutable for the life
+// of the process (embedded shells; adminHTML and printReadyScript are
+// consts), so this runs exactly once.
+func buildCSPPolicy() string {
+	var scriptSrc strings.Builder
+	scriptSrc.WriteString("script-src 'self'")
+	for _, h := range inlineScriptHashes(
+		ui.ViewerHTML(), // served form: bundle markers collapsed (inline block unchanged)
+		ui.Editor,
+		ui.Presenter,
+		ui.Print,
+		ui.Login,
+		adminHTML,
+		[]byte(printReadyScript),
+	) {
+		scriptSrc.WriteString(" '")
+		scriptSrc.WriteString(h)
+		scriptSrc.WriteString("'")
+	}
+	return "default-src 'self'; " +
+		scriptSrc.String() + "; " +
+		"style-src 'self' 'unsafe-inline'; " +
+		"img-src 'self' data: blob: https:; " +
+		"font-src 'self' data:; " +
+		"media-src 'self' https:; " +
+		"connect-src 'self'; " +
+		"frame-src 'self' https:; " +
+		"object-src 'self' https:; " +
+		"base-uri 'self'; " +
+		"form-action 'self'; " +
+		"frame-ancestors 'self'"
+}
+
+// inlineScriptRe matches attribute-less inline <script> blocks — exactly the
+// form every first-party page uses for inline code. <script src=...> tags
+// don't match (they have attributes) and need no hash ('self' covers them).
+var inlineScriptRe = regexp.MustCompile(`(?s)<script>(.*?)</script>`)
+
+// inlineScriptHashes extracts every inline script body from the given pages
+// and returns the deduplicated CSP source expressions ("sha256-<base64>").
+// The hash is computed over the exact bytes between the tags, which is what
+// browsers hash when enforcing the policy.
+func inlineScriptHashes(pages ...[]byte) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, page := range pages {
+		for _, m := range inlineScriptRe.FindAllSubmatch(page, -1) {
+			sum := sha256.Sum256(m[1])
+			h := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+			if _, dup := seen[h]; !dup {
+				seen[h] = struct{}{}
+				out = append(out, h)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 func SecurityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -320,6 +386,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		deckSubs:       map[chan []byte]struct{}{},
 		verifyRL:       newRateLimiter(),
 		pageGateOK:     map[string]struct{}{},
+		ssePerIP:       map[string]int{},
 		viewerGateOK:   map[string]struct{}{},
 		tmpCurrent:     map[string]string{},
 		exportTokens:   map[string]time.Time{},
@@ -466,6 +533,7 @@ func (d *deps) Shutdown() {
 	if d.verifyRL != nil {
 		d.verifyRL.shutdown()
 	}
+	d.tmpRoots.closeAll()
 	d.tmpMu.Lock()
 	for _, p := range d.tmpDirs {
 		_ = os.RemoveAll(p)
@@ -659,7 +727,7 @@ const pageGateCookie = "slides_page_ok"
 // in-memory set, and writes it to the response as an HttpOnly cookie. The
 // caller (passcodeSet / passcodeVerify) invokes this on every successful
 // login so a returning user gets a refreshed cookie.
-func (d *deps) issuePageGate(w http.ResponseWriter) {
+func (d *deps) issuePageGate(w http.ResponseWriter, r *http.Request) {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	val := hex.EncodeToString(b[:])
@@ -672,8 +740,33 @@ func (d *deps) issuePageGate(w http.ResponseWriter) {
 		Path:     "/",
 		Expires:  time.Now().Add(30 * 24 * time.Hour),
 		HttpOnly: true,
+		Secure:   requestIsHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
 	})
+}
+
+// requestIsHTTPS reports whether the client's leg of the connection is TLS —
+// either directly (r.TLS) or via a TLS-terminating proxy/tunnel announcing
+// itself with X-Forwarded-Proto or RFC 7239 Forwarded. Used to set the
+// Secure flag on the gate cookies: a cookie minted over HTTPS then never
+// leaves HTTPS, so it can't be replayed off a cleartext hop. We can't set
+// Secure unconditionally — the default loopback deployment is plain HTTP
+// and the cookie would be dropped, locking everyone out of /editor.
+func requestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		return strings.EqualFold(strings.TrimSpace(strings.SplitN(proto, ",", 2)[0]), "https")
+	}
+	// RFC 7239: Forwarded: for=...;proto=https;by=...
+	for _, part := range strings.Split(r.Header.Get("Forwarded"), ";") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok &&
+			strings.EqualFold(k, "proto") && strings.EqualFold(strings.Trim(v, `"`), "https") {
+			return true
+		}
+	}
+	return false
 }
 
 // csrfRequiredFor reports whether a request method needs the X-CSRF-Token
@@ -816,9 +909,9 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	log.Printf("auth: editor login accepted for user=%q", username)
 	tok, csrf := d.issueToken(username)
 	// Page-gate marker so /editor loads without an API call. Not a session.
-	d.issuePageGate(w)
+	d.issuePageGate(w, r)
 	// Editor is trusted to view; skip a second login for /view, /print, /.
-	d.issueViewerPageGate(w)
+	d.issueViewerPageGate(w, r)
 	// Evict leftover legacy cookies from cookie-based sessions.
 	setAuthCookies(w, tok, csrf)
 	writeJSON(w, map[string]string{"token": tok, "csrf": csrf, "username": username, "role": roleEditor})
@@ -2765,12 +2858,9 @@ func (d *deps) readTerminalFile(slideID, terminalElID, path string) ([]byte, err
 		strings.HasPrefix(clean, "../") || filepath.IsAbs(clean) {
 		return nil, fs.ErrInvalid
 	}
-	root, err := os.OpenRoot(tmpPath)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	return root.ReadFile(clean)
+	// Cached os.Root: same kernel-enforced confinement as a per-request
+	// OpenRoot, without a fresh openat/close on every render/poll tick.
+	return d.tmpRoots.readFile(tmpPath, clean)
 }
 
 // readTerminalRun is the render-side bridge into the in-memory runs cache.
@@ -2813,12 +2903,7 @@ func (d *deps) readContextFile(context, path string) ([]byte, error) {
 		strings.HasPrefix(clean, "../") || filepath.IsAbs(clean) {
 		return nil, fs.ErrInvalid
 	}
-	r2, err := os.OpenRoot(ctxPath)
-	if err != nil {
-		return nil, err
-	}
-	defer r2.Close()
-	return r2.ReadFile(clean)
+	return d.tmpRoots.readFile(ctxPath, clean)
 }
 
 // getContextFile is the HTTP face of readContextFile. Viewer-gated so any
@@ -3142,6 +3227,11 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	release, sseOK := d.acquireSSESlot(w, r)
+	if !sseOK {
+		return
+	}
+	defer release()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -3251,6 +3341,11 @@ func (d *deps) slideEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	release, sseOK := d.acquireSSESlot(w, r)
+	if !sseOK {
+		return
+	}
+	defer release()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -3325,6 +3420,11 @@ func (d *deps) deckEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	release, sseOK := d.acquireSSESlot(w, r)
+	if !sseOK {
+		return
+	}
+	defer release()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")

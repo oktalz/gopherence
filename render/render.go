@@ -1394,6 +1394,11 @@ func renderChart(b io.Writer, el model.Element) {
 	_, _ = io.WriteString(b, `"><div class="el-chart-render" style="width:100%;height:100%;display:block;overflow:hidden;pointer-events:none;"></div></div>`)
 }
 
+// defaultIframeSandbox is applied when the author leaves the iframe
+// element's Sandbox field empty. Mirrored in editor.js fillIframe — keep
+// the two strings identical.
+const defaultIframeSandbox = "allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"
+
 // renderIframe writes the new external-URL frame. The three RenderAs
 // variants (iframe / object / embed) only differ in tag and which
 // attributes apply, so we pick the right shape here. Empty URL emits a
@@ -1414,7 +1419,7 @@ func renderIframe(b io.Writer, el model.Element, c model.IframeContent) {
 	case "object":
 		// <object> shows inner fallback on load failure.
 		_, _ = io.WriteString(b, `<object data="`)
-		writeEsc(b, c.URL)
+		writeEsc(b, safeFrameURL(c.URL))
 		_, _ = io.WriteString(b, `"`)
 		if t := strings.TrimSpace(c.Type); t != "" {
 			_, _ = io.WriteString(b, ` type="`)
@@ -1424,11 +1429,11 @@ func renderIframe(b io.Writer, el model.Element, c model.IframeContent) {
 		_, _ = io.WriteString(b, ` style="`)
 		_, _ = io.WriteString(b, innerStyle)
 		_, _ = io.WriteString(b, `"><div style="padding:12px;color:#aaa;">Could not display <a href="`)
-		writeEsc(b, c.URL)
+		writeEsc(b, safeLinkURL(c.URL))
 		_, _ = io.WriteString(b, `" style="color:#7ab;">this content</a></div></object>`)
 	case "embed":
 		_, _ = io.WriteString(b, `<embed src="`)
-		writeEsc(b, c.URL)
+		writeEsc(b, safeFrameURL(c.URL))
 		_, _ = io.WriteString(b, `"`)
 		if t := strings.TrimSpace(c.Type); t != "" {
 			_, _ = io.WriteString(b, ` type="`)
@@ -1439,12 +1444,20 @@ func renderIframe(b io.Writer, el model.Element, c model.IframeContent) {
 		_, _ = io.WriteString(b, innerStyle)
 		_, _ = io.WriteString(b, `">`)
 	default:
-		// iframe: sandbox not emitted by default so common embeds (YouTube,
-		// Google Docs) just work.
+		// iframe: a restrictive-but-compatible sandbox is emitted by default —
+		// wide enough that common embeds (YouTube, Google Docs) just work,
+		// while blocking top-navigation, downloads, and modal abuse from an
+		// author-supplied page (which also renders inside the sandboxless
+		// headless export browser). Authors can widen or tighten it with the
+		// element's Sandbox field, or set "none" to drop the attribute.
 		_, _ = io.WriteString(b, `<iframe src="`)
-		writeEsc(b, c.URL)
+		writeEsc(b, safeFrameURL(c.URL))
 		_, _ = io.WriteString(b, `"`)
-		if sb := strings.TrimSpace(c.Sandbox); sb != "" {
+		sb := strings.TrimSpace(c.Sandbox)
+		if sb == "" {
+			sb = defaultIframeSandbox
+		}
+		if !strings.EqualFold(sb, "none") {
 			_, _ = io.WriteString(b, ` sandbox="`)
 			writeEsc(b, sb)
 			_, _ = io.WriteString(b, `"`)
@@ -1579,7 +1592,7 @@ func renderURL(b io.Writer, d model.Deck, el model.Element, c model.URLContent) 
 	_, _ = io.WriteString(b, `justify-content:`)
 	_, _ = io.WriteString(b, vJustify(el.Align.V))
 	_, _ = io.WriteString(b, `;"><a href="`)
-	writeEsc(b, c.URL)
+	writeEsc(b, safeLinkURL(c.URL))
 	_, _ = io.WriteString(b, `" target="_blank" rel="noopener noreferrer" class="el-text-inner" style="font-size:`)
 	writeEsc(b, model.ThemeFontSize(d, c.FontSize))
 	_, _ = io.WriteString(b, `;`)

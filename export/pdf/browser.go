@@ -33,9 +33,8 @@ type browser struct {
 // chromeFlags are the headless safety/determinism flags shared with the old CLI
 // path. No URL, no --screenshot/--print-to-pdf: we drive everything over CDP.
 func chromeFlags(work string) []string {
-	return []string{
+	flags := []string{
 		"--headless=new",
-		"--no-sandbox", // required as root / in containers; we render trusted local content
 		"--disable-gpu",
 		"--disable-dev-shm-usage",
 		"--hide-scrollbars",
@@ -45,6 +44,36 @@ func chromeFlags(work string) []string {
 		"--user-data-dir=" + work,
 		"--remote-debugging-port=0", // ephemeral; we read the chosen port from stderr
 	}
+	if chromeNeedsNoSandbox() {
+		flags = append(flags, "--no-sandbox")
+	}
+	return flags
+}
+
+// chromeNeedsNoSandbox decides whether to launch Chrome with --no-sandbox.
+// The rendered content is our own /print page, but author-embedded iframes
+// can pull arbitrary https resources into it, so keep Chrome's sandbox
+// whenever the host can support it. It can't when running as root (Chrome
+// refuses) or inside a typical container without user namespaces — the two
+// cases the flag existed for. SLIDES_CHROME_NO_SANDBOX=1/0 overrides the
+// autodetection either way for unusual hosts.
+func chromeNeedsNoSandbox() bool {
+	switch os.Getenv("SLIDES_CHROME_NO_SANDBOX") {
+	case "1", "true", "yes":
+		return true
+	case "0", "false", "no":
+		return false
+	}
+	if os.Geteuid() == 0 {
+		return true
+	}
+	// Container markers: Docker and Podman/cri-o respectively.
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // launchBrowser starts Chrome, discovers its DevTools endpoint, and connects.

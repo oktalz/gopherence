@@ -68,7 +68,7 @@ func (d *deps) viewerPageGate(h http.HandlerFunc) http.HandlerFunc {
 // issueViewerPageGate is the mirror of issuePageGate but for the viewer
 // cookie. Editor sessions get both cookies on /api/passcode/verify so a
 // signed-in editor doesn't have to re-auth as a viewer to hit /view.
-func (d *deps) issueViewerPageGate(w http.ResponseWriter) {
+func (d *deps) issueViewerPageGate(w http.ResponseWriter, r *http.Request) {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	val := hex.EncodeToString(b[:])
@@ -81,6 +81,7 @@ func (d *deps) issueViewerPageGate(w http.ResponseWriter) {
 		Path:     "/",
 		Expires:  time.Now().Add(30 * 24 * time.Hour),
 		HttpOnly: true,
+		Secure:   requestIsHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 }
@@ -262,6 +263,6 @@ func (d *deps) viewerLogin(w http.ResponseWriter, r *http.Request) {
 	d.verifyRL.recordSuccess(ip, time.Now())
 	log.Printf("auth: viewer login accepted for user=%q mode=%s", username, mode)
 	tok, csrf := d.issueRoleTokenFields(username, roleViewer, cleanFields)
-	d.issueViewerPageGate(w)
+	d.issueViewerPageGate(w, r)
 	writeJSON(w, map[string]string{"token": tok, "csrf": csrf, "username": username, "role": roleViewer})
 }
