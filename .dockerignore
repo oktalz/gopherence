@@ -1,0 +1,17 @@
+# Keep the build context small and free of local-only material.
+.git
+.local
+.vscode
+*.md
+!examples/**
+
+# Editor autosave history: never belongs in the image (re-excluded here so it's
+# dropped even from the force-included examples/ above).
+**/.history/
+
+# Editor / OS noise
+*.log
+.DS_Store
+
+# GoReleaser output
+dist/

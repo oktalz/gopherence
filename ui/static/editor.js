@@ -3472,48 +3472,21 @@ function fillIframe(node, el) {
   node.appendChild(f);
 }
 
-let mermaidSeq = 0;
+// Mermaid rendering is shared with the viewer/presenter/print page via
+// /static/mermaid-render.js (fonts gating, config, gantt fit-to-box), so the
+// canvas and rail thumbs show exactly what the audience and the export get.
 // Process server-rendered mermaid elements (used by rail thumbs which embed
 // the same HTML the viewer/print page receives).
 function renderMermaidsIn(root) {
-  if (!window.mermaid || !root) return;
-  const nodes = root.querySelectorAll('.el-mermaid');
-  nodes.forEach(node => {
-    if (node.dataset.wired) return;
-    node.dataset.wired = '1';
-    const src = node.querySelector('.el-mermaid-source');
-    const host = node.querySelector('.el-mermaid-render');
-    if (!src || !host) return;
-    renderMermaidInto(host, src.textContent || '', node.dataset.mermaidTheme || 'default');
-  });
+  if (window.SlidesMermaid) window.SlidesMermaid.wire(root, 'mermaid-');
 }
 
 function renderMermaidInto(host, source, theme) {
-  if (!window.mermaid) {
+  if (!window.SlidesMermaid) {
     host.textContent = '[mermaid library not loaded]';
     return;
   }
-  const id = 'mermaid-' + (++mermaidSeq);
-  // Render after fonts settle so mermaid sizes nodes with the embedded Inter
-  // metrics, matching the viewer/export.
-  const fonts = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
-  fonts.then(() => {
-    mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: theme || 'default', fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });
-    return mermaid.render(id, source || '');
-  }).then(({ svg }) => {
-    host.innerHTML = svg;
-    const sv = host.querySelector('svg');
-    if (sv) {
-      sv.style.maxWidth = '100%';
-      sv.style.maxHeight = '100%';
-      sv.style.width = '100%';
-      sv.style.height = '100%';
-    }
-  }).catch(err => {
-    host.textContent = 'Mermaid error: ' + (err && err.message || err);
-    host.style.color = '#c00';
-    host.style.whiteSpace = 'pre-wrap';
-  });
+  window.SlidesMermaid.render(host, source || '', theme, 'mermaid-');
 }
 
 function fillMermaid(node, el) {

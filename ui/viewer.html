@@ -30,6 +30,7 @@
 <script src="/static/shared-sse.js"></script>
 <script src="/static/action-runtime.js"></script>
 <script src="/static/keybindings.js"></script>
+<script src="/static/mermaid-render.js"></script>
 <!--BUNDLE:JS-END-->
 <style>
   .slide-num {
@@ -1205,42 +1206,11 @@ function ensureKatex() {
 function ensureChart() { return loadScript('/static/chart.js'); }
 function ensureQRCode() { return loadScript('/static/qrcode/qrcode.min.js'); }
 
-let mermaidViewerSeq = 0;
+// Mermaid rendering (fonts gating, config, gantt fit-to-box) lives in
+// /static/mermaid-render.js so the viewer, presenter, editor and print/export
+// all produce the same SVG for the same element.
 function wireMermaids(root) {
-  if (!window.mermaid) return;
-  const nodes = root.querySelectorAll('.el-mermaid');
-  nodes.forEach(node => {
-    if (node.dataset.wired) return;
-    node.dataset.wired = '1';
-    const src = node.querySelector('.el-mermaid-source');
-    const host = node.querySelector('.el-mermaid-render');
-    if (!src || !host) return;
-    const source = src.textContent || '';
-    const theme = node.dataset.mermaidTheme || 'default';
-    const id = 'mermaid-v-' + (++mermaidViewerSeq);
-    // Render only after fonts settle: mermaid sizes nodes to measured label
-    // text, so measuring before the embedded Inter loads would size nodes to
-    // fallback metrics. Gating on fonts.ready keeps node sizing identical to
-    // the export (which does the same).
-    const fonts = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
-    fonts.then(() => {
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme, fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });
-      return mermaid.render(id, source);
-    }).then(({ svg }) => {
-      host.innerHTML = svg;
-      const sv = host.querySelector('svg');
-      if (sv) {
-        sv.style.maxWidth = '100%';
-        sv.style.maxHeight = '100%';
-        sv.style.width = '100%';
-        sv.style.height = '100%';
-      }
-    }).catch(err => {
-      host.textContent = 'Mermaid error: ' + (err && err.message || err);
-      host.style.color = '#c00';
-      host.style.whiteSpace = 'pre-wrap';
-    });
-  });
+  if (window.SlidesMermaid) window.SlidesMermaid.wire(root, 'mermaid-v-');
 }
 
 // wireMaths renders KaTeX into every math placeholder under `root`.
@@ -1798,19 +1768,24 @@ async function renderCurrent(opts = {}) {
   // slide is already in the DOM, so these resolve progressively without
   // blocking the transition. Failures are swallowed — a missing lib leaves the
   // placeholder rather than breaking navigation.
-  if (inactiveScaler.querySelector('.el-mermaid')) {
-    ensureMermaid().then(() => wireMermaids(inactiveScaler)).catch(() => {});
+  //
+  // Capture the scaler now: the active/inactive swap below runs before a cold
+  // library load resolves, and wiring `inactiveScaler` at that point would hit
+  // the scaler we just vacated, leaving the slide's diagrams blank.
+  const target = inactiveScaler;
+  if (target.querySelector('.el-mermaid')) {
+    ensureMermaid().then(() => wireMermaids(target)).catch(() => {});
   }
-  if (inactiveScaler.querySelector('.el-math, .el-math-inline')) {
-    ensureKatex().then(() => wireMaths(inactiveScaler)).catch(() => {});
+  if (target.querySelector('.el-math, .el-math-inline')) {
+    ensureKatex().then(() => wireMaths(target)).catch(() => {});
   }
-  if (inactiveScaler.querySelector('.el-qrcode')) {
-    ensureQRCode().then(() => wireQRCodes(inactiveScaler)).catch(() => {});
+  if (target.querySelector('.el-qrcode')) {
+    ensureQRCode().then(() => wireQRCodes(target)).catch(() => {});
   }
-  if (inactiveScaler.querySelector('.el-chart')) {
+  if (target.querySelector('.el-chart')) {
     ensureChart().then(() => {
       if (window.Slides && window.Slides.chart) {
-        window.Slides.chart.renderChartsIn(inactiveScaler, deck && deck.theme);
+        window.Slides.chart.renderChartsIn(target, deck && deck.theme);
       }
     }).catch(() => {});
   }

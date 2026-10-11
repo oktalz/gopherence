@@ -12,6 +12,7 @@
 <script src="/static/prism/loader.js"></script>
 <script src="/static/prism/scoped-loader.js"></script>
 <script src="/static/mermaid/mermaid.min.js"></script>
+<script src="/static/mermaid-render.js"></script>
 <script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });</script>
 <link rel="stylesheet" href="/static/katex/katex.min.css">
 <script src="/static/katex/katex.min.js"></script>
@@ -203,41 +204,16 @@ if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(documen
 </script>
 
 <script>
-// Render mermaid diagrams. Gated on fonts.ready so mermaid measures label text
-// with the embedded Inter metrics (it sizes nodes to that measurement) — the
-// same as the viewer, so node sizing matches. The render promise is registered
-// on window.__slidesRenderWaits so the export readiness gate (printReadyScript)
+// Render mermaid diagrams via the shared /static/mermaid-render.js (fonts
+// gating, config and gantt fit-to-box identical to the viewer, so the export
+// matches what the audience sees). The render promise is registered on
+// window.__slidesRenderWaits so the export readiness gate (printReadyScript)
 // waits for the diagrams before capturing; otherwise delaying the render past
 // fonts.ready could let the capture fire before the SVG is in.
 (function renderMermaids() {
-  if (!window.mermaid) return;
-  const nodes = document.querySelectorAll('.el-mermaid');
-  if (!nodes.length) return;
-  const done = (async () => {
-    await (document.fonts ? document.fonts.ready : Promise.resolve());
-    let seq = 0;
-    await Promise.all([...nodes].map(node => {
-      const src = node.querySelector('.el-mermaid-source');
-      const host = node.querySelector('.el-mermaid-render');
-      if (!src || !host) return Promise.resolve();
-      const source = src.textContent || '';
-      const theme = node.dataset.mermaidTheme || 'default';
-      const id = 'mermaid-p-' + (++seq);
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme, fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });
-      return mermaid.render(id, source).then(({ svg }) => {
-        host.innerHTML = svg;
-        const sv = host.querySelector('svg');
-        if (sv) {
-          sv.style.maxWidth = '100%';
-          sv.style.maxHeight = '100%';
-          sv.style.width = '100%';
-          sv.style.height = '100%';
-        }
-      }).catch(err => {
-        host.textContent = 'Mermaid error: ' + (err && err.message || err);
-      });
-    }));
-  })();
+  if (!window.mermaid || !window.SlidesMermaid) return;
+  if (!document.querySelector('.el-mermaid')) return;
+  const done = window.SlidesMermaid.wire(document, 'mermaid-p-');
   (window.__slidesRenderWaits = window.__slidesRenderWaits || []).push(done);
 })();
 
