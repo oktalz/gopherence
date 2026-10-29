@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 const (

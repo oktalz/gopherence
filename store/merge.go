@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 // ConflictReport lists the element IDs (and slide-level field names) where

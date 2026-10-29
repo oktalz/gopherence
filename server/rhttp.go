@@ -9,7 +9,7 @@ import (
 	"os"
 
 	rhttp "github.com/oktalz/reverse-http"
-	"github.com/oktalz/slides/config"
+	"github.com/oktalz/gopherence/config"
 )
 
 // startReverseHTTP opens a reverse-http tunnel to cfg.RhttpAddr that serves

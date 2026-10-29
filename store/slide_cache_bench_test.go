@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 // BenchmarkReadSlide_CacheHit measures ReadSlide after the cache is

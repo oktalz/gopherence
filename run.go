@@ -5,17 +5,17 @@ import (
 	"log"
 	"os"
 
-	"github.com/oktalz/slides/config"
-	"github.com/oktalz/slides/environment"
-	"github.com/oktalz/slides/server"
-	"github.com/oktalz/slides/version"
+	"github.com/oktalz/gopherence/config"
+	"github.com/oktalz/gopherence/environment"
+	"github.com/oktalz/gopherence/server"
+	"github.com/oktalz/gopherence/version"
 )
 
 func run() {
 	environment.Load()
 	cfg := config.Get()
 	if cfg.Version {
-		fmt.Println("slides", version.Version)
+		fmt.Println("gopherence", version.Version)
 		if version.CommitDate != "" {
 			fmt.Println("commit-date", version.CommitDate)
 		}

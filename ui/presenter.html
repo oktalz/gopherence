@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>slides — presenter</title>
+<title>Gopherence — presenter</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/static/viewer.css">
 <link rel="stylesheet" href="/static/animations.css">
@@ -297,7 +297,7 @@ async function renderCurrent() {
     fetch('/api/slide/render?id=' + encodeURIComponent(id) + '&live=1').then(r => r.text()),
   ]);
 
-  document.title = (slideData && slideData.title) || (deck && deck.title) || 'slides — presenter';
+  document.title = (slideData && slideData.title) || (deck && deck.title) || 'Gopherence — presenter';
 
   scaler.innerHTML = html;
   if (window.Prism) Prism.highlightAllUnder(scaler);

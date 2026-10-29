@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/oktalz/slides/export/pdf"
+	"github.com/oktalz/gopherence/export/pdf"
 )
 
 // pngExportConcurrency caps how many slides render at once inside the single

@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"sync"
 	"time"
+
+	"github.com/oktalz/gopherence/environment"
 )
 
 // devtoolsLine matches Chrome's stderr announcement of its debugging endpoint,
@@ -55,10 +57,10 @@ func chromeFlags(work string) []string {
 // can pull arbitrary https resources into it, so keep Chrome's sandbox
 // whenever the host can support it. It can't when running as root (Chrome
 // refuses) or inside a typical container without user namespaces — the two
-// cases the flag existed for. SLIDES_CHROME_NO_SANDBOX=1/0 overrides the
+// cases the flag existed for. GOPHERENCE_CHROME_NO_SANDBOX=1/0 (or legacy SLIDES_*) overrides the
 // autodetection either way for unusual hosts.
 func chromeNeedsNoSandbox() bool {
-	switch os.Getenv("SLIDES_CHROME_NO_SANDBOX") {
+	switch environment.Getenv("CHROME_NO_SANDBOX") {
 	case "1", "true", "yes":
 		return true
 	case "0", "false", "no":
@@ -87,7 +89,7 @@ func launchBrowser(ctx context.Context, bin string) (*browser, error) {
 			return nil, err
 		}
 	}
-	work, err := os.MkdirTemp("", "slides-cdp-")
+	work, err := os.MkdirTemp("", "gopherence-cdp-")
 	if err != nil {
 		return nil, fmt.Errorf("pdf: temp dir: %w", err)
 	}

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/oktalz/slides/model"
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/model"
+	"github.com/oktalz/gopherence/store"
 )
 
 // TestServePrint_PDFMode checks the for=pdf branch injects a fixed-ratio @page

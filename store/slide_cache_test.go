@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 // TestSlideCache_BasicLRU exercises the LRU container directly: get/put

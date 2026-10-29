@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>slides</title>
+<title>Gopherence</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <!-- The Prism code theme is swapped per-deck at runtime (#prism-theme-link),
      so it stays a standalone <link> rather than going into the CSS bundle. -->
@@ -271,13 +271,13 @@ let transitioning = false;
 let runtime = null;
 
 // Compose the tab title. The slide title wins when present; otherwise
-// fall back to the deck title; otherwise the static "slides". Called on
+// fall back to the deck title; otherwise the static "Gopherence". Called on
 // initial load, after every navigation, and after deck refreshes.
 function applyTabTitle(slideTitle) {
   const sl = (slideTitle || '').trim();
   if (sl) { document.title = sl; return; }
   const d = (deck && deck.title || '').trim();
-  document.title = d || 'slides';
+  document.title = d || 'Gopherence';
 }
 
 if (notesMode) {
@@ -1723,7 +1723,7 @@ async function renderCurrent(opts = {}) {
   const { slideData, html } = await fetchSlideBundle(id);
 
   // Tab title follows the slide: prefer the slide's own title, fall back
-  // to the deck's, then to "slides".
+  // to the deck's, then to "Gopherence".
   applyTabTitle(slideData && slideData.title);
 
   // Letterbox color can be overridden per slide; fall back to deck default.

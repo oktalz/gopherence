@@ -4,7 +4,7 @@ import (
 	"container/list"
 	"sync"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 // slideCache is a small bounded LRU keyed by slide ID. It returns the

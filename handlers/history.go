@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"sort"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 // elemRef is a compact identifier for an element in a history diff: its id plus

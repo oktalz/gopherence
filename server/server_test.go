@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/store"
 	"golang.org/x/crypto/bcrypt"
 )
 

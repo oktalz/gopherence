@@ -1,4 +1,4 @@
-module github.com/oktalz/slides
+module github.com/oktalz/gopherence
 
 go 1.27
 

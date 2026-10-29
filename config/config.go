@@ -2,9 +2,10 @@ package config
 
 import (
 	"flag"
-	"os"
 	"strconv"
 	"strings"
+
+	"github.com/oktalz/gopherence/environment"
 )
 
 type Config struct {
@@ -28,20 +29,21 @@ type Config struct {
 }
 
 func Get() Config {
-	// Loopback default: terminal endpoint runs shell, so opt-in for LAN exposure. SLIDES_ADDR kept for back-compat.
-	defaultAddr := envStr("SLIDES_ADDRESS", envStr("SLIDES_ADDR", "127.0.0.1"))
+	// Loopback default: terminal endpoint runs shell, so opt-in for LAN exposure. *_ADDR kept for back-compat.
+	// Names are suffixes: GOPHERENCE_<name>, falling back to legacy SLIDES_<name>.
+	defaultAddr := envStr("ADDRESS", envStr("ADDR", "127.0.0.1"))
 	c := Config{
-		Addr:       defaultAddr,
-		Port:       envInt("SLIDES_PORT", 8080),
-		Dir:        envStr("SLIDES_DIR", ""),
-		NoAdmin:    envBool("SLIDES_NO_ADMIN", false),
-		RhttpAddr:       envStr("SLIDES_RHTTP_ADDR", ""),
-		RhttpSNI:        envStr("SLIDES_RHTTP_SNI", ""),
-		RhttpCert:       envStr("SLIDES_RHTTP_CERT", ""),
-		RhttpKey:        envStr("SLIDES_RHTTP_KEY", ""),
-		RhttpCA:         envStr("SLIDES_RHTTP_CA", ""),
-		RhttpConns:      envInt("SLIDES_RHTTP_CONNS", 1),
-		RhttpMaxStreams: envInt("SLIDES_RHTTP_MAX_STREAMS", 0),
+		Addr:            defaultAddr,
+		Port:            envInt("PORT", 8080),
+		Dir:             envStr("DIR", ""),
+		NoAdmin:         envBool("NO_ADMIN", false),
+		RhttpAddr:       envStr("RHTTP_ADDR", ""),
+		RhttpSNI:        envStr("RHTTP_SNI", ""),
+		RhttpCert:       envStr("RHTTP_CERT", ""),
+		RhttpKey:        envStr("RHTTP_KEY", ""),
+		RhttpCA:         envStr("RHTTP_CA", ""),
+		RhttpConns:      envInt("RHTTP_CONNS", 1),
+		RhttpMaxStreams: envInt("RHTTP_MAX_STREAMS", 0),
 	}
 	flag.StringVar(&c.Addr, "address", c.Addr, "bind address (default 127.0.0.1; use 0.0.0.0 for all interfaces)")
 	flag.StringVar(&c.Addr, "addr", c.Addr, "alias for --address (deprecated)")
@@ -61,7 +63,7 @@ func Get() Config {
 }
 
 func envBool(key string, def bool) bool {
-	if v, ok := os.LookupEnv(key); ok {
+	if v, ok := environment.Lookup(key); ok {
 		switch strings.ToLower(v) {
 		case "1", "true", "yes", "on":
 			return true
@@ -73,14 +75,14 @@ func envBool(key string, def bool) bool {
 }
 
 func envStr(key, def string) string {
-	if v, ok := os.LookupEnv(key); ok {
+	if v, ok := environment.Lookup(key); ok {
 		return v
 	}
 	return def
 }
 
 func envInt(key string, def int) int {
-	if v, ok := os.LookupEnv(key); ok {
+	if v, ok := environment.Lookup(key); ok {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}

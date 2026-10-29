@@ -9,7 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
-	_ "net/http/pprof" // exposed on a separate listener when SLIDES_PPROF_ADDR is set; default off.
+	_ "net/http/pprof" // exposed on a separate listener when GOPHERENCE_PPROF_ADDR (legacy SLIDES_PPROF_ADDR) is set; default off.
 	"os"
 	"os/signal"
 	"os/user"
@@ -18,9 +18,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/oktalz/slides/config"
-	"github.com/oktalz/slides/handlers"
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/config"
+	"github.com/oktalz/gopherence/environment"
+	"github.com/oktalz/gopherence/handlers"
+	"github.com/oktalz/gopherence/store"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -55,10 +56,10 @@ func ensurePasscode(st *store.Store) error {
 
 	// One-time stdout log so the operator can copy the passcode.
 	log.Printf("")
-	log.Printf("slides: generated initial passcode for this deck.")
-	log.Printf("slides:   username: %s", username)
-	log.Printf("slides:   passcode: %s", passcode)
-	log.Printf("slides: this is shown ONCE. To rotate, delete .passcode.json and restart.")
+	log.Printf("gopherence: generated initial passcode for this deck.")
+	log.Printf("gopherence:   username: %s", username)
+	log.Printf("gopherence:   passcode: %s", passcode)
+	log.Printf("gopherence: this is shown ONCE. To rotate, delete .passcode.json and restart.")
 	log.Printf("")
 	return nil
 }
@@ -152,12 +153,12 @@ func Start(cfg config.Config) error {
 	// the JS/CSS bundles carry their own (cached / precomputed) gzip.
 	rootHandler := handlers.Gzip(handlers.SecurityHeaders(mux))
 
-	// Optional pprof listener; set SLIDES_PPROF_ADDR to enable.
-	if pprofAddr := os.Getenv("SLIDES_PPROF_ADDR"); pprofAddr != "" {
+	// Optional pprof listener; set GOPHERENCE_PPROF_ADDR to enable.
+	if pprofAddr := environment.Getenv("PPROF_ADDR"); pprofAddr != "" {
 		go func() {
-			log.Printf("slides: pprof listening on http://%s/debug/pprof/", pprofAddr)
+			log.Printf("gopherence: pprof listening on http://%s/debug/pprof/", pprofAddr)
 			if err := http.ListenAndServe(pprofAddr, nil); err != nil {
-				log.Printf("slides: pprof listener error: %v", err)
+				log.Printf("gopherence: pprof listener error: %v", err)
 			}
 		}()
 	}
@@ -171,16 +172,16 @@ func Start(cfg config.Config) error {
 		if conns <= 0 {
 			conns = 1
 		}
-		log.Printf("slides: reverse-http tunnel enabled, dialing %s (SNI=%q, conns=%d)", cfg.RhttpAddr, rhttpSNI, conns)
+		log.Printf("gopherence: reverse-http tunnel enabled, dialing %s (SNI=%q, conns=%d)", cfg.RhttpAddr, rhttpSNI, conns)
 	}
 
 	if cfg.NoAdmin {
-		log.Printf("slides: --no-admin set, passcode checks DISABLED — anyone with network access can edit, write files, and run commands")
+		log.Printf("gopherence: --no-admin set, passcode checks DISABLED — anyone with network access can edit, write files, and run commands")
 	}
 	if !isLoopback(cfg.Addr) {
-		log.Printf("slides: WARNING — bound to %q which is reachable beyond localhost. The terminal endpoint runs arbitrary shell on this host; only do this on a trusted network.", cfg.Addr)
+		log.Printf("gopherence: WARNING — bound to %q which is reachable beyond localhost. The terminal endpoint runs arbitrary shell on this host; only do this on a trusted network.", cfg.Addr)
 	}
-	log.Printf("slides: useTmp terminal runs are created under %s/slides-<ulid> (per-run fresh dir, or named-context subdir under one shared root; exact path is logged when a run starts)", os.TempDir())
+	log.Printf("gopherence: useTmp terminal runs are created under %s/slides-<ulid> (per-run fresh dir, or named-context subdir under one shared root; exact path is logged when a run starts)", os.TempDir())
 	addr := cfg.Addr + ":" + strconv.Itoa(cfg.Port)
 	srv := &http.Server{
 		Addr:    addr,
@@ -229,7 +230,7 @@ func Start(cfg config.Config) error {
 		close(idle)
 	}()
 
-	log.Printf("slides serving %s on %s", dir, addr)
+	log.Printf("gopherence serving %s on %s", dir, addr)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

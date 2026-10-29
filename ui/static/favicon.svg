@@ -1,7 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect x="4" y="10" width="56" height="44" rx="6" fill="#1f6feb"/>
-  <rect x="10" y="18" width="32" height="4" rx="2" fill="#ffffff"/>
-  <rect x="10" y="28" width="44" height="3" rx="1.5" fill="#ffffff" opacity="0.85"/>
-  <rect x="10" y="35" width="40" height="3" rx="1.5" fill="#ffffff" opacity="0.7"/>
-  <rect x="10" y="42" width="36" height="3" rx="1.5" fill="#ffffff" opacity="0.55"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Gopherence</title>
+  <clipPath id="tile"><rect width="64" height="64" rx="14"/></clipPath>
+  <rect width="64" height="64" rx="14" fill="#0F2233"/>
+  <g clip-path="url(#tile)">
+    <circle cx="14" cy="21" r="6" fill="#6FD3E8"/>
+    <circle cx="14" cy="21" r="3" fill="#45B8D3"/>
+    <circle cx="50" cy="21" r="6" fill="#6FD3E8"/>
+    <circle cx="50" cy="21" r="3" fill="#45B8D3"/>
+    <path d="M9 64 V34 C9 20 19 11 32 11 C45 11 55 20 55 34 V64 Z" fill="#6FD3E8"/>
+    <path d="M11 29 C12 4 52 4 53 29" fill="none" stroke="#0F2233" stroke-width="3.2" stroke-linecap="round"/>
+    <rect x="6.5" y="24" width="7" height="12" rx="3.5" fill="#0F2233"/>
+    <rect x="50.5" y="24" width="7" height="12" rx="3.5" fill="#0F2233"/>
+    <path d="M10 35 C10 46 16 50 22 49" fill="none" stroke="#0F2233" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="23.5" cy="49" r="2.4" fill="#0F2233"/>
+    <circle cx="24.5" cy="30" r="8" fill="#FFFFFF"/>
+    <circle cx="40.5" cy="30" r="8" fill="#FFFFFF"/>
+    <circle cx="26.5" cy="31" r="3.4" fill="#0F2233"/>
+    <circle cx="42.5" cy="31" r="3.4" fill="#0F2233"/>
+    <ellipse cx="32.5" cy="42" rx="8.5" ry="5.5" fill="#F2D7B6"/>
+    <ellipse cx="32.5" cy="38.8" rx="3.6" ry="2.4" fill="#1F1A17"/>
+    <rect x="30" y="45" width="5" height="5.5" rx="1" fill="#FFFFFF" stroke="#0F2233" stroke-width="0.8"/>
+  </g>
 </svg>

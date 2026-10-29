@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/oktalz/slides/export/pdf"
+	"github.com/oktalz/gopherence/export/pdf"
 )
 
 // parseSlideRange parses a 1-based slide-range spec ("2-5", "1,3,7-9", "2-",

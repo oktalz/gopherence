@@ -6,9 +6,9 @@ package pdf
 // rebuilt) on remote single-slide edits, and that inspector geometry input
 // patches the element node in place. Run with:
 //
-//	SLIDES_VERIFY_URL=http://localhost:8099 go test ./export/pdf -run TestEditorPerfVerify -v
+//	GOPHERENCE_VERIFY_URL=http://localhost:8099 go test ./export/pdf -run TestEditorPerfVerify -v
 //
-// Skipped unless SLIDES_VERIFY_URL is set. Not meant for CI; delete freely.
+// Skipped unless GOPHERENCE_VERIFY_URL is set. Not meant for CI; delete freely.
 
 import (
 	"bytes"
@@ -17,11 +17,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/oktalz/gopherence/environment"
 )
 
 func cdpEval(ctx context.Context, b *browser, sessionID, expr string) (string, error) {
@@ -95,9 +96,9 @@ func apiJSON(t *testing.T, method, url string, body any) map[string]any {
 }
 
 func TestEditorPerfVerify(t *testing.T) {
-	base := os.Getenv("SLIDES_VERIFY_URL")
+	base := environment.Getenv("VERIFY_URL")
 	if base == "" {
-		t.Skip("SLIDES_VERIFY_URL not set")
+		t.Skip("GOPHERENCE_VERIFY_URL not set")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

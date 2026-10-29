@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+
+	"github.com/oktalz/gopherence/environment"
 )
 
 // ErrChromeNotFound is returned by Find (and surfaced by Generate) when no
@@ -13,14 +15,14 @@ import (
 var ErrChromeNotFound = errors.New("pdf: no Chrome/Chromium binary found")
 
 // Find locates a Chrome/Chromium executable. Resolution order:
-//  1. $SLIDES_CHROME (explicit operator override — wins unconditionally if set,
+//  1. $GOPHERENCE_CHROME / legacy $SLIDES_CHROME (explicit operator override — wins unconditionally if set,
 //     even to an absolute path that isn't on PATH).
 //  2. Well-known command names on PATH.
 //  3. Platform-specific absolute install paths.
 //
 // Returns ErrChromeNotFound if nothing usable turns up.
 func Find() (string, error) {
-	if env := os.Getenv("SLIDES_CHROME"); env != "" {
+	if env := environment.Getenv("CHROME"); env != "" {
 		if _, err := os.Stat(env); err == nil {
 			return env, nil
 		}

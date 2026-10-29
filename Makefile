@@ -1,4 +1,4 @@
-IMAGE   ?= slides-sandbox
+IMAGE   ?= gopherence-sandbox
 PORT    ?= 8080
 # Deck served by the sandbox; lives in the meetup/ subfolder by default.
 DECK    ?= ./meetup
@@ -19,7 +19,7 @@ DECK_MOUNT := $(if $(DECK),-v $(abspath $(DECK)):/deck:Z,)
 # Pin the project name so container names are deterministic across runs and
 # `down`/`restart` always target the same stack (otherwise the name floats with
 # the directory, leaving orphans like "impress_slides_1" that block recreation).
-COMPOSE_ENV := env UID=$(UID) GID=$(GID) DECK=$(DECK) COMPOSE_PROJECT_NAME=slides
+COMPOSE_ENV := env UID=$(UID) GID=$(GID) DECK=$(DECK) COMPOSE_PROJECT_NAME=gopherence
 
 .PHONY: help sandbox build run sh stop clean up down restart logs purge
 
@@ -71,8 +71,8 @@ down:
 # nuclear wipe of all podman storage, run `make purge`.
 restart:
 	-$(COMPOSE_ENV) podman compose down
-	-podman stop $(IMAGE) slides_slides_1
-	-podman rm -f $(IMAGE) slides_slides_1
+	-podman stop $(IMAGE) gopherence_gopherence_1
+	-podman rm -f $(IMAGE) gopherence_gopherence_1
 	-podman image rm -f $(IMAGE)
 	-podman builder prune -f
 	$(COMPOSE_ENV) podman compose up --build -d --force-recreate

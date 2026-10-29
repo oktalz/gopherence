@@ -5,14 +5,14 @@ package pdf
 // regardless of the browser viewport, and the print page (what the export
 // captures) and the editor canvas must produce the same SVG as the viewer.
 // Run against a live server whose deck has a gantt on the slide named by
-// SLIDES_VERIFY_SLIDE (1-based, default 5), e.g.:
+// GOPHERENCE_VERIFY_SLIDE (1-based, default 5), e.g.:
 //
-//	SLIDES_VERIFY_URL=http://localhost:8099 go test ./export/pdf -run TestGanttViewportIndependent -v
+//	GOPHERENCE_VERIFY_URL=http://localhost:8099 go test ./export/pdf -run TestGanttViewportIndependent -v
 //
-// Set SLIDES_VERIFY_SHOTS to a directory to also save a PNG of each probed
+// Set GOPHERENCE_VERIFY_SHOTS to a directory to also save a PNG of each probed
 // page there (gantt-<page>-<width>.png) for eyeballing.
 //
-// Skipped unless SLIDES_VERIFY_URL is set. Not meant for CI.
+// Skipped unless GOPHERENCE_VERIFY_URL is set. Not meant for CI.
 
 import (
 	"context"
@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/oktalz/gopherence/environment"
 )
 
 type ganttProbe struct {
@@ -62,11 +64,11 @@ const probeJS = `(() => {
 })()`
 
 func TestGanttViewportIndependent(t *testing.T) {
-	base := os.Getenv("SLIDES_VERIFY_URL")
+	base := environment.Getenv("VERIFY_URL")
 	if base == "" {
-		t.Skip("SLIDES_VERIFY_URL not set")
+		t.Skip("GOPHERENCE_VERIFY_URL not set")
 	}
-	slide := os.Getenv("SLIDES_VERIFY_SLIDE")
+	slide := environment.Getenv("VERIFY_SLIDE")
 	if slide == "" {
 		slide = "5"
 	}
@@ -81,7 +83,7 @@ func TestGanttViewportIndependent(t *testing.T) {
 
 	// openAndProbe opens a fresh page at the given viewport, navigates, and
 	// polls until a gantt SVG is rendered under rootSel (or times out).
-	shots := os.Getenv("SLIDES_VERIFY_SHOTS")
+	shots := environment.Getenv("VERIFY_SHOTS")
 	openAndProbe := func(name, url string, w, h int, rootSel string, prep func(sessionID string)) ganttProbe {
 		t.Helper()
 		targetID, sessionID, err := b.newPage(ctx)

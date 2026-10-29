@@ -6,9 +6,9 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/oktalz/slides/export/htmlbundle"
-	"github.com/oktalz/slides/render"
-	"github.com/oktalz/slides/ui"
+	"github.com/oktalz/gopherence/export/htmlbundle"
+	"github.com/oktalz/gopherence/render"
+	"github.com/oktalz/gopherence/ui"
 )
 
 // exportHTML builds a self-contained, offline HTML bundle of the whole deck and

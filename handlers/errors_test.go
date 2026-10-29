@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/store"
 )
 
 var errIDPattern = regexp.MustCompile(`\(id: [0-9a-f]{8}\)`)

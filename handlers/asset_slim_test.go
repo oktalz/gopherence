@@ -14,7 +14,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/store"
 )
 
 func TestParseSlimHeader(t *testing.T) {

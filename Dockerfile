@@ -1,10 +1,10 @@
-# Sandbox image for the `slides` project.
+# Sandbox image for the `gopherence` project.
 #
 # Contains, in one image:
 #   * the Go toolchain (golang)
 #   * Node.js + TypeScript (tsc)
 #   * Bun (alternative JS/TS runtime)
-#   * the `slides` binary, compiled from this repo
+#   * the `gopherence` binary, compiled from this repo
 #
 # It is deliberately NOT a minimal runtime image: the toolchains are kept so the
 # container can be used as an interactive sandbox (build, hack, recompile).
@@ -12,9 +12,9 @@
 # Built for rootless Podman. Match the image user to your host user and use
 # `--userns=keep-id` so the bind-mounted deck stays writable:
 #
-#   podman build --build-arg UID=$(id -u) --build-arg GID=$(id -g) -t slides-sandbox .
+#   podman build --build-arg UID=$(id -u) --build-arg GID=$(id -g) -t gopherence-sandbox .
 #   podman run --rm -p 8080:8080 --userns=keep-id \
-#     -v "$PWD/my-deck:/deck:Z" slides-sandbox
+#     -v "$PWD/my-deck:/deck:Z" gopherence-sandbox
 #   # then open http://localhost:8080/editor
 #
 # (The Makefile and compose.yaml do this for you.)
@@ -32,7 +32,7 @@ RUN go mod download
 
 # Build the static binary. CGO is off so it runs on a bare image too.
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/slides .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/gopherence .
 
 # ---------------------------------------------------------------------------
 # Stage 2: the sandbox image — Go toolchain + Node/TypeScript + Bun
@@ -69,29 +69,29 @@ RUN set -eux; \
 # decks writable:  podman build --build-arg UID=$(id -u) --build-arg GID=$(id -g) ...
 ARG UID=1000
 ARG GID=1000
-RUN groupadd -g "${GID}" slides \
-    && useradd -m -u "${UID}" -g "${GID}" -s /bin/bash slides
+RUN groupadd -g "${GID}" gopherence \
+    && useradd -m -u "${UID}" -g "${GID}" -s /bin/bash gopherence
 
 # Project sources (handy for recompiling inside the sandbox) and the binary.
 WORKDIR /app
 COPY --chown=${UID}:${GID} . .
-COPY --from=build /out/slides /usr/local/bin/slides
+COPY --from=build /out/gopherence /usr/local/bin/gopherence
 
 # Default deck the server serves. Override by mounting a volume at /deck.
 RUN cp -a /app/examples /deck \
     && chown -R "${UID}:${GID}" /deck \
     # Make Go's caches writable so `go build` works as the non-root user.
-    && mkdir -p /home/slides/go /home/slides/.cache \
-    && chown -R "${UID}:${GID}" /go /home/slides
+    && mkdir -p /home/gopherence/go /home/gopherence/.cache \
+    && chown -R "${UID}:${GID}" /go /home/gopherence
 
 # Listen on all interfaces inside the container so the published port works.
-ENV SLIDES_ADDRESS=0.0.0.0 \
-    SLIDES_PORT=8080 \
-    HOME=/home/slides \
-    GOCACHE=/home/slides/.cache/go-build
+ENV GOPHERENCE_ADDRESS=0.0.0.0 \
+    GOPHERENCE_PORT=8080 \
+    HOME=/home/gopherence \
+    GOCACHE=/home/gopherence/.cache/go-build
 EXPOSE 8080
 
 # Drop privileges: the server (and any in-sandbox tooling) runs rootless.
-USER slides
+USER gopherence
 
-CMD ["slides", "--dir", "/deck"]
+CMD ["gopherence", "--dir", "/deck"]

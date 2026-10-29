@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 // el is a tiny helper that builds a minimal Element with a JSON content blob.

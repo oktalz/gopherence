@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/oktalz/slides/model"
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/model"
+	"github.com/oktalz/gopherence/store"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -486,7 +486,7 @@ func (d *deps) deleteAdminUser(w http.ResponseWriter, r *http.Request) {
 var adminHTML = []byte(`<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
-<title>slides — admin</title>
+<title>Gopherence — admin</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   body { margin:0; font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#181818; color:#ddd; }

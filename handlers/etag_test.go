@@ -5,8 +5,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/oktalz/slides/model"
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/model"
+	"github.com/oktalz/gopherence/store"
 )
 
 func TestWriteETagIfMatch(t *testing.T) {

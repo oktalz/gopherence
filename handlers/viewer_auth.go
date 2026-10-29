@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/oktalz/slides/model"
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/model"
+	"github.com/oktalz/gopherence/store"
 	"golang.org/x/crypto/bcrypt"
 )
 

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/oktalz/slides/ui"
+	"github.com/oktalz/gopherence/ui"
 )
 
 // TestCSPHasNoUnsafeInlineScripts pins the hardening: script-src must be

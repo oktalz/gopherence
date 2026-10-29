@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/oktalz/slides/model"
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/model"
+	"github.com/oktalz/gopherence/store"
 )
 
 // TestExportHTML_EndToEnd drives the real handler against a real store with one

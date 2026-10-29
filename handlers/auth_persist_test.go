@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/oktalz/slides/store"
+	"github.com/oktalz/gopherence/store"
 )
 
 // TestAuthTokenPersistence verifies a minted session survives a "restart":

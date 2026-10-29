@@ -6,7 +6,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 // benchSlide is a representative slide: mix of element types that hit several

@@ -102,7 +102,7 @@ func RasterPDF(pages [][]byte, wPt, hPt float64, title string) ([]byte, error) {
 	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
 	writeObj(2, fmt.Sprintf("<< /Type /Pages /Kids [ %s] /Count %d >>", kids.String(), len(pages)))
 	writeObj(3, fmt.Sprintf("<< /Producer %s /Title %s >>",
-		pdfTextString("slides"), pdfTextString(title)))
+		pdfTextString("Gopherence"), pdfTextString(title)))
 
 	content := fmt.Sprintf("q %.4f 0 0 %.4f 0 0 cm /Im Do Q", wPt, hPt)
 	for i, img := range pages {

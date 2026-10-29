@@ -3,7 +3,7 @@ package store
 import (
 	"fmt"
 
-	"github.com/oktalz/slides/model"
+	"github.com/oktalz/gopherence/model"
 )
 
 // RescaleCanvas changes the deck's canvas to newCanvas and rewrites every
