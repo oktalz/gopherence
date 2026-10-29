@@ -6,7 +6,7 @@ require (
 	github.com/oktalz/go-take v0.9.14
 	github.com/oktalz/reverse-http v0.0.0-20261029221554-257ccbb5162f
 	golang.org/x/crypto v0.58.0
-	mvdan.cc/sh/v3 v3.14.0
+	mvdan.cc/sh/v3 v3.14.1
 )
 
 require (
