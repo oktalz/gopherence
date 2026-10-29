@@ -66,10 +66,32 @@ window.SlidesMermaid = (function () {
     return /\saria-roledescription="gantt"/.test(svg);
   }
 
+  // Diagram keywords whose default layout became ELK in mermaid 12.
+  const ELK_DEFAULT_TYPES = /^(flowchart|graph|flowchart-v2|classDiagram(-v2)?|stateDiagram(-v2)?|erDiagram|requirementDiagram|usecase\w*)$/;
+
+  // diagramKeyword returns the first word of the diagram body, skipping a
+  // YAML frontmatter block, %% comments/directives and blank lines.
+  function diagramKeyword(source) {
+    const body = String(source || '').replace(/^\s*---\r?\n[\s\S]*?\r?\n\s*---\s*(\r?\n|$)/, '');
+    for (const line of body.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s || s.startsWith('%%')) continue;
+      return s.split(/[\s;]/)[0];
+    }
+    return '';
+  }
+
   // renderSVG runs one mermaid.render with a fresh site config. initialize()
   // resets to defaults each call, so per-render config never leaks.
+  // look/layout pin the pre-12 defaults (classic + dagre): mermaid 12 switched
+  // to the neo look and ELK, which would recolour and re-lay out existing
+  // diagrams. layout is only set for the diagram types that moved to ELK —
+  // a mindmap treats any site-level layout as an explicit request and drops
+  // its cose-bilkent default for it. A source can still opt in via
+  // frontmatter (`config: {layout: elk, look: neo}`) or an init directive.
   function renderSVG(id, source, theme, gantt) {
-    const cfg = { startOnLoad: false, securityLevel: 'strict', theme: theme || 'default', fontFamily: FONT_FAMILY };
+    const cfg = { startOnLoad: false, securityLevel: 'strict', theme: theme || 'default', look: 'classic', fontFamily: FONT_FAMILY };
+    if (ELK_DEFAULT_TYPES.test(diagramKeyword(source))) cfg.layout = 'dagre';
     if (gantt) cfg.gantt = gantt;
     mermaid.initialize(cfg);
     return mermaid.render(id, source).then(r => r.svg);
