@@ -85,10 +85,10 @@ func TestPDFFilename(t *testing.T) {
 	tests := map[string]string{
 		"My Deck":          "My-Deck.pdf",
 		"  spaced  ":       "spaced.pdf",
-		"":                 "slides.pdf",
+		"":                 "gopherence.pdf",
 		"a/b:c*d":          "abcd.pdf",
 		"Q3 — Review!!":    "Q3-Review.pdf",
-		"---":              "slides.pdf",
+		"---":              "gopherence.pdf",
 		"under_score-dash": "under_score-dash.pdf",
 	}
 	for in, want := range tests {

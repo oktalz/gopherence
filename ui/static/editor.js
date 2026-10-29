@@ -900,6 +900,20 @@ async function downloadExport(endpoint, btnId, label, fallbackName) {
   }
 }
 
+// openToolbarMenu opens a toolbar dropdown, flipping its list to the other
+// side of the button when it would run past the window. Lists open to the
+// right (insert pickers) or to the left (Present, Export, ⋯) by default, but
+// a toolbar wrapped onto two rows can put any button near either edge.
+function openToolbarMenu(m) {
+  const list = m.querySelector('.add-menu-list, .export-menu-list');
+  if (list) { list.style.left = ''; list.style.right = ''; }
+  m.classList.add('open');
+  if (!list) return;
+  const r = list.getBoundingClientRect();
+  if (r.left < 0) { list.style.left = '0'; list.style.right = 'auto'; }
+  else if (r.right > innerWidth) { list.style.left = 'auto'; list.style.right = '0'; }
+}
+
 // toast shows a brief, non-blocking confirmation at the bottom of the screen
 // (used for actions with no other visible result, e.g. "copied to clipboard").
 let toastTimer = null;
@@ -1066,16 +1080,16 @@ function currentVisibleIndex() {
 //   downloadHTML       — self-contained, offline HTML bundle (.zip)
 //   downloadPNG        — one PNG image per slide, zipped (server screenshots each)
 //   downloadPNGCurrent — just the current slide as a PNG (single-slide zip)
-const downloadPDF = () => downloadExport('/api/export/pdf', 'btn-export', 'PDF', 'slides.pdf');
-const downloadPDFSlim = () => downloadExport('/api/export/pdf?slim=1', 'btn-export', 'PDF', 'slides-slim.pdf');
-const downloadPDFCompact = () => downloadExport('/api/export/pdf?compact=1', 'btn-export', 'PDF', 'slides-compact.pdf');
-const downloadHTML = () => downloadExport('/api/export/html', 'btn-export', 'HTML', 'slides.zip');
-const downloadPNG = () => downloadExport('/api/export/png', 'btn-export', 'PNG', 'slides-png.zip');
+const downloadPDF = () => downloadExport('/api/export/pdf', 'btn-export', 'PDF', 'gopherence.pdf');
+const downloadPDFSlim = () => downloadExport('/api/export/pdf?slim=1', 'btn-export', 'PDF', 'gopherence-slim.pdf');
+const downloadPDFCompact = () => downloadExport('/api/export/pdf?compact=1', 'btn-export', 'PDF', 'gopherence-compact.pdf');
+const downloadHTML = () => downloadExport('/api/export/html', 'btn-export', 'HTML', 'gopherence.zip');
+const downloadPNG = () => downloadExport('/api/export/png', 'btn-export', 'PNG', 'gopherence-png.zip');
 const downloadPDFRange = async () => {
   const spec = await askPageRange();
   if (spec === null) return; // cancelled
   const q = spec ? '?range=' + encodeURIComponent(spec) : '';
-  downloadExport('/api/export/pdf' + q, 'btn-export', 'PDF', 'slides.pdf');
+  downloadExport('/api/export/pdf' + q, 'btn-export', 'PDF', 'gopherence.pdf');
 };
 const downloadPNGCurrent = () => {
   const n = currentVisibleIndex();
@@ -1088,10 +1102,10 @@ const downloadPNGCurrent = () => {
   downloadExport('/api/export/png?range=' + n, 'btn-export', 'PNG', 'slide.png');
 };
 
-// clearAction POSTs an editor-gated "clear" endpoint, with the Clear button as
-// its busy/feedback indicator. Destructive, so callers confirm first.
+// clearAction POSTs an editor-gated "clear" endpoint, with the ⋯ menu button
+// as its busy/feedback indicator. Destructive, so callers confirm first.
 async function clearAction(endpoint, label) {
-  const btn = $('btn-clear');
+  const btn = $('btn-more');
   const prev = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = 'Clearing…'; }
   let ok = false;
@@ -2339,6 +2353,7 @@ function buildElementNode(el) {
     case 'image':  fillImage(node, el);  break;
     case 'gif':    fillGIF(node, el);    break;
     case 'video':  fillVideo(node, el);  break;
+    case 'take':   fillTake(node, el);   break;
     case 'audio':  fillAudio(node, el);  break;
     case 'tts':    fillTTS(node, el);    break;
     case 'shape':  fillShape(node, el);  break;
@@ -2906,6 +2921,119 @@ function fillVideo(node, el) {
   // No native controls in editor; pointer events off so the canvas drag still works.
   v.style.pointerEvents = 'none';
   node.appendChild(v);
+}
+
+// fillTake shows a terminal recording's poster frame, rendered server-side by
+// go-take (the same frame the viewer shows before playing and print uses).
+// The player itself only runs in the viewer: it would fight canvas dragging.
+function fillTake(node, el) {
+  const c = el.content || {};
+  node.style.background = '#121314';
+  if (!c.src) {
+    node.style.display = 'flex';
+    node.style.alignItems = 'center';
+    node.style.justifyContent = 'center';
+    node.style.color = '#8b8f94';
+    node.style.font = '24px ui-monospace, monospace';
+    node.textContent = '▶ terminal recording (.take / .cast)';
+    return;
+  }
+  const q = new URLSearchParams({ src: c.src });
+  if (c.poster) q.set('poster', c.poster);
+  if (c.stopAt) q.set('stopAt', c.stopAt);
+  if (c.idleTimeLimit) q.set('idle', String(c.idleTimeLimit));
+  const img = document.createElement('img');
+  img.src = '/api/take/poster?' + q;
+  img.alt = '';
+  img.draggable = false;
+  img.style.cssText = 'width:100%;height:100%;object-fit:contain;display:block;pointer-events:none';
+  img.onerror = () => {
+    node.textContent = '⚠ cannot read recording: ' + c.src;
+    node.style.color = '#ff7b72';
+    node.style.font = '20px ui-monospace, monospace';
+    node.style.padding = '12px';
+  };
+  node.appendChild(img);
+}
+
+// takeTimeRow is a time field of a recording element: seconds, m:ss(.s) or
+// a marker label typed in, or a marker picked from the select next to it (filled by
+// fillTakeMarkers once the recording's markers are known).
+function takeTimeRow(id, label, value, placeholder, title) {
+  return `
+      <label style="margin-top:6px" for="${id}" title="${escAttr(title)}">${label}</label>
+      <div class="inline-pick" title="${escAttr(title)}">
+        <input type="text" id="${id}" value="${escAttr(value || '')}" placeholder="${escAttr(placeholder)}">
+        <select id="${id}-marker" class="c-take-marker" hidden style="max-width:45%">
+          <option value="">marker…</option>
+        </select>
+      </div>`;
+}
+
+// takeInfoCache holds GET /api/take/info results per recording and pause cap.
+const takeInfoCache = new Map();
+let takeMarkerLabels = null; // labels of the inspected recording; null = unknown
+
+function takeInfo(src, idle) {
+  const key = src + '\x00' + (idle || 0);
+  let p = takeInfoCache.get(key);
+  if (!p) {
+    const q = new URLSearchParams({ src });
+    if (idle) q.set('idle', String(idle));
+    p = fetch('/api/take/info?' + q).then(r => r.ok ? r.json() : null).catch(() => null);
+    takeInfoCache.set(key, p);
+    p.then(info => { if (!info) takeInfoCache.delete(key); });
+  }
+  return p;
+}
+
+function fmtTakeTime(t) {
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+}
+
+// fillTakeMarkers loads the markers of the recording c.src into the marker
+// selects of the open inspector (and the hint line under them).
+async function fillTakeMarkers(c) {
+  takeMarkerLabels = null;
+  const hint = $('c-take-markers-hint');
+  if (hint) hint.textContent = '';
+  const info = c.src ? await takeInfo(c.src, c.idleTimeLimit) : null;
+  // The inspector may have moved on while the request ran.
+  if (!$('c-take-markers-hint') || ($('c-src') && stripAssetPrefix($('c-src').value) !== c.src)) return;
+  const markers = (info && info.markers) || [];
+  takeMarkerLabels = info ? markers.map(m => m.label) : null;
+  document.querySelectorAll('select.c-take-marker').forEach(sel => {
+    sel.length = 1;
+    for (const m of markers) sel.add(new Option(m.label + '  (' + fmtTakeTime(m.t) + ')', m.label));
+    sel.hidden = markers.length === 0;
+  });
+  if (info) {
+    $('c-take-markers-hint').textContent = (markers.length
+      ? markers.length + ' marker' + (markers.length > 1 ? 's' : '')
+      : 'No markers in this recording (add them with gotake marker or in gotake edit)')
+      + ' · length ' + fmtTakeTime(info.duration);
+  }
+  checkTakeTimes();
+}
+
+// TAKE_TIME_RE matches the times render.TakeSeconds parses: seconds,
+// minutes:seconds or hours:minutes:seconds, each part a decimal.
+const TAKE_TIME_RE = /^(\d+\.?\d*|\.\d+)(:(\d+\.?\d*|\.\d+))*$/;
+
+// checkTakeTimes flags time fields holding neither a time nor a marker of
+// the recording (the player would ignore them; the poster falls back to the end).
+function checkTakeTimes() {
+  for (const id of ['c-start-at', 'c-stop-at', 'c-poster']) {
+    const f = $(id);
+    if (!f) continue;
+    const v = f.value.trim();
+    const lower = v.toLowerCase();
+    const bad = v !== '' && !TAKE_TIME_RE.test(v) && takeMarkerLabels !== null
+      && !takeMarkerLabels.some(l => l === v || l.toLowerCase() === lower);
+    f.style.outline = bad ? '2px solid #e5534b' : '';
+    f.title = bad ? 'No marker "' + v + '" in this recording' : '';
+  }
 }
 
 // audioDisplayMode mirrors render.go's audioDisplay() so the editor preview
@@ -5430,6 +5558,11 @@ function updateAlignBar() {
   });
   show($('btn-group'), n >= 2);
   show($('btn-ungroup'), sel.some(e => e.groupId));
+  const arrange = $('btn-arrange');
+  if (arrange) {
+    arrange.disabled = n === 0;
+    if (n === 0) $('arrange-menu').classList.remove('open');
+  }
 }
 
 function renderInspector() {
@@ -6471,7 +6604,7 @@ function targetSummary(el) {
   let snippet = '';
   if (t === 'text' && c.markdown) {
     snippet = String(c.markdown).split('\n')[0].slice(0, 24);
-  } else if ((t === 'image' || t === 'gif' || t === 'video') && c.src) {
+  } else if ((t === 'image' || t === 'gif' || t === 'video' || t === 'take') && c.src) {
     snippet = String(c.src).split('/').pop().slice(0, 24);
   } else if (t === 'code' && c.name) {
     snippet = String(c.name).slice(0, 24);
@@ -6883,6 +7016,41 @@ function contentEditorHTML(el) {
         <label><input type="checkbox" id="c-autoplay" ${c.autoplay ? 'checked' : ''}> Autoplay</label>
         <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
         <label><input type="checkbox" id="c-muted" ${c.muted ? 'checked' : ''}> Muted</label>
+      </div>
+      <div id="c-autoplay-delay-row" style="margin-top:6px;${c.autoplay ? '' : 'display:none;'}">
+        <label>Autoplay delay (ms) <input type="number" id="c-autoplay-delay" min="0" step="50" value="${c.autoplayDelay != null ? c.autoplayDelay : 500}" style="width:80px"></label>
+      </div>
+    `;
+    case 'take': return `
+      <label>Recording asset (.take or asciicast .cast)</label>
+      <div class="inline-pick">
+        <input type="text" id="c-src" value="${escAttr(c.src || '')}">
+        <button id="c-browse" type="button" title="Pick from assets/">Browse…</button>
+      </div>
+      <div style="margin-top:6px">
+        <label>Upload new</label>
+        <input type="file" id="c-upload" accept=".take,.cast">
+      </div>
+      ${takeTimeRow('c-start-at', 'Start at', c.startAt, '0',
+        'Where playback starts: seconds (12.5), minutes:seconds (0:14.8) or a marker of the recording')}
+      ${takeTimeRow('c-stop-at', 'Stop at', c.stopAt, 'end',
+        'Where playback pauses: seconds, minutes:seconds or a marker; play again to continue past it')}
+      ${takeTimeRow('c-poster', 'Poster at', c.poster, c.stopAt || 'end',
+        'Frame shown before playing, in the editor and in print/PDF: seconds, minutes:seconds or a marker. Empty = the stop point, else the end')}
+      <div id="c-take-markers-hint" class="empty-msg" style="margin-top:4px"></div>
+      <div style="margin-top:6px">
+        <button id="c-take-fit" type="button" ${c.src ? '' : 'disabled'}
+          title="Keep the width and set the height so the player fits the recording's terminal with no empty bands (the control bar counts)">Fit height to recording</button>
+        <span id="c-take-fit-msg" class="empty-msg"></span>
+      </div>
+      <div style="margin-top:6px">
+        <label>Speed <input type="number" id="c-speed" min="0.25" max="16" step="0.25" value="${c.speed || 1}" style="width:70px"></label>
+        <label title="Cap pauses to this many seconds; 0 = the recording's own limit">Max pause (s) <input type="number" id="c-idle" min="0" step="0.5" value="${c.idleTimeLimit || 0}" style="width:70px"></label>
+      </div>
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-controls" ${c.hideControls ? '' : 'checked'}> Controls</label>
+        <label><input type="checkbox" id="c-autoplay" ${c.autoplay ? 'checked' : ''}> Autoplay</label>
+        <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
       </div>
       <div id="c-autoplay-delay-row" style="margin-top:6px;${c.autoplay ? '' : 'display:none;'}">
         <label>Autoplay delay (ms) <input type="number" id="c-autoplay-delay" min="0" step="50" value="${c.autoplayDelay != null ? c.autoplayDelay : 500}" style="width:80px"></label>
@@ -9195,6 +9363,97 @@ function wireElementInspector(el) {
       $('c-loop').onchange     = () => { el.content.loop     = $('c-loop').checked;     markDirty(); };
       $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
       break;
+    case 'take': {
+      const setSrc = path => {
+        el.content.src = stripAssetPrefix(path);
+        $('c-src').value = el.content.src;
+        commitDirty(); renderCanvas(); fillTakeMarkers(el.content);
+      };
+      $('c-src').onchange = () => {
+        el.content.src = stripAssetPrefix($('c-src').value);
+        markDirty(); renderCanvas(); fillTakeMarkers(el.content);
+      };
+      $('c-browse').onclick = async () => {
+        const picked = await openAssetPicker({ mode: 'pick' });
+        if (picked) setSrc(picked);
+      };
+      $('c-upload').onchange = async () => {
+        const f = $('c-upload').files[0];
+        if (!f) return;
+        const path = await uploadFile(f);
+        if (path) setSrc(path);
+      };
+      // Time fields re-render the poster on change, not per keystroke: each
+      // value is a server round trip and half-typed labels don't resolve.
+      const timeField = (id, key) => {
+        $(id).onchange = () => {
+          const v = $(id).value.trim();
+          if (v) el.content[key] = v; else delete el.content[key];
+          markDirty(); renderCanvas();
+        };
+      };
+      timeField('c-start-at', 'startAt');
+      timeField('c-stop-at', 'stopAt');
+      timeField('c-poster', 'poster');
+      // Picking a marker fills its label into the field next to it.
+      for (const id of ['c-start-at', 'c-stop-at', 'c-poster']) {
+        $(id + '-marker').onchange = () => {
+          const v = $(id + '-marker').value;
+          $(id + '-marker').value = '';
+          if (!v) return;
+          $(id).value = v;
+          $(id).onchange();
+          checkTakeTimes();
+        };
+        $(id).addEventListener('input', checkTakeTimes);
+      }
+      fillTakeMarkers(el.content);
+      $('c-speed').onchange = () => {
+        const v = parseFloat($('c-speed').value);
+        if (v > 0 && v !== 1) el.content.speed = v; else delete el.content.speed;
+        markDirty();
+      };
+      $('c-idle').onchange = () => {
+        const v = parseFloat($('c-idle').value);
+        if (v > 0) el.content.idleTimeLimit = v; else delete el.content.idleTimeLimit;
+        markDirty(); renderCanvas();
+        fillTakeMarkers(el.content); // marker times shift with the pause cap
+      };
+      $('c-controls').onchange = () => {
+        if ($('c-controls').checked) delete el.content.hideControls; else el.content.hideControls = true;
+        markDirty();
+      };
+      $('c-take-fit').onclick = async () => {
+        const btn = $('c-take-fit'), msg = $('c-take-fit-msg');
+        btn.disabled = true;
+        msg.textContent = 'measuring…';
+        try {
+          const h = await SlidesTake.fitHeight(el.content, el.size.w, assetDisplayURL(el.content.src));
+          el.size.h = h;
+          // Same as images fitted to their ratio: corner resizes keep it.
+          el.lockRatio = true;
+          commitDirty(); renderCanvas(); renderInspector();
+        } catch (e) {
+          if ($('c-take-fit-msg') === msg) msg.textContent = '⚠ ' + (e && e.message || e);
+          btn.disabled = false;
+        }
+      };
+      $('c-autoplay').onchange = () => {
+        el.content.autoplay = $('c-autoplay').checked;
+        // Seed autoplayDelay from the visible input, as for video.
+        if (el.content.autoplay && el.content.autoplayDelay == null) {
+          el.content.autoplayDelay = parseInt($('c-autoplay-delay').value, 10) || 0;
+        }
+        $('c-autoplay-delay-row').style.display = el.content.autoplay ? '' : 'none';
+        markDirty();
+      };
+      $('c-autoplay-delay').oninput = () => {
+        el.content.autoplayDelay = parseInt($('c-autoplay-delay').value, 10) || 0;
+        markDirty();
+      };
+      $('c-loop').onchange = () => { el.content.loop = $('c-loop').checked; markDirty(); };
+      break;
+    }
     case 'audio':
       $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
       $('c-browse').onclick = async () => {
@@ -10019,6 +10278,7 @@ function addElement(type, opts) {
   if (type === 'image') { w = 512; h = 512; }                   // square placeholder
   if (type === 'container') { w = 800; h = 600; }
   if (type === 'video' || type === 'gif') { w = 960; h = 540; } // 16:9
+  if (type === 'take') { w = 1200; h = 720; }                   // 80x24 terminal + player bar
   if (type === 'audio') { w = 80;  h = 80; }                    // round play/pause button
   if (type === 'tts')   { w = 80;  h = 80; }                    // round play button
   if (type === 'chart')   { w = 900; h = 600; }                 // give axes room
@@ -10084,6 +10344,7 @@ function defaultContent(type) {
     case 'image': return { src: '', fit: 'contain' };
     case 'gif':   return { src: '', fit: 'contain' };
     case 'video': return { src: '', fit: 'contain', controls: true };
+    case 'take':  return { src: '' };
     case 'audio': return { src: '', controls: true, display: 'button' };
     case 'tts':   return { text: 'Hello from this slide.', rate: 1, pitch: 1, volume: 1 };
     case 'shape': return { shape: 'rect', fill: '#3366ff', radius: 16 };
@@ -11390,9 +11651,23 @@ window.addEventListener('DOMContentLoaded', () => {
   updateHistoryButtons(); // start disabled until a slide loads / edits happen
   $('btn-theme').onclick = toggleTheme;
   $('btn-assets').onclick = () => openAssetPicker({ mode: 'manage' });
-  // Export dropdown: toggle on the button, route each item, close on outside click.
+  // Toolbar dropdowns (Arrange, Insert pickers, Present, Export, ⋯) are
+  // exclusive: opening one closes the others, and any click outside closes
+  // them all. An item click closes its menu too (the click bubbles to document).
+  const closeToolbarMenus = () =>
+    document.querySelectorAll('.toolbar .open').forEach(m => m.classList.remove('open'));
+  const toggleToolbarMenu = (m, e) => {
+    e.stopPropagation();
+    const open = m.classList.contains('open');
+    closeToolbarMenus();
+    if (!open) openToolbarMenu(m);
+  };
+  document.addEventListener('click', closeToolbarMenus);
+  const presentMenu = $('present-menu');
+  $('btn-present').onclick = e => toggleToolbarMenu(presentMenu, e);
+  // Export dropdown: route each item.
   const exportMenu = $('export-menu');
-  $('btn-export').onclick = e => { e.stopPropagation(); exportMenu.classList.toggle('open'); };
+  $('btn-export').onclick = e => toggleToolbarMenu(exportMenu, e);
   exportMenu.querySelectorAll('[data-export]').forEach(b => {
     b.onclick = () => {
       exportMenu.classList.remove('open');
@@ -11407,20 +11682,18 @@ window.addEventListener('DOMContentLoaded', () => {
       }
     };
   });
-  document.addEventListener('click', () => exportMenu.classList.remove('open'));
-  // Clear dropdown: same toggle/route/close-on-outside-click pattern as Export.
-  const clearMenu = $('clear-menu');
-  $('btn-clear').onclick = e => { e.stopPropagation(); clearMenu.classList.toggle('open'); };
-  clearMenu.querySelectorAll('[data-clear]').forEach(b => {
+  // ⋯ menu: panels (Keys, History), theme, cache clearing, Admin. The panel
+  // and theme buttons keep their own handlers (wired by their init code).
+  const moreMenu = $('more-menu');
+  $('btn-more').onclick = e => toggleToolbarMenu(moreMenu, e);
+  moreMenu.querySelectorAll('[data-clear]').forEach(b => {
     b.onclick = () => {
-      clearMenu.classList.remove('open');
       switch (b.dataset.clear) {
         case 'history':  clearHistory(); break;
         case 'terminal': clearTerminalCache(); break;
       }
     };
   });
-  document.addEventListener('click', () => clearMenu.classList.remove('open'));
   // Restore theme preference.
   if (localStorage.getItem('slides.theme') === 'light') document.body.classList.add('light');
   $('deck-title').oninput = markDirty;
@@ -11429,10 +11702,8 @@ window.addEventListener('DOMContentLoaded', () => {
 
   // add-element menu + toolbar quick-add buttons (Text / Image / Shape / Table)
   const menu = $('add-menu');
-  // Close every open toolbar dropdown; toggle opens one exclusively.
-  const closeAddMenus = () =>
-    document.querySelectorAll('.toolbar .add-menu.open').forEach(m => m.classList.remove('open'));
-  const toggleMenu = m => { const open = m.classList.contains('open'); closeAddMenus(); if (!open) m.classList.add('open'); };
+  const closeAddMenus = closeToolbarMenus;
+  const toggleMenu = m => { const open = m.classList.contains('open'); closeToolbarMenus(); if (!open) openToolbarMenu(m); };
   $('btn-add-el').onclick = e => { e.stopPropagation(); toggleMenu(menu); };
   menu.querySelectorAll('[data-add]').forEach(b => {
     b.onclick = () => { addElement(b.dataset.add); closeAddMenus(); };
@@ -11480,6 +11751,7 @@ window.addEventListener('DOMContentLoaded', () => {
   });
   $('btn-add-table').onclick = e => { e.stopPropagation(); tgHighlight(0, 0); toggleMenu(tableMenu); };
   document.addEventListener('click', closeAddMenus);
+  $('btn-arrange').onclick = e => { e.stopPropagation(); toggleMenu($('arrange-menu')); };
   $('align-bar').querySelectorAll('button[data-align]').forEach(b => {
     b.onclick = () => alignSelection(b.dataset.align);
   });

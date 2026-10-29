@@ -55,7 +55,9 @@ html, body {
   --rail-w: 264px;
   --inspector-w: 336px;
   display: grid;
-  grid-template-rows: 44px 1fr;
+  /* auto: the toolbar wraps to a second row on narrow windows rather than
+   * pushing controls off-screen. */
+  grid-template-rows: auto 1fr;
   grid-template-columns: var(--rail-w) 5px 1fr 5px var(--inspector-w);
   grid-template-areas:
     "toolbar toolbar      toolbar toolbar          toolbar"
@@ -83,15 +85,26 @@ html, body {
   grid-area: toolbar;
   display: flex;
   align-items: center;
-  padding: 0 12px;
-  gap: 8px;
+  flex-wrap: wrap;
+  box-sizing: border-box;
+  min-height: 44px;
+  font-size: 13px;
+  padding: 4px 12px;
+  gap: 4px 5px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
 }
 
 .toolbar .title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-weight: 600;
-  margin-right: 12px;
+}
+.toolbar .title img { width: 24px; height: 24px; }
+/* The wordmark gives way first when space runs out; the icon stays. */
+@media (max-width: 1500px) {
+  .toolbar .title-text { display: none; }
 }
 
 .toolbar .deck-title {
@@ -101,7 +114,10 @@ html, body {
   padding: 4px 8px;
   border-radius: 4px;
   font: inherit;
-  width: 240px;
+  /* A wrapping flex row breaks lines on the basis width, before shrinking:
+   * keep it modest so the title doesn't push controls onto a second row. */
+  flex: 0 1 90px;
+  min-width: 80px;
 }
 
 .toolbar .deck-title:hover, .toolbar .deck-title:focus {
@@ -116,7 +132,8 @@ html, body {
   background: var(--bg-button);
   color: var(--fg);
   border: 1px solid var(--border-strong);
-  padding: 4px 10px;
+  padding: 4px 8px;
+  white-space: nowrap;
   border-radius: 4px;
   cursor: pointer;
   font: inherit;
@@ -141,16 +158,14 @@ html, body {
 .toolbar .play-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-left: 4px;
-  padding-left: 8px;
+  gap: 5px;
+  padding-left: 5px;
   border-left: 1px solid var(--border-strong);
 }
 
 .toolbar .dirty {
   color: #e0a040;
   font-size: 12px;
-  margin-left: 8px;
 }
 
 .toolbar .dirty.clean {
@@ -163,7 +178,6 @@ html, body {
 .presence-strip {
   display: inline-flex;
   gap: 4px;
-  margin-left: 8px;
 }
 .presence-avatar {
   width: 24px;
@@ -823,6 +837,17 @@ html, body {
 }
 .export-menu-list button:hover,
 .clear-menu-list button:hover { background: var(--bg-button-hover); }
+/* Links in the Present and ⋯ menus look like the menu's buttons. */
+.export-menu-list a {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  color: var(--fg);
+  padding: 8px 12px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.export-menu-list a:hover { background: var(--bg-button-hover); }
 .export-menu-sep { height: 1px; margin: 4px 6px; background: var(--border-strong); }
 
 .add-menu-list {
@@ -898,28 +923,13 @@ html, body {
 .table-grid .tg-cell.on { background: var(--accent); border-color: var(--accent); }
 .table-picker .tg-label { text-align: center; font-size: 12px; color: var(--fg-muted); }
 
-.align-bar {
-  display: flex;
-  gap: 2px;
-  margin-left: 6px;
-  padding-left: 6px;
-  border-left: 1px solid var(--border-strong);
+/* Arrange dropdown: align / distribute / group, two columns. Buttons that
+ * don't apply to the selection are display:none (updateAlignBar). */
+.add-menu.open .arrange-list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  min-width: 260px;
 }
-
-.align-bar button {
-  background: var(--bg-button);
-  color: var(--fg);
-  border: 1px solid var(--border-strong);
-  padding: 4px 8px;
-  border-radius: 3px;
-  cursor: pointer;
-  font: inherit;
-  font-size: 14px;
-  min-width: 28px;
-}
-
-.align-bar button:hover { background: var(--bg-button-hover); }
-.align-bar button:disabled { opacity: 0.35; cursor: not-allowed; }
 
 .inspector .grid-2 {
   display: grid;

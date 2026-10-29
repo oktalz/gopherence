@@ -375,7 +375,7 @@ func pdfFilename(title string) string { return deckSlug(title) + ".pdf" }
 
 // deckSlug turns a deck title into a filesystem-safe base name (no extension),
 // keeping alphanumerics and underscores, collapsing other runs to a single
-// dash, and falling back to "slides" when nothing usable remains.
+// dash, and falling back to "gopherence" when nothing usable remains.
 func deckSlug(title string) string {
 	var b strings.Builder
 	prevDash := false
@@ -394,7 +394,7 @@ func deckSlug(title string) string {
 	}
 	name := strings.Trim(b.String(), "-")
 	if name == "" {
-		name = "slides"
+		name = "gopherence"
 	}
 	return name
 }

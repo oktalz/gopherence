@@ -289,6 +289,10 @@ func prepareElement(el model.Element) decodedElement {
 		var c model.AudioContent
 		_ = json.Unmarshal(el.Content, &c)
 		de.content = c
+	case "take":
+		var c model.TakeContent
+		_ = json.Unmarshal(el.Content, &c)
+		de.content = c
 	case "tts":
 		var c model.TTSContent
 		_ = json.Unmarshal(el.Content, &c)
@@ -365,6 +369,8 @@ func renderElement(b io.Writer, d model.Deck, de decodedElement) {
 		renderVideo(b, el, v)
 	case model.AudioContent:
 		renderAudio(b, el, v)
+	case model.TakeContent:
+		renderTake(b, d, el, v)
 	case model.TTSContent:
 		renderTTS(b, el, v)
 	case model.ShapeContent:

@@ -66,6 +66,9 @@ type deps struct {
 	snapMu    sync.Mutex
 	snapshots map[string][]byte
 
+	// takes caches terminal-recording poster frames (see take.go).
+	takes takePosterCache
+
 	// Auth: tokens issued by /api/passcode/verify. Held in memory for the hot
 	// path, but mirrored to .auth-tokens.json (loadTokens on startup,
 	// persistTokens on mint / janitor / shutdown) so a server restart no longer
@@ -443,6 +446,8 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /api/asset/refs", d.viewerAPI(d.countAssetRefs))
 	mux.HandleFunc("GET /api/file", d.viewerAPI(d.readFile))
 	mux.HandleFunc("GET /api/terminal/output", d.viewerAPI(d.getTerminalOutput))
+	mux.HandleFunc("GET /api/take/poster", d.viewerAPI(d.getTakePoster))
+	mux.HandleFunc("GET /api/take/info", d.viewerAPI(d.getTakeInfo))
 	mux.HandleFunc("GET /api/code/terminal-file", d.viewerAPI(d.getTerminalFile))
 	mux.HandleFunc("GET /api/code/context-file", d.viewerAPI(d.getContextFile))
 	mux.HandleFunc("GET /api/code/terminal-files", d.viewerAPI(d.listTerminalFiles))
@@ -1354,6 +1359,7 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	deck.TmpFileReader = d.readTerminalFile
 	deck.TmpContextReader = d.readContextFile
 	deck.TerminalRunReader = d.readTerminalRun
+	deck.TakePoster = d.takePoster
 	var body strings.Builder
 	for i, sl := range visibleSlides {
 		body.WriteString(`<section class="page">`)
@@ -1374,7 +1380,7 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 
 	title := strings.TrimSpace(deck.Title)
 	if title == "" {
-		title = "slides"
+		title = "Gopherence" // same fallback as the viewer's tab title
 	}
 	prismTheme := deck.Theme.CodeTheme
 	if prismTheme == "" {
@@ -3615,6 +3621,7 @@ func (d *deps) renderSlide(w http.ResponseWriter, r *http.Request) {
 	deck.TmpFileReader = d.readTerminalFile
 	deck.TmpContextReader = d.readContextFile
 	deck.TerminalRunReader = d.readTerminalRun
+	deck.TakePoster = d.takePoster
 	if mode == "live" {
 		_, _ = io.WriteString(w, render.Slide(deck, sl))
 		return

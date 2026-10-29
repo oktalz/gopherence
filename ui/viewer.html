@@ -31,6 +31,7 @@
 <script src="/static/action-runtime.js"></script>
 <script src="/static/keybindings.js"></script>
 <script src="/static/mermaid-render.js"></script>
+<script src="/static/take-render.js"></script>
 <!--BUNDLE:JS-END-->
 <style>
   .slide-num {
@@ -1712,6 +1713,7 @@ async function renderCurrent(opts = {}) {
   if (slideIDs.length === 0) return;
   // Snapshot positions on the outgoing slide before it's replaced.
   captureMediaPositions(activeScaler);
+  if (window.SlidesTake) SlidesTake.capture(activeScaler);
   // SpeechSynthesis is global — cancel anything still speaking so it doesn't
   // bleed into the next slide.
   ttsStopAll();
@@ -1782,6 +1784,7 @@ async function renderCurrent(opts = {}) {
   if (target.querySelector('.el-qrcode')) {
     ensureQRCode().then(() => wireQRCodes(target)).catch(() => {});
   }
+  if (window.SlidesTake) SlidesTake.wire(target);
   if (target.querySelector('.el-chart')) {
     ensureChart().then(() => {
       if (window.Slides && window.Slides.chart) {
@@ -2026,6 +2029,7 @@ function isEditableTarget(el) {
 //     (which is the element-creation order the renderer emits).
 //   • every <audio> and <video>: call .play(). Browsers may reject without
 //     a prior user gesture; the keypress itself is one, so this is fine.
+//   • every terminal recording: replay it from its start point.
 function runActiveMedia() {
   const root = activeScaler;
   if (!root) return;
@@ -2050,6 +2054,8 @@ function runActiveMedia() {
   // first, so multiple widgets on one slide end up speaking the last one —
   // a SpeechSynthesis limitation, not something to paper over here.
   root.querySelectorAll('.tts-widget').forEach(w => ttsSpeak(w));
+  // Terminal recordings: restart from their start point.
+  if (window.SlidesTake) SlidesTake.playAll(root);
 }
 
 // ─── Slide-picker menu ───────────────────────────────────────────────────

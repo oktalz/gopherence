@@ -44,6 +44,7 @@ func (d *deps) exportHTML(w http.ResponseWriter, r *http.Request) {
 	deck.TmpFileReader = d.readTerminalFile
 	deck.TmpContextReader = d.readContextFile
 	deck.TerminalRunReader = d.readTerminalRun
+	deck.TakePoster = d.takePoster
 
 	slides := make([]htmlbundle.Slide, 0, len(deck.Slides))
 	for _, id := range deck.Slides {

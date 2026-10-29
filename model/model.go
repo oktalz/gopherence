@@ -65,6 +65,11 @@ type Deck struct {
 	// output without waiting for client-side JS. Returns (_, false) when no
 	// run has been recorded yet. Not persisted.
 	TerminalRunReader func(slideID, terminalElID string) (TerminalRunOutput, bool) `json:"-"`
+	// TakePoster, when non-nil, renders the poster frame of a terminal
+	// recording element as SVG. Used by renderTake so the editor, print and
+	// the viewer's first paint show the recording without the player.
+	// Returns (nil, false) when the recording can't be read. Not persisted.
+	TakePoster func(c TakeContent) ([]byte, bool) `json:"-"`
 }
 
 // Clone returns a copy of the deck the caller can mutate freely: the Slides
@@ -458,6 +463,26 @@ type VideoContent struct {
 	Loop          bool   `json:"loop,omitempty"`
 	Muted         bool   `json:"muted,omitempty"`
 	Poster        string `json:"poster,omitempty"`
+}
+
+// TakeContent is a terminal recording played by the gotake player
+// (github.com/oktalz/go-take). Src is a .take or asciicast (.cast) asset.
+// StartAt, StopAt and Poster take seconds ("12.5") or a marker label from
+// the recording, the same values the player's data attributes accept.
+// Poster is the frame shown before playback, in the editor and in
+// print/PDF; empty falls back to StopAt, then to the end of the recording.
+type TakeContent struct {
+	Src      string `json:"src"`
+	Autoplay bool   `json:"autoplay,omitempty"`
+	// AutoplayDelay — see VideoContent.AutoplayDelay.
+	AutoplayDelay int     `json:"autoplayDelay,omitempty"`
+	Loop          bool    `json:"loop,omitempty"`
+	HideControls  bool    `json:"hideControls,omitempty"`
+	Speed         float64 `json:"speed,omitempty"`         // 0 = 1x
+	IdleTimeLimit float64 `json:"idleTimeLimit,omitempty"` // cap pauses (s); 0 = the recording's own limit
+	StartAt       string  `json:"startAt,omitempty"`
+	StopAt        string  `json:"stopAt,omitempty"`
+	Poster        string  `json:"poster,omitempty"`
 }
 
 type AudioContent struct {
