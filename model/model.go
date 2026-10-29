@@ -200,6 +200,11 @@ type Theme struct {
 	FontSize   string `json:"fontSize,omitempty"`
 	Color      string `json:"color,omitempty"`
 	CodeTheme  string `json:"codeTheme,omitempty"`
+	// MermaidTheme / MermaidLook / MermaidLayout are the deck-wide defaults
+	// for mermaid elements that don't set their own (see MermaidOptions).
+	MermaidTheme  string `json:"mermaidTheme,omitempty"`
+	MermaidLook   string `json:"mermaidLook,omitempty"`
+	MermaidLayout string `json:"mermaidLayout,omitempty"`
 	// TerminalFontFamily / TerminalFontSize are the deck-wide defaults for
 	// terminal elements that don't set their own. Empty means "use the built-in
 	// default" (DefaultTerminalFontFamily / DefaultThemeFontSize). Terminals are
@@ -865,9 +870,37 @@ func ValidateNoNestedContainers(elements []Element) error {
 }
 
 type MermaidContent struct {
-	Source     string `json:"source"`
+	Source string `json:"source"`
+	// Theme, Look and Layout override the deck's Theme.Mermaid* defaults;
+	// empty inherits. Look is mermaid's "classic" | "neo" | "handDrawn";
+	// Layout is "dagre" | "elk" | "elk.<algorithm>" and only affects the
+	// graph types (flowchart, class, state, ER, ...). A frontmatter config
+	// block in Source overrides all three.
 	Theme      string `json:"theme,omitempty"`
+	Look       string `json:"look,omitempty"`
+	Layout     string `json:"layout,omitempty"`
 	Background string `json:"background,omitempty"`
+}
+
+// MermaidOptions resolves a mermaid element's theme, look and layout:
+// element value > deck Theme.Mermaid* > built-in. The built-in theme is
+// "default"; an empty look/layout is left for the client renderer, which
+// keeps the pre-mermaid-12 defaults (classic look, dagre for the diagram
+// types that moved to ELK, each type's own layout otherwise).
+func MermaidOptions(deck Deck, c MermaidContent) (theme, look, layout string) {
+	theme = firstNonEmpty(c.Theme, deck.Theme.MermaidTheme, "default")
+	look = firstNonEmpty(c.Look, deck.Theme.MermaidLook)
+	layout = firstNonEmpty(c.Layout, deck.Theme.MermaidLayout)
+	return theme, look, layout
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 type URLContent struct {

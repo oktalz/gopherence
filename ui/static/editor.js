@@ -3630,7 +3630,49 @@ function fillMermaid(node, el) {
   host.style.overflow = 'hidden';
   host.style.pointerEvents = 'none';
   node.appendChild(host);
-  renderMermaidInto(host, c.source, c.theme);
+  renderMermaidInto(host, c.source, mermaidOptions(c));
+}
+
+// mermaidOptions mirrors model.MermaidOptions: element value > deck
+// theme.mermaid* > built-in (empty look/layout left to mermaid-render.js).
+function mermaidOptions(c) {
+  const t = state.deck?.theme || {};
+  return {
+    theme: c.theme || t.mermaidTheme || 'default',
+    look: c.look || t.mermaidLook || '',
+    layout: c.layout || t.mermaidLayout || '',
+  };
+}
+
+// Choices for the mermaid theme / look / layout pickers. The empty value is
+// the inherit sentinel: "Deck default" on an element, "Default" on the deck.
+const MERMAID_THEMES = ['default', 'dark', 'forest', 'neutral', 'base', 'neo', 'neo-dark', 'redux', 'redux-dark', 'redux-color', 'redux-dark-color'];
+const MERMAID_LOOKS = [
+  { value: 'classic', label: 'Classic' },
+  { value: 'neo', label: 'Neo' },
+  { value: 'handDrawn', label: 'Hand-drawn' },
+];
+const MERMAID_LAYOUTS = [
+  { value: 'dagre', label: 'Dagre' },
+  { value: 'elk', label: 'ELK' },
+  { value: 'elk.mrtree', label: 'ELK tree' },
+  { value: 'elk.stress', label: 'ELK stress' },
+  { value: 'elk.force', label: 'ELK force' },
+  { value: 'elk.radial', label: 'ELK radial' },
+];
+
+// mermaidOptionsHTML builds <option> markup; `inheritLabel` names the empty
+// sentinel option. A stored value missing from the list (set via the API or
+// frontmatter-era decks) is kept as an extra option so it isn't dropped.
+function mermaidOptionsHTML(list, selected, inheritLabel) {
+  const items = list.map(o => typeof o === 'string' ? { value: o, label: o } : o);
+  const sel = selected || '';
+  if (sel && !items.some(o => o.value === sel)) items.push({ value: sel, label: sel });
+  let html = `<option value="" ${sel === '' ? 'selected' : ''}>${escHTML(inheritLabel)}</option>`;
+  for (const o of items) {
+    html += `<option value="${escAttr(o.value)}" ${sel === o.value ? 'selected' : ''}>${escHTML(o.label)}</option>`;
+  }
+  return html;
 }
 
 // mathEffectiveColor / mathEffectiveBackground return what an unset
@@ -6146,6 +6188,17 @@ function deckSettingsHTML(d) {
         <button type="button" id="d-theme-code-next" class="theme-arrow" title="Next theme">›</button>
       </div>
     </div></div>
+    <div class="row" style="margin-top:6px">
+      <div style="flex:1"><label>Mermaid theme</label>
+        <select id="d-mermaid-theme">${mermaidOptionsHTML(MERMAID_THEMES.filter(t => t !== 'default'), d.theme?.mermaidTheme, 'default')}</select></div>
+      <div style="flex:1"><label>Mermaid look</label>
+        <select id="d-mermaid-look">${mermaidOptionsHTML(MERMAID_LOOKS.filter(o => o.value !== 'classic'), d.theme?.mermaidLook, 'Classic')}</select></div>
+      <div style="flex:1"><label>Mermaid layout</label>
+        <select id="d-mermaid-layout">${mermaidOptionsHTML(MERMAID_LAYOUTS, d.theme?.mermaidLayout, 'Auto')}</select></div>
+    </div>
+    <div class="row"><div style="flex:1">
+      <div class="empty-msg">Deck-wide defaults for <code>mermaid</code> elements left on "Deck default". Auto layout keeps dagre for flowchart/class/state/ER and each other diagram type's own layout.</div>
+    </div></div>
     <div class="row" style="margin-top:6px"><div style="flex:1">
       <label>Canvas Format</label>
       <select id="d-canvas-size">
@@ -6340,6 +6393,14 @@ function wireDeckSettings() {
     markDirty(); renderCanvas();
   };
   wireSelectArrows('d-theme-code', 'd-theme-code-prev', 'd-theme-code-next');
+  for (const [id, key] of [['d-mermaid-theme', 'mermaidTheme'], ['d-mermaid-look', 'mermaidLook'], ['d-mermaid-layout', 'mermaidLayout']]) {
+    $(id).onchange = () => {
+      d.theme = d.theme || {};
+      const v = $(id).value;
+      if (v) d.theme[key] = v; else delete d.theme[key];
+      markDirty(); renderCanvas();
+    };
+  }
   $('d-canvas-size').onchange = () => rescaleCanvasFromPicker(d);
   $('d-show-num').onchange = () => { d.showSlideNumbers = $('d-show-num').checked; markDirty(); };
   $('d-tc-persist').onchange = () => {
@@ -7327,15 +7388,22 @@ function contentEditorHTML(el) {
       <div class="grid-2" style="margin-top:6px">
         <div>
           <label>Theme</label>
-          <select id="c-theme">
-            <option value="default" ${(!c.theme || c.theme === 'default') ? 'selected' : ''}>default</option>
-            <option value="dark" ${c.theme === 'dark' ? 'selected' : ''}>dark</option>
-            <option value="forest" ${c.theme === 'forest' ? 'selected' : ''}>forest</option>
-            <option value="neutral" ${c.theme === 'neutral' ? 'selected' : ''}>neutral</option>
-            <option value="base" ${c.theme === 'base' ? 'selected' : ''}>base</option>
-          </select>
+          <select id="c-theme">${mermaidOptionsHTML(MERMAID_THEMES, c.theme, 'Deck default')}</select>
         </div>
         <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '', 'e.g. #ffffff or transparent')}</div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Look</label>
+          <select id="c-look">${mermaidOptionsHTML(MERMAID_LOOKS, c.look, 'Deck default')}</select>
+        </div>
+        <div>
+          <label>Layout</label>
+          <select id="c-layout">${mermaidOptionsHTML(MERMAID_LAYOUTS, c.layout, 'Deck default')}</select>
+        </div>
+      </div>
+      <div style="margin-top:6px;font-size:12px;color:#888">
+        Layout applies to flowchart, class, state, ER and similar graph diagrams. A <code>---</code> config block in the source overrides these.
       </div>
       <div style="margin-top:6px;font-size:12px;color:#888">
         Examples: <code>flowchart LR; A--&gt;B</code>, <code>sequenceDiagram</code>, <code>classDiagram</code>, <code>gantt</code>.
@@ -9760,7 +9828,13 @@ function wireElementInspector(el) {
       break;
     case 'mermaid':
       $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
-      $('c-theme').onchange = () => { el.content.theme = $('c-theme').value; markDirty(); renderCanvas(); };
+      for (const [id, key] of [['c-theme', 'theme'], ['c-look', 'look'], ['c-layout', 'layout']]) {
+        $(id).onchange = () => {
+          const v = $(id).value;
+          if (v) el.content[key] = v; else delete el.content[key];
+          markDirty(); renderCanvas();
+        };
+      }
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       break;
     case 'qrcode':
@@ -10364,7 +10438,6 @@ function defaultContent(type) {
     };
     case 'mermaid': return {
       source: 'flowchart LR\n  A[Start] --> B{Decide}\n  B -->|Yes| C[OK]\n  B -->|No| D[Stop]',
-      theme: 'default',
       background: '',
     };
     case 'qrcode': return {

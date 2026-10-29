@@ -83,15 +83,16 @@ window.SlidesMermaid = (function () {
 
   // renderSVG runs one mermaid.render with a fresh site config. initialize()
   // resets to defaults each call, so per-render config never leaks.
-  // look/layout pin the pre-12 defaults (classic + dagre): mermaid 12 switched
-  // to the neo look and ELK, which would recolour and re-lay out existing
-  // diagrams. layout is only set for the diagram types that moved to ELK —
-  // a mindmap treats any site-level layout as an explicit request and drops
-  // its cose-bilkent default for it. A source can still opt in via
-  // frontmatter (`config: {layout: elk, look: neo}`) or an init directive.
-  function renderSVG(id, source, theme, gantt) {
-    const cfg = { startOnLoad: false, securityLevel: 'strict', theme: theme || 'default', look: 'classic', fontFamily: FONT_FAMILY };
-    if (ELK_DEFAULT_TYPES.test(diagramKeyword(source))) cfg.layout = 'dagre';
+  // `opts` is the resolved element/deck {theme, look, layout}. An unset look
+  // is classic. layout only reaches the graph diagram types that moved to ELK
+  // in mermaid 12, defaulting to dagre there — the pre-12 defaults, so
+  // existing diagrams don't re-lay out or recolour. Other types get no layout
+  // at all: a mindmap treats any site-level layout as an explicit request and
+  // drops its cose-bilkent default for it. Frontmatter / init directives in
+  // the source still override all of this.
+  function renderSVG(id, source, opts, gantt) {
+    const cfg = { startOnLoad: false, securityLevel: 'strict', theme: opts.theme || 'default', look: opts.look || 'classic', fontFamily: FONT_FAMILY };
+    if (ELK_DEFAULT_TYPES.test(diagramKeyword(source))) cfg.layout = opts.layout || 'dagre';
     if (gantt) cfg.gantt = gantt;
     mermaid.initialize(cfg);
     return mermaid.render(id, source).then(r => r.svg);
@@ -105,17 +106,17 @@ window.SlidesMermaid = (function () {
   // SVG fills the box when scaled to fit. If the first pass comes back at a
   // width we didn't ask for, the source pins gantt.useWidth itself — the
   // author took control, keep their layout.
-  function renderFitted(id, source, theme, host) {
+  function renderFitted(id, source, opts, host) {
     const box = boxSize(host);
     const W = Math.round(box.w), H = Math.round(box.h);
-    if (!(W > 0) || !(H > 0)) return renderSVG(id, source, theme);
-    return renderSVG(id, source, theme, { useWidth: W }).then(first => {
+    if (!(W > 0) || !(H > 0)) return renderSVG(id, source, opts);
+    return renderSVG(id, source, opts, { useWidth: W }).then(first => {
       if (!isGanttSVG(first)) return first;
       const vb = viewBoxOf(first);
       if (!vb || !(vb.h > 0) || Math.abs(vb.w - W) > 1) return first;
       const fit = Math.round(Math.min(GANTT_MAX_WIDTH, Math.max(GANTT_MIN_WIDTH, vb.h * W / H)));
       if (fit === W) return first;
-      return renderSVG(id + '-fit', source, theme, { useWidth: fit });
+      return renderSVG(id + '-fit', source, opts, { useWidth: fit });
     });
   }
 
@@ -139,22 +140,25 @@ window.SlidesMermaid = (function () {
   // render draws `source` into `host` (the .el-mermaid-render div sized to the
   // element box). Resolves once the SVG — or the error text — is in the DOM;
   // it never rejects, so callers that gate on it (print readiness) can't hang
-  // on a bad diagram. `idPrefix` keeps SVG ids unique per surface.
-  function render(host, source, theme, idPrefix) {
+  // on a bad diagram. `idPrefix` keeps SVG ids unique per surface. `opts` is
+  // {theme, look, layout} (empty = built-in default); a bare string is taken
+  // as the theme.
+  function render(host, source, opts, idPrefix) {
+    if (typeof opts === 'string' || !opts) opts = { theme: opts || '' };
     if (!window.mermaid) {
       host.textContent = '[mermaid library not loaded]';
       return Promise.resolve();
     }
     const id = (idPrefix || 'mermaid-') + (++seq);
     return fontsReady()
-      .then(() => renderFitted(id, source, theme, host))
+      .then(() => renderFitted(id, source, opts, host))
       .then(svg => placeSVG(host, svg))
       .catch(err => showError(host, err));
   }
 
   // wire renders every not-yet-wired .el-mermaid under root — the server
   // markup: a hidden .el-mermaid-source next to the .el-mermaid-render host,
-  // theme on data-mermaid-theme. Resolves when all of them have settled.
+  // theme/look/layout on data-mermaid-*. Resolves when all of them have settled.
   function wire(root, idPrefix) {
     if (!window.mermaid || !root) return Promise.resolve();
     const waits = [];
@@ -164,7 +168,11 @@ window.SlidesMermaid = (function () {
       const src = node.querySelector('.el-mermaid-source');
       const host = node.querySelector('.el-mermaid-render');
       if (!src || !host) return;
-      waits.push(render(host, src.textContent || '', node.dataset.mermaidTheme || 'default', idPrefix));
+      waits.push(render(host, src.textContent || '', {
+        theme: node.dataset.mermaidTheme || '',
+        look: node.dataset.mermaidLook || '',
+        layout: node.dataset.mermaidLayout || '',
+      }, idPrefix));
     });
     return Promise.all(waits);
   }

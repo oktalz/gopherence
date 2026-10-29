@@ -388,7 +388,7 @@ func renderElement(b io.Writer, d model.Deck, de decodedElement) {
 	case model.TerminalContent:
 		renderTerminal(b, d, el, v)
 	case model.MermaidContent:
-		renderMermaid(b, el, v)
+		renderMermaid(b, d, el, v)
 	case model.QRCodeContent:
 		renderQRCode(b, el, v)
 	case model.ContainerContent:
@@ -1537,15 +1537,20 @@ func renderEmbed(b io.Writer, el model.Element, c model.EmbedContent) {
 	_, _ = io.WriteString(b, `" style="width:100%;height:100%;border:0;"></iframe></div>`)
 }
 
-func renderMermaid(b io.Writer, el model.Element, c model.MermaidContent) {
-	theme := c.Theme
-	if theme == "" {
-		theme = "default"
-	}
+func renderMermaid(b io.Writer, d model.Deck, el model.Element, c model.MermaidContent) {
+	theme, look, layout := model.MermaidOptions(d, c)
 	_, _ = io.WriteString(b, `<div class="el el-mermaid"`)
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` data-mermaid-theme="`)
 	writeEsc(b, theme)
+	if look != "" {
+		_, _ = io.WriteString(b, `" data-mermaid-look="`)
+		writeEsc(b, look)
+	}
+	if layout != "" {
+		_, _ = io.WriteString(b, `" data-mermaid-layout="`)
+		writeEsc(b, layout)
+	}
 	_, _ = io.WriteString(b, `" style="`)
 	writeElementStyle(b, el)
 	if c.Background != "" {
