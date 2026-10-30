@@ -1498,7 +1498,9 @@ func renderIframe(b io.Writer, el model.Element, c model.IframeContent) {
 func renderMath(b io.Writer, d model.Deck, el model.Element, c model.MathContent) {
 	_, _ = io.WriteString(b, `<div class="el el-math"`)
 	writeAnimAttrs(b, el)
-	_, _ = io.WriteString(b, ` data-display-mode="`)
+	_, _ = io.WriteString(b, ` data-engine-version="`)
+	writeEsc(b, c.EngineVersion)
+	_, _ = io.WriteString(b, `" data-display-mode="`)
 	if c.DisplayMode {
 		_, _ = io.WriteString(b, `1`)
 	} else {
@@ -1551,6 +1553,10 @@ func renderMermaid(b io.Writer, d model.Deck, el model.Element, c model.MermaidC
 		_, _ = io.WriteString(b, `" data-mermaid-layout="`)
 		writeEsc(b, layout)
 	}
+	// The engine version the source was written for ("" = before tracking),
+	// so after a mermaid bump the page says what each diagram targeted.
+	_, _ = io.WriteString(b, `" data-engine-version="`)
+	writeEsc(b, c.EngineVersion)
 	_, _ = io.WriteString(b, `" style="`)
 	writeElementStyle(b, el)
 	if c.Background != "" {

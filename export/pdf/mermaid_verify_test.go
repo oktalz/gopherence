@@ -9,7 +9,10 @@ package pdf
 //	GOPHERENCE_VERIFY_URL=http://127.0.0.1:8099 go test ./export/pdf -run TestMermaidVerify -v
 //
 // GOPHERENCE_VERIFY_SHOTS=<dir> also saves mermaid-<n>-<type>.png per slide,
-// for comparing a library bump against the previous version.
+// for comparing a library bump against the previous version. Each element is
+// reported with the mermaid version it was written for (content.engineVersion,
+// "pre-tracking" when unstamped), so after a major bump a failure says which
+// version's syntax broke.
 //
 // Skipped unless GOPHERENCE_VERIFY_URL is set. Not meant for CI.
 
@@ -24,17 +27,18 @@ import (
 	"time"
 
 	"github.com/oktalz/gopherence/environment"
+	"github.com/oktalz/gopherence/model"
 )
 
 const mermaidProbeJS = `(() => {
   const hosts = [...document.querySelectorAll('.el-mermaid')];
   return JSON.stringify({
-    version: (window.mermaid && mermaid.version) ? (typeof mermaid.version === 'function' ? '' : mermaid.version) : '',
     errs: window.__errs || [],
     els: hosts.map(h => {
       const svg = h.querySelector('svg');
       const vb = svg ? (svg.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number) : [];
       return {
+        v: h.dataset.engineVersion || '',
         type: svg ? (svg.getAttribute('aria-roledescription') || '') : '',
         w: vb[2] || 0, h: vb[3] || 0,
         text: svg ? svg.querySelectorAll('text, foreignObject').length : 0,
@@ -94,9 +98,9 @@ func TestMermaidVerify(t *testing.T) {
 			t.Fatalf("slide %d probe: %v", i, err)
 		}
 		var p struct {
-			Version string   `json:"version"`
-			Errs    []string `json:"errs"`
-			Els     []struct {
+			Errs []string `json:"errs"`
+			Els  []struct {
+				V    string  `json:"v"`
 				Type string  `json:"type"`
 				W    float64 `json:"w"`
 				H    float64 `json:"h"`
@@ -112,14 +116,15 @@ func TestMermaidVerify(t *testing.T) {
 		typ := "none"
 		for j, e := range p.Els {
 			typ = e.Type
-			t.Logf("slide %d el %d: type=%q viewBox=%.0fx%.0f labels=%d", i, j, e.Type, e.W, e.H, e.Text)
+			at := fmt.Sprintf("slide %d el %d (written for mermaid %s, bundled %s)", i, j, engineLabel(e.V), model.Engines["mermaid"].Version)
+			t.Logf("%s: type=%q viewBox=%.0fx%.0f labels=%d", at, e.Type, e.W, e.H, e.Text)
 			switch {
 			case e.Type == "":
-				t.Errorf("slide %d el %d: no SVG rendered", i, j)
+				t.Errorf("%s: no SVG rendered", at)
 			case e.Type == "error":
-				t.Errorf("slide %d el %d: mermaid error diagram", i, j)
+				t.Errorf("%s: mermaid error diagram", at)
 			case e.W <= 0 || e.H <= 0:
-				t.Errorf("slide %d el %d: empty viewBox", i, j)
+				t.Errorf("%s: empty viewBox", at)
 			}
 		}
 		if shots != "" {
@@ -131,4 +136,12 @@ func TestMermaidVerify(t *testing.T) {
 		}
 		b.closePage(targetID)
 	}
+}
+
+// engineLabel renders a stamped engine version for test output.
+func engineLabel(v string) string {
+	if v == "" {
+		return "pre-tracking"
+	}
+	return v
 }

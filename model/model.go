@@ -642,6 +642,9 @@ type MathContent struct {
 	FontSize    string `json:"fontSize,omitempty"`
 	Color       string `json:"color,omitempty"`
 	Background  string `json:"background,omitempty"`
+	// EngineVersion is the KaTeX version the LaTeX was written for,
+	// stamped by the store (see Engines).
+	EngineVersion string `json:"engineVersion,omitempty"`
 }
 
 // IframeContent points at an external URL and renders it as one of the
@@ -880,6 +883,9 @@ type MermaidContent struct {
 	Look       string `json:"look,omitempty"`
 	Layout     string `json:"layout,omitempty"`
 	Background string `json:"background,omitempty"`
+	// EngineVersion is the mermaid version the source was written for,
+	// stamped by the store (see Engines).
+	EngineVersion string `json:"engineVersion,omitempty"`
 }
 
 // MermaidOptions resolves a mermaid element's theme, look and layout:

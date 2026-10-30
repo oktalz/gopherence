@@ -9,7 +9,9 @@ package pdf
 //	GOPHERENCE_VERIFY_URL=http://127.0.0.1:8099 go test ./export/pdf -run TestMathVerify -v
 //
 // GOPHERENCE_VERIFY_SHOTS=<dir> also saves math-<n>.png per slide, for
-// comparing a library bump against the previous version.
+// comparing a library bump against the previous version. Math elements are
+// reported with the KaTeX version they were written for (content.engineVersion);
+// inline $…$ in text isn't stamped.
 //
 // Skipped unless GOPHERENCE_VERIFY_URL is set. Not meant for CI.
 
@@ -24,6 +26,7 @@ import (
 	"time"
 
 	"github.com/oktalz/gopherence/environment"
+	"github.com/oktalz/gopherence/model"
 )
 
 const mathProbeJS = `(() => {
@@ -35,6 +38,7 @@ const mathProbeJS = `(() => {
     errs: window.__errs || [],
     fonts,
     els: hosts.map(h => ({
+      v: h.classList.contains('el-math-inline') ? 'inline' : (h.closest('.el-math').dataset.engineVersion || ''),
       katex: !!h.querySelector('.katex, [class*="katex"]'),
       error: !!h.querySelector('.katex-error, [class*="katex-error"]') || /^Math error/.test(h.textContent),
       w: h.getBoundingClientRect().width,
@@ -96,6 +100,7 @@ func TestMathVerify(t *testing.T) {
 			Errs    []string `json:"errs"`
 			Fonts   []string `json:"fonts"`
 			Els     []struct {
+				V     string  `json:"v"`
 				Katex bool    `json:"katex"`
 				Error bool    `json:"error"`
 				W     float64 `json:"w"`
@@ -106,6 +111,9 @@ func TestMathVerify(t *testing.T) {
 			t.Fatalf("slide %d: decode %q: %v", i, raw, err)
 		}
 		t.Logf("slide %d: katex %s, fonts %v", i, p.Version, p.Fonts)
+		if p.Version != "" && p.Version != model.Engines["math"].Version {
+			t.Errorf("page runs KaTeX %s, model.Engines says %s", p.Version, model.Engines["math"].Version)
+		}
 		for _, e := range p.Errs {
 			t.Errorf("slide %d: page error: %s", i, e)
 		}
@@ -115,14 +123,15 @@ func TestMathVerify(t *testing.T) {
 			}
 		}
 		for j, e := range p.Els {
-			t.Logf("slide %d el %d: w=%.0f %q", i, j, e.W, e.Text)
+			at := fmt.Sprintf("slide %d el %d (written for KaTeX %s, bundled %s)", i, j, engineLabel(e.V), model.Engines["math"].Version)
+			t.Logf("%s: w=%.0f %q", at, e.W, e.Text)
 			switch {
 			case e.Error:
-				t.Errorf("slide %d el %d: render error: %q", i, j, e.Text)
+				t.Errorf("%s: render error: %q", at, e.Text)
 			case !e.Katex:
-				t.Errorf("slide %d el %d: no KaTeX output", i, j)
+				t.Errorf("%s: no KaTeX output", at)
 			case e.W <= 0:
-				t.Errorf("slide %d el %d: zero width", i, j)
+				t.Errorf("%s: zero width", at)
 			}
 		}
 		if shots != "" {

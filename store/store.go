@@ -800,6 +800,10 @@ func (s *Store) writeSlideLocked(sl model.Slide) (model.Slide, error) {
 		sl.Elements = []model.Element{}
 	}
 	sl.Version = s.readSlideVersion(sl.ID) + 1
+	model.StampEngineVersions(&sl, func() model.Slide {
+		prev, _ := s.readSlideFromDisk(sl.ID) // missing → zero slide: every element is new
+		return prev
+	})
 	if err := writeJSONAtomicInRoot(s.slidesRoot, sl.ID+".json", sl); err != nil {
 		return sl, err
 	}
