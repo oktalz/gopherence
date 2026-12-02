@@ -19,8 +19,15 @@ const readyPollInterval = 50 * time.Millisecond
 
 // newPage opens a fresh about:blank target and attaches a flattened session to
 // it. Returns the targetId (for closeTarget) and sessionId (for page calls).
+//
+// Each target gets its own window (newWindow). As tabs of one shared window,
+// only the foreground tab is rendered normally: when several slides render
+// concurrently (CaptureBatch), Page.captureScreenshot on the others could
+// return a frame whose raster tiles were not painted yet — partly drawn or
+// all-white PNGs, a few per bulk export. Separate windows render in parallel,
+// which also makes the concurrent export actually faster.
 func (b *browser) newPage(ctx context.Context) (targetID, sessionID string, err error) {
-	res, err := b.cdp.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"})
+	res, err := b.cdp.call(ctx, "", "Target.createTarget", map[string]any{"url": "about:blank", "newWindow": true})
 	if err != nil {
 		return "", "", err
 	}

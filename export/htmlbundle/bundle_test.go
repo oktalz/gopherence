@@ -170,3 +170,47 @@ func keys(m map[string][]byte) []string {
 	}
 	return out
 }
+
+// A deck grammar in assets/ lands where the autoloader looks for it and
+// replaces (not duplicates) a built-in component of the same name.
+func TestBuild_DeckPrismGrammars(t *testing.T) {
+	in := Input{
+		IndexHTML: []byte(fakeViewer),
+		StaticFS: fstest.MapFS{
+			"prism/components/prism-go.min.js":   {Data: []byte("builtin go")},
+			"prism/components/prism-yaml.min.js": {Data: []byte("builtin yaml")},
+		},
+		AssetsFS: fstest.MapFS{
+			"prism-haproxy.js":  {Data: []byte("deck haproxy")},
+			"prism/prism-go.js": {Data: []byte("deck go")},
+			"img/prism-skip.js": {Data: []byte("not a grammar dir")},
+		},
+	}
+	var buf bytes.Buffer
+	if err := Build(&buf, in); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	got := map[string][]string{}
+	for _, f := range zr.File {
+		rc, _ := f.Open()
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		got[f.Name] = append(got[f.Name], string(b))
+	}
+	for name, want := range map[string]string{
+		"static/prism/components/prism-haproxy.min.js": "deck haproxy",
+		"static/prism/components/prism-go.min.js":      "deck go",
+		"static/prism/components/prism-yaml.min.js":    "builtin yaml",
+	} {
+		if len(got[name]) != 1 || got[name][0] != want {
+			t.Errorf("%s = %q, want exactly one %q", name, got[name], want)
+		}
+	}
+	if _, ok := got["static/prism/components/prism-skip.min.js"]; ok {
+		t.Error("grammar outside assets/ and assets/prism/ was bundled")
+	}
+}

@@ -1,0 +1,207 @@
+<p align="center">
+  <img src="logo/gopherence-wordmark-white.svg" alt="Gopherence" width="420">
+</p>
+
+Gopherence is a self-hosted slide app in a single Go binary. Point it at a deck
+directory and you get an editor, a viewer, a presenter window and exports
+(PDF, PNG, offline HTML) — all served from one process, with the UI embedded.
+
+Slides are positioned elements on a fixed 1920×1080 canvas, closer to a
+design tool than to markdown-to-slides. Besides text, images and shapes, a
+slide can hold live code, a server-side terminal, charts, Mermaid diagrams,
+KaTeX math and more.
+
+## Quick start
+
+Requires Go 1.27+.
+
+```sh
+go build -o gopherence .
+./gopherence --dir ./my-deck
+```
+
+An empty or missing directory becomes a new deck. On first start the server
+prints a generated passcode **once**:
+
+```
+gopherence: generated initial passcode for this deck.
+gopherence:   username: alice
+gopherence:   passcode: 3q9X…
+```
+
+Open <http://127.0.0.1:8080/editor>, log in with it, and start building.
+
+| Page | What it is |
+| --- | --- |
+| `/` | Viewer — what the audience sees |
+| `/presenter` | Current + next slide, speaker notes, timer |
+| `/editor` | The deck editor |
+| `/admin` | Users, viewer access, live connections |
+| `/print` | Every slide on its own page |
+
+## Running a deck from git or an archive
+
+Instead of a local directory, a deck can come from a git repository or a
+`.tar.gz`. It is fetched into a temporary directory, served from there, and
+deleted when the server stops.
+
+```sh
+# Clone (shallow) and serve
+gopherence --git https://github.com/you/talks.git
+gopherence --git git@github.com:you/talks.git --git-ref v1.2
+
+# Unpack and serve — a local file, a URL, or stdin
+gopherence --archive my-talk.tar.gz
+gopherence --archive https://example.com/my-talk.tar.gz
+curl -s https://example.com/my-talk.tar.gz | gopherence --archive -
+```
+
+A repository or archive may contain several decks (any directory with a
+`deck.json`). If there is exactly one it is used automatically; otherwise pick
+one with `--deck-path talks/go-2026`, or choose from a list when running in a
+terminal.
+
+Things to know:
+
+- **Edits are not saved back.** Changes live in the temporary copy and are
+  lost on exit. Use *Export → Raw deck (.tar.gz)* to keep them.
+- **Credentials never come from the source.** Any committed passcode, user or
+  token files are removed and a fresh passcode is generated.
+- `--git` uses the `git` binary on `PATH` (and its credential helpers / SSH
+  keys for private repos). `--git-ref` takes a branch or tag.
+- Archives are treated as untrusted: paths escaping the archive are rejected,
+  symlinks and other special files are skipped, and unpacking is capped at
+  8 GiB / 200,000 entries.
+
+## Deck layout
+
+A deck is a plain directory, so it can be versioned with git:
+
+```
+my-deck/
+├── deck.json          # title, canvas, theme, slide order
+├── slides/<id>.json   # one file per slide
+├── assets/            # images, video, code files, …
+├── .history/          # recent versions of each slide (used for merges)
+└── .passcode.json     # credentials — git-ignored, never exported
+```
+
+The server writes a `.gitignore` that excludes the credential files.
+
+## Elements
+
+`text` (markdown) · `image` · `gif` · `video` · `audio` · `tts` (speech) ·
+`shape` (incl. connector lines) · `code` (file-backed, editable live) ·
+`terminal` (runs on the server) · `take` (recorded terminal session) ·
+`mermaid` · `math` (KaTeX) · `chart` · `table` · `container` · `qrcode` ·
+`url` · `embed` · `iframe`
+
+Slides also support transitions, an animation timeline (on load, on click,
+after/with previous), hidden and template slides, speaker notes and deck-wide
+themes.
+
+## Presenting
+
+- **Keys** (rebindable): next → `→ ↓ Space PageDown`, previous → `← ↑ PageUp`,
+  run terminal → `r`, overview → `m`.
+- Viewers follow the presenter live. Who is watching shows up as presence
+  avatars in the editor and on `/admin`.
+- The presenter window shows the next slide, notes and an elapsed timer.
+
+## Access control
+
+- **Editors** log in with the deck passcode. More named editors can be added
+  on `/admin`. To reset a lost passcode, delete `.passcode.json` and restart.
+- **Viewers** are open by default. On `/admin` you can require a shared viewer
+  passcode or per-viewer accounts, optionally with extra login fields (name,
+  email, …) exportable as CSV.
+- `--no-admin` turns off all passcode checks. Only use it on a trusted machine.
+
+> [!WARNING]
+> The `terminal` element runs shell commands **on the server**, as the user
+> running Gopherence. Anyone who can log in as an editor can run commands on
+> that host. The server binds to `127.0.0.1` by default; think twice before
+> using `--address 0.0.0.0`.
+
+## Exporting
+
+Everything is under **Export** in the editor:
+
+| Export | Output |
+| --- | --- |
+| PDF — whole deck / page range | Full-fidelity vector PDF |
+| PDF — compressed | Same, images recompressed |
+| PDF — smallest | One JPEG per page |
+| PNG — current / all slides | `.png` or `.zip` of PNGs |
+| HTML bundle | Self-contained offline viewer (`.zip`) |
+| Raw deck | The deck directory as `.tar.gz` — run it again with `--archive` |
+
+PDF and PNG export drive a headless Chrome/Chromium found on `PATH`, or the
+one named by `GOPHERENCE_CHROME`.
+
+## Configuration
+
+Every flag has an environment variable `GOPHERENCE_<NAME>` (the older
+`SLIDES_<NAME>` still works).
+
+| Flag | Env | Default | |
+| --- | --- | --- | --- |
+| `--dir` | `DIR` | current dir | Deck directory |
+| `--git` | `GIT_URL` | | Clone and serve a repository |
+| `--git-ref` | `GIT_REF` | default branch | Branch or tag for `--git` |
+| `--archive` | `ARCHIVE` | | Unpack and serve a `.tar.gz` (path, URL or `-`) |
+| `--deck-path` | `DECK_PATH` | auto | Deck inside the repo/archive |
+| `--address` | `ADDRESS` | `127.0.0.1` | Bind address |
+| `--port` | `PORT` | `8080` | HTTP port |
+| `--no-admin` | `NO_ADMIN` | `false` | Disable passcode checks |
+| `--version` | | | Print version and exit |
+| | `CHROME` | auto | Chrome/Chromium for PDF/PNG export |
+| | `PPROF_ADDR` | off | Serve Go pprof on this address |
+
+`--dir`, `--git` and `--archive` are mutually exclusive.
+
+Settings can also live in env files, read at startup in this order, with
+later files overriding earlier ones (and the process environment):
+`./slides.env`, `./gopherence.env`, `./.env`, `~/.slides/slides.env`,
+`~/.gopherence/gopherence.env`.
+
+### Reverse-HTTP tunnel
+
+To expose a server that sits behind NAT, Gopherence can dial out to a
+[reverse-http](https://github.com/oktalz/reverse-http) proxy over mTLS and
+serve the same app through it, alongside the local listener:
+
+```sh
+gopherence --dir ./my-deck \
+  --rhttp-addr proxy.example.com:443 \
+  --rhttp-cert client.pem --rhttp-key client-key.pem \
+  --rhttp-conns 16
+```
+
+See `gopherence --help` for `--rhttp-sni`, `--rhttp-ca` and
+`--rhttp-max-streams`.
+
+## Container
+
+The `Dockerfile` builds a sandbox image (Go, Node/TypeScript, Bun and the
+binary) for rootless Podman, so terminal elements have toolchains to run:
+
+```sh
+make sandbox                   # build + run, serving ./meetup
+make sandbox DECK=./my-deck    # serve another deck
+make up                        # same via podman compose
+make help                      # all targets
+```
+
+Then open <http://localhost:8080/editor>.
+
+## Development
+
+```sh
+go test ./...
+go vet ./...
+```
+
+The UI is plain HTML/CSS/JS in `ui/`, embedded into the binary. A rebuild
+picks up changes. Third-party libraries (Mermaid, KaTeX, Prism, xterm.js, …)
+are vendored under `ui/static/`, so the app works offline.

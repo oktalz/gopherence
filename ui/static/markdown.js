@@ -151,10 +151,11 @@
         let style = 'disc';
         if (spaces >= 4) { padStr = '96px'; style = 'square'; }
         else if (spaces >= 2) { padStr = '72px'; style = 'circle'; }
-        // list-style-position:inside draws the marker inside the <li> content
-        // box (so the element's overflow:hidden can't clip the first-level
-        // disc); padding-left + text-indent restore the hanging indent.
-        htmlOut += `<li style="margin-left:${padStr}; list-style-type:${style}; list-style-position:inside; padding-left:1.1em; text-indent:-1.1em;">${renderInlineJS(m[3])}</li>`;
+        // Outside marker so wrapped lines align with the first line (an
+        // inside marker's width is font-dependent, so a fixed text-indent
+        // never matched it). The extra 1.1em of margin keeps the marker
+        // inside the element box, where overflow:hidden can't clip it.
+        htmlOut += `<li style="margin-left:calc(${padStr} + 1.1em); list-style-type:${style}; list-style-position:outside;">${renderInlineJS(m[3])}</li>`;
         continue;
       }
 

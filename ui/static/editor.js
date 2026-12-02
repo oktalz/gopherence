@@ -1080,11 +1080,13 @@ function currentVisibleIndex() {
 //   downloadHTML       — self-contained, offline HTML bundle (.zip)
 //   downloadPNG        — one PNG image per slide, zipped (server screenshots each)
 //   downloadPNGCurrent — just the current slide as a PNG (single-slide zip)
+//   downloadArchive    — the raw deck directory (.tar.gz), servable with --archive
 const downloadPDF = () => downloadExport('/api/export/pdf', 'btn-export', 'PDF', 'gopherence.pdf');
 const downloadPDFSlim = () => downloadExport('/api/export/pdf?slim=1', 'btn-export', 'PDF', 'gopherence-slim.pdf');
 const downloadPDFCompact = () => downloadExport('/api/export/pdf?compact=1', 'btn-export', 'PDF', 'gopherence-compact.pdf');
 const downloadHTML = () => downloadExport('/api/export/html', 'btn-export', 'HTML', 'gopherence.zip');
 const downloadPNG = () => downloadExport('/api/export/png', 'btn-export', 'PNG', 'gopherence-png.zip');
+const downloadArchive = () => downloadExport('/api/export/archive', 'btn-export', 'Archive', 'gopherence.tar.gz');
 const downloadPDFRange = async () => {
   const spec = await askPageRange();
   if (spec === null) return; // cancelled
@@ -11752,10 +11754,11 @@ window.addEventListener('DOMContentLoaded', () => {
         case 'png-current': downloadPNGCurrent(); break;
         case 'png':         downloadPNG(); break;
         case 'html':        downloadHTML(); break;
+        case 'archive':     downloadArchive(); break;
       }
     };
   });
-  // ⋯ menu: panels (Keys, History), theme, cache clearing, Admin. The panel
+  // ⋯ menu: panels (Keys, History), theme, cache clearing. The panel
   // and theme buttons keep their own handlers (wired by their init code).
   const moreMenu = $('more-menu');
   $('btn-more').onclick = e => toggleToolbarMenu(moreMenu, e);

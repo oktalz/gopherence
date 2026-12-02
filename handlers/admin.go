@@ -558,12 +558,15 @@ var adminHTML = []byte(`<!doctype html>
 <header>
   <h1>Admin</h1>
   <span class="links" style="margin-left:auto;">
-    <a href="/editor">Editor</a>
-    <a href="/presenter">Presenter</a>
-    <a href="/view">Viewer</a>
+    <a href="/editor" target="_blank">Editor</a>
+    <a href="/presenter" target="_blank">Presenter</a>
+    <a href="/view" target="_blank">Viewer</a>
   </span>
 </header>
 <main>
+  <div id="noadmin-note" class="mode-help" hidden style="margin:0;padding:10px 12px;border:1px solid #5a4a1a;background:#2a2412;color:#e8d9a8;border-radius:6px;">
+    Server is running with <code>--no-admin</code>: all passcode checks are disabled, so Admin Passcode, Admin Users and Viewer Access have no effect and are hidden. Restart without <code>--no-admin</code> to manage access.
+  </div>
   <section class="card">
     <h2>Connections
       <span class="h2-extra"><span id="count"></span><button id="export-csv">Export CSV</button></span>
@@ -1023,6 +1026,11 @@ var adminHTML = []byte(`<!doctype html>
       const r = await fetch('/api/viewer/status');
       if (!r.ok) return;
       const j = await r.json();
+      if (j.noAdmin) {
+        // Auth is disabled server-side: credential sections are dead controls.
+        ['sec-passcode', 'sec-users', 'sec-viewer'].forEach(id => { $(id).hidden = true; });
+        $('noadmin-note').hidden = false;
+      }
       applyModeUI(j.mode || 'off');
       currentFields = (j.fields || []).map(f => Object.assign({}, f));
       renderFieldEditor();

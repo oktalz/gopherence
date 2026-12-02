@@ -24,6 +24,8 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+
+	"github.com/oktalz/gopherence/ui"
 )
 
 //go:embed bundle-runtime.js
@@ -82,14 +84,30 @@ func Build(w io.Writer, in Input) error {
 		return err
 	}
 
+	// Deck-provided Prism grammars go where the autoloader looks for them,
+	// shadowing a built-in component of the same name (as the server does).
+	grammars := ui.DeckGrammars(in.AssetsFS)
+	shadowed := make(map[string]bool, len(grammars))
+	for lang, p := range grammars {
+		data, err := fs.ReadFile(in.AssetsFS, p)
+		if err != nil {
+			continue
+		}
+		comp := "prism/components/prism-" + lang + ".min.js"
+		if err := writeZip(zw, "static/"+comp, data); err != nil {
+			return err
+		}
+		shadowed[comp] = true
+	}
+
 	if in.StaticFS != nil {
-		if err := copyTree(zw, in.StaticFS, "static/", staticRewriteFiles); err != nil {
+		if err := copyTree(zw, in.StaticFS, "static/", staticRewriteFiles, shadowed); err != nil {
 			return fmt.Errorf("htmlbundle: copy static: %w", err)
 		}
 	}
 	if in.AssetsFS != nil {
 		// Asset failures are non-fatal: an empty/absent assets dir is normal.
-		_ = copyTree(zw, in.AssetsFS, "assets/", nil)
+		_ = copyTree(zw, in.AssetsFS, "assets/", nil, nil)
 	}
 
 	return zw.Close()
@@ -169,12 +187,12 @@ func rewriteAssetURLs(html string) string {
 
 // copyTree walks src and writes every regular file into the zip under prefix.
 // Files named in rewrite get their absolute /static/ paths made relative.
-func copyTree(zw *zip.Writer, src fs.FS, prefix string, rewrite map[string]bool) error {
+func copyTree(zw *zip.Writer, src fs.FS, prefix string, rewrite, skip map[string]bool) error {
 	return fs.WalkDir(src, ".", func(path string, de fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if de.IsDir() {
+		if de.IsDir() || skip[path] {
 			return nil
 		}
 		data, err := fs.ReadFile(src, path)

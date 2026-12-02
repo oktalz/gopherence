@@ -93,6 +93,8 @@
         <a href="/view" target="_blank" title="The audience view">View</a>
         <a href="/presenter" target="_blank" title="Current and next slide, notes and timer">Presenter</a>
         <a href="/print" target="_blank" title="Every slide on its own page, for printing or saving as PDF">Print</a>
+        <div class="export-menu-sep"></div>
+        <a href="/admin" target="_blank" title="Users, viewer access and live connections">Admin</a>
       </div>
     </div>
     <div class="export-menu" id="export-menu">
@@ -105,6 +107,7 @@
         <button data-export="png-current" title="Download a PNG of the current slide">PNG — current slide</button>
         <button data-export="png" title="Download one PNG image per slide (.zip)">PNG — all slides (.zip)</button>
         <button data-export="html" title="Download a self-contained, offline HTML bundle (.zip)">HTML bundle (.zip)</button>
+        <button data-export="archive" title="Download the raw deck (deck.json, slides, assets) as .tar.gz — run it again with gopherence --archive">Raw deck (.tar.gz)</button>
       </div>
     </div>
     <div class="export-menu" id="more-menu">
@@ -116,8 +119,6 @@
         <div class="export-menu-sep"></div>
         <button data-clear="history" title="Delete all retained version snapshots (.history)">Clear history snapshots</button>
         <button data-clear="terminal" title="Delete saved terminal run output (.cache)">Clear terminal cache</button>
-        <div class="export-menu-sep"></div>
-        <a href="/admin" target="_blank">Admin</a>
       </div>
     </div>
   </div>

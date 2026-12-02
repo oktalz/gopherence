@@ -15,6 +15,14 @@ type Config struct {
 	Version bool
 	NoAdmin bool
 
+	// Remote/packed sources. When GitURL or Archive is set the deck is
+	// cloned / unpacked into a temp dir at startup and served from there.
+	// Dir, GitURL and Archive are mutually exclusive.
+	GitURL   string // repository to clone
+	GitRef   string // branch or tag; empty = default branch
+	Archive  string // .tar.gz / .tar: local path, http(s) URL, or "-" for stdin
+	DeckPath string // deck directory inside the repo/archive; empty = auto-pick
+
 	// Reverse-HTTP tunnel (github.com/oktalz/reverse-http). Optional: when
 	// RhttpAddr is empty the tunnel is not started and the server only serves
 	// the local listener. When set, the same mux is exposed via mTLS to the
@@ -37,6 +45,10 @@ func Get() Config {
 		Port:            envInt("PORT", 8080),
 		Dir:             envStr("DIR", ""),
 		NoAdmin:         envBool("NO_ADMIN", false),
+		GitURL:          envStr("GIT_URL", ""),
+		GitRef:          envStr("GIT_REF", ""),
+		Archive:         envStr("ARCHIVE", ""),
+		DeckPath:        envStr("DECK_PATH", envStr("GIT_PATH", "")),
 		RhttpAddr:       envStr("RHTTP_ADDR", ""),
 		RhttpSNI:        envStr("RHTTP_SNI", ""),
 		RhttpCert:       envStr("RHTTP_CERT", ""),
@@ -49,6 +61,11 @@ func Get() Config {
 	flag.StringVar(&c.Addr, "addr", c.Addr, "alias for --address (deprecated)")
 	flag.IntVar(&c.Port, "port", c.Port, "HTTP port")
 	flag.StringVar(&c.Dir, "dir", c.Dir, "deck directory (default: cwd)")
+	flag.StringVar(&c.GitURL, "git", c.GitURL, "clone this git repository into a temp dir and serve a deck from it (instead of --dir)")
+	flag.StringVar(&c.GitRef, "git-ref", c.GitRef, "branch or tag to clone with --git (default: remote's default branch)")
+	flag.StringVar(&c.Archive, "archive", c.Archive, "unpack this .tar.gz (path, http(s) URL, or - for stdin) into a temp dir and serve a deck from it")
+	flag.StringVar(&c.DeckPath, "deck-path", c.DeckPath, "deck directory inside the --git repository or --archive (default: the only deck, or ask)")
+	flag.StringVar(&c.DeckPath, "git-path", c.DeckPath, "alias for --deck-path")
 	flag.BoolVar(&c.Version, "version", false, "print version and exit")
 	flag.BoolVar(&c.NoAdmin, "no-admin", c.NoAdmin, "disable passcode auth (allow all edits)")
 	flag.StringVar(&c.RhttpAddr, "rhttp-addr", c.RhttpAddr, "reverse-http proxy host:port (enables the tunnel when non-empty)")

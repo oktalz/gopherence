@@ -242,6 +242,14 @@ func Open(root string) (*Store, error) {
 	return s, nil
 }
 
+// SecretFiles lists the credential sidecars a deck directory may hold
+// (passcode hashes, user lists, live bearer tokens). Callers that import a
+// deck from an untrusted source strip these so the source can't pre-seed
+// who is allowed to edit and run commands.
+func SecretFiles() []string {
+	return []string{passcodeFile, adminUsersFile, viewerPassFile, viewerUsersFile, authTokensFile}
+}
+
 // tightenSecretPerms chmods any pre-existing credential sidecars down to
 // owner-only. Decks written before secretPerm existed have these at 0644,
 // and only .auth-tokens.json rewrites itself often enough to self-heal —
@@ -249,7 +257,7 @@ func Open(root string) (*Store, error) {
 // Missing files are fine; a failed chmod is only logged (the deck may be
 // on a filesystem without POSIX modes).
 func tightenSecretPerms(root string) {
-	for _, name := range []string{passcodeFile, adminUsersFile, viewerPassFile, viewerUsersFile, authTokensFile} {
+	for _, name := range SecretFiles() {
 		p := filepath.Join(root, name)
 		fi, err := os.Stat(p)
 		if err != nil || fi.Mode().Perm() == secretPerm {

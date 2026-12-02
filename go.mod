@@ -6,6 +6,7 @@ require (
 	github.com/oktalz/go-take v0.9.15
 	github.com/oktalz/reverse-http v0.0.0-20261029221554-257ccbb5162f
 	golang.org/x/crypto v0.58.0
+	golang.org/x/term v0.47.0
 	mvdan.cc/sh/v3 v3.14.1
 )
 
@@ -14,6 +15,5 @@ require (
 	golang.org/x/image v0.47.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/term v0.47.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )

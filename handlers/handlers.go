@@ -422,6 +422,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	// patterns win over the /static/ catch-all in Go's ServeMux.
 	mux.HandleFunc("GET /static/app.css", ui.ServeAppCSS)
 	mux.HandleFunc("GET /static/app.js", ui.ServeAppJS)
+	mux.HandleFunc("GET /static/prism/components/", d.servePrismComponent)
 	mux.HandleFunc("GET /static/", ui.ServeStatic)
 	mux.HandleFunc("GET /favicon.ico", d.serveFavicon)
 	mux.HandleFunc("GET /favicon.svg", d.serveFavicon)
@@ -503,6 +504,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	mux.HandleFunc("GET /api/export/pdf", d.auth(d.exportPDF))
 	mux.HandleFunc("GET /api/export/html", d.auth(d.exportHTML))
 	mux.HandleFunc("GET /api/export/png", d.auth(d.exportPNG))
+	mux.HandleFunc("GET /api/export/archive", d.auth(d.exportArchive))
 
 	return d.Shutdown
 }
@@ -1464,6 +1466,24 @@ func (d *deps) serveFavicon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/svg+xml")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(ui.DefaultFavicon)
+}
+
+// servePrismComponent serves the Prism autoloader's grammar files. A grammar
+// the deck ships in its assets folder (see ui.DeckGrammar) takes precedence;
+// everything else falls through to the embedded components.
+func (d *deps) servePrismComponent(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/static/prism/components/")
+	if lang, ok := ui.GrammarComponentLang(name); ok {
+		assets := d.st.AssetsRoot().FS()
+		if p, ok := ui.DeckGrammar(assets, lang); ok {
+			// Assets change without a restart; always revalidate.
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			http.ServeFileFS(w, r, assets, p)
+			return
+		}
+	}
+	ui.ServeStatic(w, r)
 }
 
 func (d *deps) serveAsset(w http.ResponseWriter, r *http.Request) {
