@@ -4529,9 +4529,12 @@ function applyInitsToElementView(sl, el) {
 // Used by the editor's "End state" toggle.
 function collapseElementEndState(sl, el) {
   if (!sl || !Array.isArray(sl.actions) || !sl.actions.length) return el;
-  const out = JSON.parse(JSON.stringify(el));
+  // Clone lazily: most elements have no actions, and this runs per element
+  // on every canvas rebuild (per rAF during gestures, per keystroke).
+  let out = el;
   for (const a of sl.actions) {
     if (a.target !== el.id) continue;
+    if (out === el) out = JSON.parse(JSON.stringify(el));
     if (a.to) {
       applyToBlock(out, a.to);
       continue;
@@ -5814,7 +5817,7 @@ function wireCellInspector(tableEl, ec) {
   $('cell-md').oninput = () => {
     cell.markdown = $('cell-md').value;
     markDirty();
-    renderCanvas();
+    renderCanvasRAF();
   };
 
   $('cell-h-grp').querySelectorAll('button').forEach(b => {
@@ -9347,7 +9350,7 @@ function wireElementInspector(el) {
     case 'text': {
       const md = $('c-md');
       const fitMd = () => { md.style.height = 'auto'; md.style.height = md.scrollHeight + 'px'; };
-      md.oninput = () => { el.content.markdown = md.value; fitMd(); markDirty(); renderCanvas(); };
+      md.oninput = () => { el.content.markdown = md.value; fitMd(); markDirty(); renderCanvasRAF(); };
       requestAnimationFrame(fitMd);
       $('c-plain').onchange = () => { el.content.isPlaintext = $('c-plain').checked; markDirty(); renderCanvas(); };
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
@@ -9359,7 +9362,7 @@ function wireElementInspector(el) {
     }
     case 'image':
     case 'gif':
-      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvasRAF(); };
       $('c-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
         if (picked) {
@@ -9384,7 +9387,7 @@ function wireElementInspector(el) {
       $('c-shape-ellipse').onclick = () => { el.content.shape = 'ellipse'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'video':
-      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvasRAF(); };
       $('c-browse').onclick = async () => {
         // Asset picker has no 'video' filter; show all so the user can pick.
         const picked = await openAssetPicker({ mode: 'pick' });
@@ -9404,7 +9407,7 @@ function wireElementInspector(el) {
           commitDirty(); renderCanvas();
         }
       };
-      $('c-poster').oninput = () => { el.content.poster = stripAssetPrefix($('c-poster').value); markDirty(); renderCanvas(); };
+      $('c-poster').oninput = () => { el.content.poster = stripAssetPrefix($('c-poster').value); markDirty(); renderCanvasRAF(); };
       $('c-poster-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
         if (picked) {
@@ -9525,7 +9528,7 @@ function wireElementInspector(el) {
       break;
     }
     case 'audio':
-      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvas(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvasRAF(); };
       $('c-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick' });
         if (picked) {
@@ -9681,15 +9684,15 @@ function wireElementInspector(el) {
         };
         setEnd('from', 'x', 'c-x1'); setEnd('from', 'y', 'c-y1');
         setEnd('to',   'x', 'c-x2'); setEnd('to',   'y', 'c-y2');
-        $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 1; recomputeLineBox(el); markDirty(); renderCanvas(); };
+        $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 1; recomputeLineBox(el); markDirty(); renderCanvasRAF(); };
         $('c-arrow-start').onchange = () => { el.content.startArrow = $('c-arrow-start').checked; recomputeLineBox(el); markDirty(); renderCanvas(); };
         $('c-arrow-end').onchange   = () => { el.content.endArrow   = $('c-arrow-end').checked;   recomputeLineBox(el); markDirty(); renderCanvas(); };
         break;
       }
       wireColorPicker('c-fill', val => { el.content.fill = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-stroke', val => { el.content.stroke = val; markDirty(); renderCanvas(); });
-      $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 0; markDirty(); renderCanvas(); };
-      $('c-rad').oninput = () => { el.content.radius = parseInt($('c-rad').value, 10) || 0; markDirty(); renderCanvas(); };
+      $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 0; markDirty(); renderCanvasRAF(); };
+      $('c-rad').oninput = () => { el.content.radius = parseInt($('c-rad').value, 10) || 0; markDirty(); renderCanvasRAF(); };
       // Image fill: empty input drops the field entirely so the shape falls
       // back to its solid Fill color. Fit toggle is hidden until there's an
       // image to apply it to.
@@ -9734,7 +9737,7 @@ function wireElementInspector(el) {
       $('c-img-fit-contain').onclick = () => { el.content.imageFit = 'contain'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'code':
-      $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderCanvas(); };
+      $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderCanvasRAF(); };
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
@@ -9749,14 +9752,14 @@ function wireElementInspector(el) {
       $('c-scroll-end').onchange = () => { el.content.scrollToEnd = $('c-scroll-end').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-x').onchange = () => { el.content.hideScrollbarX = $('c-hide-scroll-x').checked; markDirty(); renderCanvas(); };
-      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
+      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvasRAF(); };
       $('c-dyn').onchange = () => {
         el.content.dynamic = $('c-dyn').checked;
         $('c-dyn-opts').style.display = el.content.dynamic ? 'block' : 'none';
         $('c-src-opt').style.display = el.content.dynamic ? 'none' : 'block';
         markDirty(); renderCanvas();
       };
-      $('c-file').oninput = () => { el.content.file = $('c-file').value; markDirty(); renderCanvas(); };
+      $('c-file').oninput = () => { el.content.file = $('c-file').value; markDirty(); renderCanvasRAF(); };
       $('c-file-browse').onclick = async () => {
         // In tmp/context mode the path is relative to a terminal run's tmp dir
         // or a named context dir, so browse those listings instead of assets/.
@@ -9789,8 +9792,8 @@ function wireElementInspector(el) {
         markDirty(); renderCanvas();
       };
       $('c-from-context').onchange = () => { renderInspector(); };
-      $('c-start').oninput = () => { el.content.startLine = parseInt($('c-start').value, 10) || 1; markDirty(); renderCanvas(); };
-      $('c-lines').oninput = () => { el.content.lines = parseInt($('c-lines').value, 10) || 0; markDirty(); renderCanvas(); };
+      $('c-start').oninput = () => { el.content.startLine = parseInt($('c-start').value, 10) || 1; markDirty(); renderCanvasRAF(); };
+      $('c-lines').oninput = () => { el.content.lines = parseInt($('c-lines').value, 10) || 0; markDirty(); renderCanvasRAF(); };
       $('c-savefile').oninput = () => { el.content.saveFile = $('c-savefile').value; markDirty(); };
       $('c-save-go').onclick = async () => {
         const status = $('c-save-status');
@@ -9811,25 +9814,25 @@ function wireElementInspector(el) {
       };
       break;
     case 'embed':
-      $('c-html').oninput = () => { el.content.html = $('c-html').value; markDirty(); renderCanvas(); };
+      $('c-html').oninput = () => { el.content.html = $('c-html').value; markDirty(); renderCanvasRAF(); };
       break;
     case 'iframe':
-      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvas(); };
+      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvasRAF(); };
       $('c-renderas').onchange = () => { el.content.renderAs = $('c-renderas').value; markDirty(); renderCanvas(); };
-      $('c-iframetype').oninput = () => { el.content.type = $('c-iframetype').value; markDirty(); renderCanvas(); };
-      $('c-sandbox').oninput = () => { el.content.sandbox = $('c-sandbox').value; markDirty(); renderCanvas(); };
+      $('c-iframetype').oninput = () => { el.content.type = $('c-iframetype').value; markDirty(); renderCanvasRAF(); };
+      $('c-sandbox').oninput = () => { el.content.sandbox = $('c-sandbox').value; markDirty(); renderCanvasRAF(); };
       $('c-allowfs').onchange = () => { el.content.allowFullscreen = $('c-allowfs').checked; markDirty(); renderCanvas(); };
       $('c-refpol').onchange = () => { el.content.referrerPolicy = $('c-refpol').value; markDirty(); renderCanvas(); };
       break;
     case 'math':
-      $('c-latex').oninput = () => { el.content.latex = $('c-latex').value; markDirty(); renderCanvas(); };
+      $('c-latex').oninput = () => { el.content.latex = $('c-latex').value; markDirty(); renderCanvasRAF(); };
       $('c-display').onchange = () => { el.content.displayMode = $('c-display').checked; markDirty(); renderCanvas(); };
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       break;
     case 'mermaid':
-      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvas(); };
+      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvasRAF(); };
       for (const [id, key] of [['c-theme', 'theme'], ['c-look', 'look'], ['c-layout', 'layout']]) {
         $(id).onchange = () => {
           const v = $(id).value;
@@ -9840,7 +9843,7 @@ function wireElementInspector(el) {
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       break;
     case 'qrcode':
-      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvas(); };
+      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvasRAF(); };
       $('c-ec').onchange = () => { el.content.errorCorrection = $('c-ec').value; markDirty(); renderCanvas(); };
       $('c-margin').oninput = () => {
         const v = parseInt($('c-margin').value, 10);
@@ -9851,8 +9854,8 @@ function wireElementInspector(el) {
       wireColorPicker('c-fg', val => { el.content.foreground = val; markDirty(); renderCanvas(); });
       break;
     case 'url':
-      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvas(); };
-      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvas(); };
+      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvasRAF(); };
+      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvasRAF(); };
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
@@ -9860,18 +9863,18 @@ function wireElementInspector(el) {
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'terminal':
-      $('c-cmd').oninput = () => { el.content.command = $('c-cmd').value; markDirty(); renderCanvas(); };
+      $('c-cmd').oninput = () => { el.content.command = $('c-cmd').value; markDirty(); renderCanvasRAF(); };
       $('c-prepare').oninput = () => { el.content.prepare = $('c-prepare').value; markDirty(); };
       $('c-cleanup').oninput = () => { el.content.cleanup = $('c-cleanup').value; markDirty(); };
-      $('c-cwd').oninput = () => { el.content.cwd = $('c-cwd').value; markDirty(); renderCanvas(); };
-      $('c-prompt').oninput = () => { el.content.prompt = $('c-prompt').value; markDirty(); renderCanvas(); };
+      $('c-cwd').oninput = () => { el.content.cwd = $('c-cwd').value; markDirty(); renderCanvasRAF(); };
+      $('c-prompt').oninput = () => { el.content.prompt = $('c-prompt').value; markDirty(); renderCanvasRAF(); };
       $('c-auto').onchange = () => { el.content.autoRun = $('c-auto').checked; markDirty(); };
       $('c-hide').onchange = () => { el.content.hideCommand = $('c-hide').checked; markDirty(); renderCanvas(); };
       $('c-show-exit').onchange = () => { el.content.showExitCode = $('c-show-exit').checked; markDirty(); };
       $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-x').onchange = () => { el.content.hideScrollbarX = $('c-hide-scroll-x').checked; markDirty(); renderCanvas(); };
       $('c-usetmp').onchange = () => { el.content.useTmp = $('c-usetmp').checked; markDirty(); renderCanvas(); };
-      $('c-tmpctx').oninput = () => { el.content.context = $('c-tmpctx').value.trim(); markDirty(); renderCanvas(); };
+      $('c-tmpctx').oninput = () => { el.content.context = $('c-tmpctx').value.trim(); markDirty(); renderCanvasRAF(); };
       $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
         el.content.runButtonH = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
       });
@@ -9886,7 +9889,7 @@ function wireElementInspector(el) {
         el.content.commandFromCodeId = $('c-cmdfrom-id').value;
         markDirty(); renderCanvas(); renderInspector();
       };
-      $('c-tgtfile').oninput = () => { el.content.targetFile = $('c-tgtfile').value; markDirty(); renderCanvas(); };
+      $('c-tgtfile').oninput = () => { el.content.targetFile = $('c-tgtfile').value; markDirty(); renderCanvasRAF(); };
       $('c-run').onclick = () => {
         const out = $('c-run-out');
         out.style.display = 'block';
@@ -9985,8 +9988,8 @@ function wireElementInspector(el) {
         refresh();
       };
       $('c-chart-type').onchange = onTypeChange;
-      $('c-chart-title').oninput = () => { c.title = $('c-chart-title').value; markDirty(); renderCanvas(); };
-      $('c-chart-subtitle').oninput = () => { c.subtitle = $('c-chart-subtitle').value; markDirty(); renderCanvas(); };
+      $('c-chart-title').oninput = () => { c.title = $('c-chart-title').value; markDirty(); renderCanvasRAF(); };
+      $('c-chart-subtitle').oninput = () => { c.subtitle = $('c-chart-subtitle').value; markDirty(); renderCanvasRAF(); };
 
       // Series-name inputs are common to both modes.
       document.querySelectorAll('input[data-ser-name-idx]').forEach(inp => {
@@ -10130,8 +10133,8 @@ function wireElementInspector(el) {
       }
 
       // Axes
-      $('c-chart-xlabel').oninput = () => { c.xAxis.label = $('c-chart-xlabel').value; markDirty(); renderCanvas(); };
-      $('c-chart-ylabel').oninput = () => { c.yAxis.label = $('c-chart-ylabel').value; markDirty(); renderCanvas(); };
+      $('c-chart-xlabel').oninput = () => { c.xAxis.label = $('c-chart-xlabel').value; markDirty(); renderCanvasRAF(); };
+      $('c-chart-ylabel').oninput = () => { c.yAxis.label = $('c-chart-ylabel').value; markDirty(); renderCanvasRAF(); };
       $('c-chart-xgrid').onchange = () => { c.xAxis.grid = $('c-chart-xgrid').checked; markDirty(); renderCanvas(); };
       $('c-chart-ygrid').onchange = () => { c.yAxis.grid = $('c-chart-ygrid').checked; markDirty(); renderCanvas(); };
       $('c-chart-yfmt').onchange = () => {
@@ -10144,8 +10147,8 @@ function wireElementInspector(el) {
         if (val === '' || isNaN(f)) delete c.yAxis[key];
         else c.yAxis[key] = f;
       };
-      $('c-chart-ymin').oninput = () => { setNumOrUndef('min', $('c-chart-ymin').value); markDirty(); renderCanvas(); };
-      $('c-chart-ymax').oninput = () => { setNumOrUndef('max', $('c-chart-ymax').value); markDirty(); renderCanvas(); };
+      $('c-chart-ymin').oninput = () => { setNumOrUndef('min', $('c-chart-ymin').value); markDirty(); renderCanvasRAF(); };
+      $('c-chart-ymax').oninput = () => { setNumOrUndef('max', $('c-chart-ymax').value); markDirty(); renderCanvasRAF(); };
 
       // Legend
       $('c-chart-legend-show').onchange = () => { c.legend.show = $('c-chart-legend-show').checked; markDirty(); renderCanvas(); };
@@ -11684,18 +11687,22 @@ function onKeyDown(e) {
 
 // ---------- Toolbar wiring ----------
 
-// Dynamic file monitoring for code elements
+// Dynamic file monitoring for code elements. Skipped while the tab is hidden,
+// and a tick is skipped while the previous one's fetches are still in flight
+// (a slow tunnel must not pile up one request per element every 2s).
+let dynCodePollBusy = false;
 setInterval(() => {
-  if (!state.currentSlide) return;
+  if (document.hidden || dynCodePollBusy || !state.currentSlide) return;
   const dynCodes = state.currentSlide.elements.filter(e => e.type === 'code' && e.content?.dynamic && e.content?.file);
   if (!dynCodes.length) return;
 
-  dynCodes.forEach(el => {
+  dynCodePollBusy = true;
+  Promise.allSettled(dynCodes.map(el => {
     const slideID = state.currentSlide && state.currentSlide.id;
     const fetchP = el.content.fromTerminalId && slideID
       ? api.terminalFile(slideID, el.content.fromTerminalId, el.content.file)
       : api.file(el.content.file);
-    fetchP.then(text => {
+    return fetchP.then(text => {
       const node = document.querySelector(`.el[data-id="${el.id}"] code`);
       if (!node) return;
 
@@ -11715,8 +11722,8 @@ setInterval(() => {
         node.textContent = newText;
         if (window.Prism) Prism.highlightElement(node);
       }
-    }).catch(() => {});
-  });
+    });
+  })).finally(() => { dynCodePollBusy = false; });
 }, 2000);
 
 window.addEventListener('DOMContentLoaded', () => {

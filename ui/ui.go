@@ -44,21 +44,77 @@ func StaticFS() (fs.FS, error) {
 	return fs.Sub(staticFS, "static")
 }
 
-// staticGzCache holds gzip-compressed copies of compressible static files,
-// keyed by path. The embedded tree is immutable for the life of the process, so
-// each file is compressed at most once (best ratio) and reused — a 3 MB lib is
-// never re-gzipped per request. Bounded by the number of distinct static files.
+// staticEntry is everything ServeStatic needs for one embedded file, built
+// once on first request: the embedded tree is immutable for the life of the
+// process, so the bytes, the gzip rendition (best ratio), the content type
+// and the ETag never change. Bounded by the number of distinct static files.
+type staticEntry struct {
+	data  []byte
+	gz    []byte // nil when not compressible or compression doesn't pay
+	ctype string
+	etag  string // strong validator over the raw bytes
+}
+
 var (
-	staticGzMu    sync.RWMutex
-	staticGzCache = map[string][]byte{}
+	staticSub     fs.FS
+	staticSubErr  error
+	staticSubOnce sync.Once
+
+	staticMu    sync.RWMutex
+	staticCache = map[string]*staticEntry{}
 )
 
-func ServeStatic(w http.ResponseWriter, r *http.Request) {
-	sub, err := fs.Sub(staticFS, "static")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+func staticEntryFor(name string) (*staticEntry, error) {
+	staticMu.RLock()
+	e, ok := staticCache[name]
+	staticMu.RUnlock()
+	if ok {
+		return e, nil
 	}
+	staticSubOnce.Do(func() { staticSub, staticSubErr = fs.Sub(staticFS, "static") })
+	if staticSubErr != nil {
+		return nil, staticSubErr
+	}
+	data, err := fs.ReadFile(staticSub, name)
+	if err != nil {
+		return nil, err
+	}
+	e = &staticEntry{data: data}
+	e.ctype = mime.TypeByExtension(path.Ext(name))
+	if e.ctype == "" {
+		e.ctype = http.DetectContentType(data)
+	}
+	sum := sha256.Sum256(data)
+	e.etag = `"` + hex.EncodeToString(sum[:12]) + `"`
+	if compressibleType(e.ctype) {
+		if gz := gzipCompress(data); len(gz) < len(data) {
+			e.gz = gz
+		}
+	}
+	staticMu.Lock()
+	if prev, ok := staticCache[name]; ok {
+		e = prev // lost a race; keep the first
+	} else {
+		staticCache[name] = e
+	}
+	staticMu.Unlock()
+	return e, nil
+}
+
+// etagMatches reports whether an If-None-Match header lists etag (or "*").
+// Weak comparison, as RFC 9110 requires for If-None-Match: a W/ prefix that a
+// proxy or the gzip layer may add still matches.
+func etagMatches(header, etag string) bool {
+	for _, t := range strings.Split(header, ",") {
+		t = strings.TrimSpace(t)
+		if t == "*" || strings.TrimPrefix(t, "W/") == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func ServeStatic(w http.ResponseWriter, r *http.Request) {
 	// Sanitize "/static/<name>" into a clean FS path; reject traversal/dirs.
 	name := strings.TrimPrefix(r.URL.Path, "/static/")
 	name = strings.TrimPrefix(path.Clean("/"+name), "/")
@@ -66,50 +122,31 @@ func ServeStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := fs.ReadFile(sub, name)
+	e, err := staticEntryFor(name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 
-	ctype := mime.TypeByExtension(path.Ext(name))
-	if ctype == "" {
-		ctype = http.DetectContentType(data)
+	h := w.Header()
+	h.Set("Content-Type", e.ctype)
+	// Force revalidation so security-relevant JS changes reach existing tabs
+	// after restart; the ETag turns that revalidation into a bodiless 304.
+	h.Set("Cache-Control", "no-cache")
+	h.Set("ETag", e.etag)
+	if e.gz != nil {
+		h.Set("Vary", "Accept-Encoding")
 	}
-	w.Header().Set("Content-Type", ctype)
-	// Force revalidation so security-relevant JS changes reach existing tabs after restart.
-	w.Header().Set("Cache-Control", "no-cache")
-
-	if compressibleType(ctype) && acceptsGzip(r) {
-		gz := cachedStaticGzip(name, data)
-		if gz != nil {
-			w.Header().Set("Content-Encoding", "gzip")
-			w.Header().Set("Vary", "Accept-Encoding")
-			_, _ = w.Write(gz)
-			return
-		}
+	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, e.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
 	}
-	_, _ = w.Write(data)
-}
-
-// cachedStaticGzip returns the gzip bytes for a static file, compressing and
-// caching on first use. Returns nil if compression somehow grows the file
-// (tiny inputs), so the caller falls back to the raw bytes.
-func cachedStaticGzip(name string, data []byte) []byte {
-	staticGzMu.RLock()
-	gz, ok := staticGzCache[name]
-	staticGzMu.RUnlock()
-	if ok {
-		return gz
+	if e.gz != nil && acceptsGzip(r) {
+		h.Set("Content-Encoding", "gzip")
+		_, _ = w.Write(e.gz)
+		return
 	}
-	gz = gzipCompress(data)
-	if len(gz) >= len(data) {
-		gz = nil // not worth it; cache the decision as nil too
-	}
-	staticGzMu.Lock()
-	staticGzCache[name] = gz
-	staticGzMu.Unlock()
-	return gz
+	_, _ = w.Write(e.data)
 }
 
 // gzipCompress returns data gzipped at best compression. Used for content that

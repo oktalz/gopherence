@@ -143,7 +143,8 @@ func (d *deps) exportPNG(w http.ResponseWriter, r *http.Request) {
 
 	zw := zip.NewWriter(w)
 	for i := range shots {
-		fw, err := zw.Create(names[i])
+		// PNGs are already compressed: Store, don't re-Deflate.
+		fw, err := zw.CreateHeader(&zip.FileHeader{Name: names[i], Method: zip.Store, Modified: time.Now()})
 		if err != nil {
 			log.Printf("export png: zip create %s: %v", names[i], err)
 			break

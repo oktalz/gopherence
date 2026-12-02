@@ -652,6 +652,28 @@ func (s *Store) ReadDeck() (model.Deck, error) {
 	return d, nil
 }
 
+// DeckViewerAuthMode returns the deck's viewer-auth mode. It is consulted on
+// every public page and read-API request, so on a cache hit it reads the
+// cached deck in place instead of paying ReadDeck's full Clone.
+func (s *Store) DeckViewerAuthMode() (string, error) {
+	fi, err := os.Stat(filepath.Join(s.root, deckFile))
+	if err != nil {
+		return "", err
+	}
+	stamp := fileStamp{modTime: fi.ModTime(), size: fi.Size()}
+	s.deckCacheMu.RLock()
+	c := s.deckCache
+	s.deckCacheMu.RUnlock()
+	if c != nil && c.stamp == stamp {
+		return c.deck.ViewerAuthMode(), nil
+	}
+	d, err := s.ReadDeck()
+	if err != nil {
+		return "", err
+	}
+	return d.ViewerAuthMode(), nil
+}
+
 func (s *Store) WriteDeck(d model.Deck) (model.Deck, error) {
 	s.globalMu.RLock()
 	defer s.globalMu.RUnlock()

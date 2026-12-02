@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"path"
 	"strings"
+	"time"
 
 	"github.com/oktalz/gopherence/ui"
 )
@@ -177,13 +179,13 @@ func buildDeckData(in Input) []byte {
 // rewriteAssetURLs turns absolute /assets/ references in rendered slide HTML
 // into bundle-relative ones. assetURL() only ever emits /assets/… so matching
 // the common URL delimiters covers src=, href=, and CSS url().
-func rewriteAssetURLs(html string) string {
-	return strings.NewReplacer(
-		`"/assets/`, `"assets/`,
-		`'/assets/`, `'assets/`,
-		`(/assets/`, `(assets/`,
-	).Replace(html)
-}
+var assetURLReplacer = strings.NewReplacer(
+	`"/assets/`, `"assets/`,
+	`'/assets/`, `'assets/`,
+	`(/assets/`, `(assets/`,
+)
+
+func rewriteAssetURLs(html string) string { return assetURLReplacer.Replace(html) }
 
 // copyTree walks src and writes every regular file into the zip under prefix.
 // Files named in rewrite get their absolute /static/ paths made relative.
@@ -206,8 +208,22 @@ func copyTree(zw *zip.Writer, src fs.FS, prefix string, rewrite, skip map[string
 	})
 }
 
+// storedExts are formats that are already compressed: Deflating them again
+// burns CPU for a ~0% (sometimes negative) gain, so they go in uncompressed.
+var storedExts = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".avif": true,
+	".woff": true, ".woff2": true,
+	".mp4": true, ".webm": true, ".mov": true, ".m4v": true, ".mp3": true, ".m4a": true,
+	".ogg": true, ".opus": true, ".zip": true, ".gz": true, ".tgz": true, ".br": true,
+	".zst": true, ".xz": true, ".7z": true, ".pdf": true,
+}
+
 func writeZip(zw *zip.Writer, name string, data []byte) error {
-	f, err := zw.Create(name)
+	method := zip.Deflate
+	if storedExts[strings.ToLower(path.Ext(name))] {
+		method = zip.Store
+	}
+	f, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: method, Modified: time.Now()})
 	if err != nil {
 		return err
 	}

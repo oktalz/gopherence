@@ -3643,16 +3643,15 @@ func (d *deps) renderSlide(w http.ResponseWriter, r *http.Request) {
 	deck.TerminalRunReader = d.readTerminalRun
 	deck.TakePoster = d.takePoster
 	if mode == "live" {
-		_, _ = io.WriteString(w, render.Slide(deck, sl))
+		render.WriteSlide(w, deck, sl)
 		return
 	}
-	_, _ = io.WriteString(w, render.SlideForPrint(deck, sl))
+	render.WriteSlideForPrint(w, deck, sl)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
 }
 

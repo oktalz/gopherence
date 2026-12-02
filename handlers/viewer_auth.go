@@ -26,12 +26,12 @@ const viewerPageGateCookie = "slides_viewer_ok"
 // transient ReadDeck error breaks every public page. Log loudly on error
 // and stay open (the editor-side admin still works to investigate).
 func (d *deps) deckViewerMode() string {
-	deck, err := d.st.ReadDeck()
+	mode, err := d.st.DeckViewerAuthMode()
 	if err != nil {
 		log.Printf("viewer-auth: deck read failed, treating as off: %v", err)
 		return model.ViewerAuthOff
 	}
-	return deck.ViewerAuthMode()
+	return mode
 }
 
 // viewerPageGate guards public HTML pages (/, /view, /print). When
