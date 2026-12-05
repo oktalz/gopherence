@@ -20,6 +20,7 @@
   <div class="toolbar">
     <span class="title" title="Gopherence"><img src="/static/favicon.svg" alt=""><span class="title-text">Gopherence</span></span>
     <input type="text" id="deck-title" class="deck-title" placeholder="Deck title">
+    <span class="tb-sep"></span>
     <div class="add-menu" id="add-menu">
       <button id="btn-add-el">+ Element</button>
       <div class="add-menu-list">
@@ -74,6 +75,7 @@
     <span class="spacer"></span>
     <button id="btn-undo" title="Undo (Ctrl+Z)">↶</button>
     <button id="btn-redo" title="Redo (Ctrl+Shift+Z)">↷</button>
+    <span class="tb-sep"></span>
     <div class="play-bar">
       <label title="End state: show elements as they are after all slide actions" style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;user-select:none;">
         <input type="checkbox" id="btn-end-state" style="margin:0">
@@ -83,10 +85,12 @@
       <button id="btn-play" title="Preview slide actions">▶ Play</button>
       <button id="btn-stop" title="Stop preview" style="display:none">■ Stop</button>
     </div>
+    <span class="tb-sep"></span>
     <button id="btn-assets" title="Assets browser">📁</button>
     <button id="btn-deck" title="Toggle deck settings panel">Deck</button>
     <div id="presence-strip" class="presence-strip" title="Other editors online"></div>
     <span id="dirty" class="dirty clean">✓ saved</span>
+    <span class="tb-sep"></span>
     <div class="export-menu" id="present-menu">
       <button id="btn-present" title="Open the deck in a new tab">Present ▾</button>
       <div class="export-menu-list">

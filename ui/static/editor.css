@@ -1,41 +1,55 @@
 :root {
-  --bg-app: #1e1e1e;
-  --bg-panel: #252526;
-  --bg-input: #1e1e1e;
-  --bg-hover: #3e3e42;
-  --bg-canvas: #1a1a1a;
-  --bg-button: #333;
-  --bg-button-hover: #3e3e42;
-  --fg: #ddd;
-  --fg-muted: #888;
-  --fg-dim: #666;
-  --border: #333;
-  --border-strong: #444;
-  --accent: #007acc;
+  /* Cool slate tinted toward Go navy; Go cyan (#00ADD8) is the one bright
+   * colour and marks selection, focus and "active". --accent-fill is a
+   * deeper cyan for filled controls, where white text on #00ADD8 would be
+   * too faint to read. */
+  --bg-app: #12161c;
+  --bg-panel: #181d25;
+  --bg-input: #11151b;
+  --bg-hover: #232a35;
+  --bg-canvas: #0e1116;
+  --bg-button: #1f2630;
+  --bg-button-hover: #29323e;
+  --fg: #e3e8ef;
+  --fg-muted: #8a96a8;
+  --fg-dim: #5c6778;
+  --border: #252c37;
+  --border-strong: #343d4a;
+  --accent: #00add8;
+  --accent-fill: #007d9c;
+  --accent-fill-hover: #008fb3;
+  --accent-soft: rgba(0, 173, 216, 0.14);
+  --focus-ring: 0 0 0 3px rgba(0, 173, 216, 0.28);
+  --menu-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.3);
   --thumb-shadow: rgba(0,0,0,0.6);
-  --multi-bg: #1e3550;
-  --multi-border: #2a5680;
-  --multi-fg: #b8dcff;
+  --multi-bg: #0f3442;
+  --multi-border: #11607a;
+  --multi-fg: #a8e6f6;
 }
 
 body.light {
-  --bg-app: #f5f5f5;
+  --bg-app: #eef2f6;
   --bg-panel: #ffffff;
-  --bg-input: #ffffff;
-  --bg-hover: #e8e8e8;
-  --bg-canvas: #e0e0e0;
-  --bg-button: #f0f0f0;
-  --bg-button-hover: #e0e0e0;
-  --fg: #1e1e1e;
-  --fg-muted: #666;
-  --fg-dim: #999;
-  --border: #d0d0d0;
-  --border-strong: #b0b0b0;
-  --accent: #007acc;
-  --thumb-shadow: rgba(0,0,0,0.2);
-  --multi-bg: #d0e8ff;
-  --multi-border: #6ab0ff;
-  --multi-fg: #003f7a;
+  --bg-input: #f7f9fb;
+  --bg-hover: #e6ecf2;
+  --bg-canvas: #e3e8ee;
+  --bg-button: #f1f4f8;
+  --bg-button-hover: #e2e8ef;
+  --fg: #17202b;
+  --fg-muted: #5b6778;
+  --fg-dim: #8d97a6;
+  --border: #dce3ea;
+  --border-strong: #c5cfda;
+  --accent: #00add8;
+  --accent-fill: #007d9c;
+  --accent-fill-hover: #006d88;
+  --accent-soft: rgba(0, 173, 216, 0.12);
+  --focus-ring: 0 0 0 3px rgba(0, 173, 216, 0.25);
+  --menu-shadow: 0 12px 32px rgba(23, 32, 43, 0.14), 0 2px 6px rgba(23, 32, 43, 0.08);
+  --thumb-shadow: rgba(23,32,43,0.18);
+  --multi-bg: #dcf4fb;
+  --multi-border: #7fd3ea;
+  --multi-fg: #00546a;
 }
 
 html, body {
@@ -69,7 +83,8 @@ html, body {
  * default; highlight on hover and while a drag is in progress so the
  * affordance is obvious. */
 .rail-handle, .inspector-handle {
-  background: var(--border);
+  /* 5px hit area, drawn as a 1px hairline in the middle. */
+  background: linear-gradient(to right, transparent 2px, var(--border) 2px 3px, transparent 3px);
   cursor: ew-resize;
   user-select: none;
   transition: background 0.15s;
@@ -78,7 +93,7 @@ html, body {
 .inspector-handle { grid-area: inspector-handle; }
 .rail-handle:hover, .rail-handle.dragging,
 .inspector-handle:hover, .inspector-handle.dragging {
-  background: var(--accent, #007acc);
+  background: linear-gradient(to right, transparent 1px, var(--accent) 1px 4px, transparent 4px);
 }
 
 .toolbar {
@@ -87,10 +102,10 @@ html, body {
   align-items: center;
   flex-wrap: wrap;
   box-sizing: border-box;
-  min-height: 44px;
+  min-height: 48px;
   font-size: 13px;
-  padding: 4px 12px;
-  gap: 4px 5px;
+  padding: 6px 12px;
+  gap: 4px 2px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
 }
@@ -101,6 +116,7 @@ html, body {
   gap: 6px;
   font-weight: 600;
 }
+.toolbar .title { margin-right: 6px; }
 .toolbar .title img { width: 24px; height: 24px; }
 /* The wordmark gives way first when space runs out; the icon stays. */
 @media (max-width: 1500px) {
@@ -111,37 +127,61 @@ html, body {
   background: transparent;
   color: var(--fg);
   border: 1px solid transparent;
-  padding: 4px 8px;
-  border-radius: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
   font: inherit;
+  font-weight: 500;
   /* A wrapping flex row breaks lines on the basis width, before shrinking:
    * keep it modest so the title doesn't push controls onto a second row. */
   flex: 0 1 90px;
   min-width: 80px;
 }
 
-.toolbar .deck-title:hover, .toolbar .deck-title:focus {
-  border-color: var(--border-strong);
+.toolbar .deck-title:hover { background: var(--bg-hover); }
+.toolbar .deck-title:focus {
+  border-color: var(--accent);
   outline: none;
   background: var(--bg-input);
+  box-shadow: var(--focus-ring);
+}
+
+/* Thin vertical rule between toolbar groups (spans in editor.html). */
+.toolbar .tb-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 6px;
+  background: var(--border-strong);
+  flex: 0 0 auto;
 }
 
 .toolbar .spacer { flex: 1; }
 
 .toolbar button, .toolbar a {
-  background: var(--bg-button);
+  background: transparent;
   color: var(--fg);
-  border: 1px solid var(--border-strong);
-  padding: 4px 8px;
+  border: 1px solid transparent;
+  padding: 5px 9px;
   white-space: nowrap;
-  border-radius: 4px;
+  border-radius: 6px;
   cursor: pointer;
   font: inherit;
+  font-weight: 500;
   text-decoration: none;
+  transition: background 0.12s, color 0.12s;
 }
 
 .toolbar button:hover, .toolbar a:hover {
-  background: var(--bg-button-hover);
+  background: var(--bg-hover);
+}
+.toolbar button:focus-visible, .toolbar a:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+/* A dropdown's trigger stays lit while its list is open. */
+.toolbar .add-menu.open > button,
+.toolbar .export-menu.open > button {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .toolbar button:disabled {
@@ -149,8 +189,18 @@ html, body {
   cursor: default;
 }
 .toolbar button:disabled:hover {
-  background: var(--bg-button);
+  background: transparent;
 }
+
+/* Undo / redo glyphs read small at 13px. */
+.toolbar #btn-undo, .toolbar #btn-redo { font-size: 16px; padding: 3px 8px; }
+
+/* The one filled button: preview the slide's actions. */
+.toolbar #btn-play, .toolbar #btn-stop {
+  background: var(--accent-fill);
+  color: #fff;
+}
+.toolbar #btn-play:hover, .toolbar #btn-stop:hover { background: var(--accent-fill-hover); }
 
 /* Playback controls (End state / Actions / ▶ Play / ■ Stop). Moved out of the
  * floating canvas-toolbar into the top toolbar; this keeps the group laid out
@@ -158,18 +208,18 @@ html, body {
 .toolbar .play-bar {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding-left: 5px;
-  border-left: 1px solid var(--border-strong);
+  gap: 2px;
 }
 
 .toolbar .dirty {
   color: #e0a040;
   font-size: 12px;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
 }
 
 .toolbar .dirty.clean {
-  color: #4caf50;
+  color: var(--fg-muted);
 }
 
 /* Avatar strip — one circle per other editor currently connected. The
@@ -200,7 +250,7 @@ html, body {
 .presence-avatar.self {
   /* Outer green ring marks "this is you" without changing the letter color
    * or fighting the per-user background color used by the inner circle. */
-  box-shadow: 0 0 0 1px var(--bg-panel, #fff), 0 0 0 3px #4caf50;
+  box-shadow: 0 0 0 1px var(--bg-panel, #fff), 0 0 0 3px var(--accent);
 }
 .presence-avatar-img {
   position: absolute;
@@ -270,22 +320,23 @@ html, body {
   background: var(--bg-panel);
   border-right: 1px solid var(--border);
   overflow-y: auto;
-  padding: 8px;
+  padding: 10px;
 }
 
 .rail-actions {
   display: flex;
-  gap: 4px;
-  margin-bottom: 8px;
+  gap: 6px;
+  margin-bottom: 10px;
 }
 
 .rail-actions button {
   flex: 1;
   background: var(--bg-button);
   color: var(--fg);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   padding: 6px;
-  border-radius: 4px;
+  border-radius: 6px;
+  font-weight: 500;
   cursor: pointer;
   font: inherit;
   font-size: 12px;
@@ -296,25 +347,33 @@ html, body {
 .thumb {
   position: relative;
   border: 2px solid transparent;
-  border-radius: 4px;
-  margin-bottom: 8px;
+  border-radius: 8px;
+  margin-bottom: 10px;
   cursor: pointer;
-  background: #fff;
+  background: var(--bg-button);
   overflow: hidden;
   user-select: none;
+  box-shadow: 0 0 0 1px var(--border);
+  transition: box-shadow 0.12s;
 }
+.thumb:hover { box-shadow: 0 0 0 1px var(--border-strong); }
 
-.thumb.active { border-color: var(--accent); }
+.thumb.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
 
 .thumb .thumb-num {
   position: absolute;
-  top: 2px;
+  top: 4px;
   left: 4px;
-  background: rgba(0,0,0,0.6);
+  background: rgba(14, 17, 22, 0.72);
   color: #fff;
   font-size: 10px;
-  padding: 1px 4px;
-  border-radius: 2px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 5px;
+  border-radius: 4px;
   z-index: 10;
 }
 
@@ -332,7 +391,7 @@ html, body {
 /* Slide title under each thumbnail so the author can recognise slides at a
    glance. Empty (untitled) slides render an empty box that collapses to ~0. */
 .thumb .thumb-label {
-  padding: 2px 6px;
+  padding: 4px 8px;
   font-size: 11px;
   line-height: 1.3;
   color: var(--fg-muted, #aaa);
@@ -341,7 +400,8 @@ html, body {
   text-overflow: ellipsis;
 }
 .thumb .thumb-label:empty { padding: 0; }
-.thumb.active .thumb-label { color: var(--fg, #eee); }
+.thumb.active .thumb-label { color: var(--fg, #eee); font-weight: 500; }
+.thumb.active .thumb-num { background: var(--accent-fill); }
 
 .thumb .thumb-actions button {
   background: rgba(0,0,0,0.7);
@@ -351,11 +411,12 @@ html, body {
   height: 18px;
   font-size: 10px;
   cursor: pointer;
-  border-radius: 2px;
+  border-radius: 4px;
   padding: 0;
 }
 
 .thumb-frame {
+  background: #fff;
   width: 100%;
   /* Default 16:9; overridden per-deck via --thumb-aspect so non-16:9 canvases
    * (4:3, A4, 21:9, …) get the right thumbnail box. */
@@ -373,8 +434,8 @@ html, body {
 }
 
 .thumb.dragging { opacity: 0.4; }
-.thumb.drop-above { border-top: 2px solid #007acc; }
-.thumb.drop-below { border-bottom: 2px solid #007acc; }
+.thumb.drop-above { border-top: 2px solid var(--accent); }
+.thumb.drop-below { border-bottom: 2px solid var(--accent); }
 
 .thumb.hidden-slide .thumb-frame { opacity: 0.45; filter: grayscale(0.6); }
 .thumb.hidden-slide .thumb-num { background: rgba(0,0,0,0.4); }
@@ -384,11 +445,10 @@ html, body {
   left: 4px;
   background: rgba(180, 60, 60, 0.85);
   color: #fff;
-  font-size: 9px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  padding: 1px 5px;
-  border-radius: 2px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
   z-index: 10;
   pointer-events: none;
 }
@@ -398,13 +458,12 @@ html, body {
   position: absolute;
   bottom: 2px;
   right: 4px;
-  background: rgba(70, 120, 200, 0.9);
+  background: rgba(0, 125, 156, 0.92);
   color: #fff;
-  font-size: 9px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  padding: 1px 5px;
-  border-radius: 2px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
   z-index: 10;
   pointer-events: none;
 }
@@ -420,8 +479,8 @@ html, body {
   background: var(--bg-panel);
   color: var(--fg);
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  border-radius: 10px;
+  box-shadow: var(--menu-shadow);
   padding: 4px;
 }
 .slide-add-menu button {
@@ -439,7 +498,7 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.slide-add-menu button:hover { background: var(--bg-button-hover); }
+.slide-add-menu button:hover { background: var(--bg-hover); }
 .slide-add-menu-sep { height: 1px; margin: 4px 2px; background: var(--border-strong); }
 
 /* Add-slide picker cards: a live slide preview + the name. */
@@ -459,8 +518,8 @@ html, body {
 .slide-add-menu .slide-add-thumb {
   width: 150px;
   flex: 0 0 auto;
-  border: 1px solid var(--border-strong);
-  border-radius: 3px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
   background: #fff;            /* canvas-colour box; empty slide reads the same */
   overflow: hidden;
 }
@@ -474,8 +533,8 @@ html, body {
   background: var(--bg-panel);
   color: var(--fg);
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  border-radius: 10px;
+  box-shadow: var(--menu-shadow);
   padding: 4px;
   user-select: none;
 }
@@ -486,13 +545,13 @@ html, body {
   background: transparent;
   color: var(--fg);
   border: 0;
-  border-radius: 4px;
+  border-radius: 6px;
   padding: 6px 10px;
   font: inherit;
   cursor: pointer;
   white-space: nowrap;
 }
-.context-menu button:hover { background: var(--bg-button-hover); }
+.context-menu button:hover { background: var(--bg-hover); }
 .context-menu button:disabled { opacity: 0.4; cursor: default; }
 .context-menu button:disabled:hover { background: transparent; }
 .context-menu button.danger { color: #f08a8a; }
@@ -538,15 +597,16 @@ html, body {
   content: 'Drop image to add';
   position: absolute;
   inset: 8px;
-  border: 2px dashed #007acc;
-  border-radius: 6px;
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #007acc;
+  color: var(--accent);
   font-size: 18px;
+  font-weight: 500;
   pointer-events: none;
-  background: rgba(0, 122, 204, 0.05);
+  background: var(--accent-soft);
   z-index: 200;
 }
 
@@ -613,7 +673,7 @@ html, body {
   transition: background 0.15s;
 }
 .notes-resize:hover,
-.notes-resize.dragging { background: var(--accent, #007acc); }
+.notes-resize.dragging { background: var(--accent); }
 
 .notes-pane-head {
   flex: 0 0 30px;
@@ -624,24 +684,22 @@ html, body {
   user-select: none;
 }
 .notes-pane-title {
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
   color: var(--fg-muted, #888);
 }
 .notes-pane-btn {
-  background: var(--bg-button);
-  color: var(--fg);
-  border: 1px solid var(--border-strong);
-  border-radius: 3px;
+  background: transparent;
+  color: var(--fg-muted);
+  border: 1px solid transparent;
+  border-radius: 6px;
   cursor: pointer;
   font: inherit;
   font-size: 12px;
   line-height: 1;
-  padding: 2px 8px;
+  padding: 4px 8px;
 }
-.notes-pane-btn:hover { background: var(--bg-button-hover); }
+.notes-pane-btn:hover { background: var(--bg-hover); color: var(--fg); }
 
 .notes-pane-text {
   flex: 1;
@@ -664,12 +722,12 @@ html, body {
 }
 
 .canvas-scaler .el.selected {
-  outline: 2px solid #007acc;
+  outline: 2px solid var(--accent);
   outline-offset: 0;
 }
 
 .canvas-scaler .el.selected:not(.primary) {
-  outline-color: #4ea0d8;
+  outline-color: #5fc8e3;
   outline-style: dashed;
 }
 
@@ -712,13 +770,13 @@ html, body {
 .canvas-scaler .tbl-divider.tbl-divider-col { cursor: col-resize !important; }
 .canvas-scaler .tbl-divider.tbl-divider-row { cursor: row-resize !important; }
 .canvas-scaler .tbl-divider:hover {
-  background: rgba(0, 122, 204, 0.4);
+  background: rgba(0, 173, 216, 0.4);
 }
 
 .canvas-scaler .marquee {
   position: absolute;
-  border: 1px dashed #007acc;
-  background: rgba(0, 122, 204, 0.12);
+  border: 1px solid var(--accent);
+  background: rgba(0, 173, 216, 0.1);
   pointer-events: none;
   z-index: 9000;
 }
@@ -754,8 +812,10 @@ html, body {
   width: 12px;
   height: 12px;
   background: #fff;
-  border: 2px solid #007acc;
+  border: 2px solid var(--accent);
+  border-radius: 3px;
   box-sizing: border-box;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
   z-index: 10000;
   pointer-events: auto;
 }
@@ -790,7 +850,7 @@ html, body {
 .handle-line {
   position: absolute;
   width: 1px;
-  background: #007acc;
+  background: var(--accent);
   z-index: 9999;
   pointer-events: none;
 }
@@ -814,12 +874,14 @@ html, body {
   right: 0;
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
-  border-radius: 4px;
+  border-radius: 10px;
+  box-shadow: var(--menu-shadow);
+  padding: 4px;
   display: none;
   flex-direction: column;
   min-width: 200px;
   z-index: 1000;
-  margin-top: 2px;
+  margin-top: 6px;
 }
 .export-menu.open .export-menu-list,
 .clear-menu.open .clear-menu-list { display: flex; }
@@ -828,7 +890,8 @@ html, body {
   background: transparent;
   border: 0;
   color: var(--fg);
-  padding: 8px 12px;
+  padding: 7px 10px;
+  border-radius: 6px;
   text-align: left;
   cursor: pointer;
   font: inherit;
@@ -836,19 +899,19 @@ html, body {
   white-space: nowrap;
 }
 .export-menu-list button:hover,
-.clear-menu-list button:hover { background: var(--bg-button-hover); }
+.clear-menu-list button:hover { background: var(--bg-hover); }
 /* Links in the Present and ⋯ menus look like the menu's buttons. */
 .export-menu-list a {
   background: transparent;
   border: 0;
-  border-radius: 0;
+  border-radius: 6px;
   color: var(--fg);
-  padding: 8px 12px;
+  padding: 7px 10px;
   font-size: 13px;
   white-space: nowrap;
 }
-.export-menu-list a:hover { background: var(--bg-button-hover); }
-.export-menu-sep { height: 1px; margin: 4px 6px; background: var(--border-strong); }
+.export-menu-list a:hover { background: var(--bg-hover); }
+.export-menu-sep { height: 1px; margin: 4px 8px; background: var(--border-strong); }
 
 .add-menu-list {
   position: absolute;
@@ -856,12 +919,14 @@ html, body {
   left: 0;
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
-  border-radius: 4px;
+  border-radius: 10px;
+  box-shadow: var(--menu-shadow);
+  padding: 4px;
   display: none;
   flex-direction: column;
-  min-width: 140px;
+  min-width: 160px;
   z-index: 1000;
-  margin-top: 2px;
+  margin-top: 6px;
 }
 
 .add-menu.open .add-menu-list { display: flex; }
@@ -870,14 +935,15 @@ html, body {
   background: transparent;
   border: 0;
   color: var(--fg);
-  padding: 8px 12px;
+  padding: 7px 10px;
+  border-radius: 6px;
   text-align: left;
   cursor: pointer;
   font: inherit;
   font-size: 13px;
 }
 
-.add-menu-list button:hover { background: var(--bg-button-hover); }
+.add-menu-list button:hover { background: var(--bg-hover); }
 
 /* Shape quick-pick: a wrapping grid of preview thumbnails instead of a list. */
 .add-menu-list.shape-picker {
@@ -895,11 +961,11 @@ html, body {
   align-items: center;
   justify-content: center;
   background: var(--bg-button);
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
 }
 .add-menu-list.shape-picker button:hover {
-  background: var(--bg-button-hover);
+  background: var(--accent-soft);
   border-color: var(--accent);
 }
 .add-menu-list.shape-picker button svg { width: 100%; height: 100%; display: block; }
@@ -972,40 +1038,45 @@ html, body {
 
 .inspector .btn-group button {
   flex: 1;
-  background: var(--bg-input);
-  border: 1px solid var(--border-strong);
-  color: var(--fg);
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  color: var(--fg-muted);
   padding: 4px 6px;
   cursor: pointer;
   font: inherit;
   font-size: 12px;
 }
 
-.inspector .btn-group button:hover { background: var(--bg-hover); }
-.inspector .btn-group button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-.inspector .btn-group button:not(:last-child) { border-right: 0; }
-.inspector .btn-group button:first-child { border-top-left-radius: 3px; border-bottom-left-radius: 3px; }
-.inspector .btn-group button:last-child { border-top-right-radius: 3px; border-bottom-right-radius: 3px; }
+/* Segmented control: a recessed track with the active segment raised. */
+.inspector .btn-group {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.inspector .btn-group button:hover { background: var(--bg-hover); color: var(--fg); }
+.inspector .btn-group button.active { background: var(--accent-fill); color: #fff; }
 
 .inspector {
   grid-area: inspector;
   background: var(--bg-panel);
   border-left: 1px solid var(--border);
   overflow-y: auto;
-  padding: 12px;
+  padding: 14px;
   font-size: 20px;
 }
 
 .inspector h3 {
-  margin: 0 0 8px;
-  font-size: 18px;
-  text-transform: uppercase;
-  color: var(--fg-muted);
-  letter-spacing: 0.5px;
+  margin: 0 0 10px;
+  font-size: 19px;
+  font-weight: 600;
+  color: var(--fg);
 }
 
 /* ID badge shown next to inspector type headers (Slide / Text element / Cell).
- * Defeats the parent h3's uppercase + letter-spacing so case-sensitive IDs
+ * Normal weight + no letter-spacing so case-sensitive IDs
  * (ULIDs, "el-1") read correctly, and uses a monospace font for clarity. */
 .inspector h3 .hdr-id {
   font-size: 15px;
@@ -1041,41 +1112,59 @@ html, body {
   background: var(--bg-input);
   color: var(--fg);
   border: 1px solid var(--border-strong);
-  border-radius: 3px;
-  padding: 4px 6px;
+  border-radius: 6px;
+  padding: 5px 8px;
   font: inherit;
   font-size: 18px;
   width: 100%;
   box-sizing: border-box;
+  transition: border-color 0.12s, box-shadow 0.12s;
 }
+.inspector input[type=text]:hover,
+.inspector input[type=number]:hover,
+.inspector textarea:hover,
+.inspector select:hover { border-color: var(--fg-dim); }
+.inspector input[type=text]:focus,
+.inspector input[type=number]:focus,
+.inspector textarea:focus,
+.inspector select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+.inspector input[type=number] { font-variant-numeric: tabular-nums; }
 
 .inspector textarea { min-height: 60px; resize: vertical; }
 
-.inspector input[type=color] { padding: 0; height: 28px; cursor: pointer; }
+.inspector input[type=color] { padding: 2px; height: 32px; cursor: pointer; }
 
 /* Numeric / font-size field flanked by − / + stepper buttons. Shared by the
  * element inspector and the deck panel, so it's unscoped. */
-.stepper { display: flex; align-items: stretch; gap: 2px; }
+.stepper { display: flex; align-items: stretch; gap: 0; }
 .stepper input { flex: 1; min-width: 0; text-align: center; padding-left: 2px; padding-right: 2px; }
+/* − field + read as one control: the buttons share the field's border. */
+.stepper input, .inspector .stepper input { border-radius: 0 !important; position: relative; z-index: 1; }
 /* Hide the native number spinner — the − / + buttons replace it. */
 .stepper input[type=number] { -moz-appearance: textfield; }
 .stepper input[type=number]::-webkit-outer-spin-button,
 .stepper input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .stepper .stepper-btn {
   flex: 0 0 auto;
-  width: 20px;
-  background: var(--bg-input);
-  color: var(--fg);
+  width: 22px;
+  background: var(--bg-button);
+  color: var(--fg-muted);
   border: 1px solid var(--border-strong);
-  border-radius: 3px;
+  border-radius: 0;
   cursor: pointer;
   font-size: 15px;
   line-height: 1;
   padding: 0;
   user-select: none;
 }
-.stepper .stepper-btn:hover { background: var(--bg-hover); }
-.stepper .stepper-btn:active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.stepper .stepper-btn:first-child { border-radius: 6px 0 0 6px; border-right: 0; }
+.stepper .stepper-btn:last-child  { border-radius: 0 6px 6px 0; border-left: 0; }
+.stepper .stepper-btn:hover { background: var(--bg-hover); color: var(--fg); }
+.stepper .stepper-btn:active { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
 
 .inspector .empty-msg {
   color: var(--fg-dim);
@@ -1120,10 +1209,10 @@ html, body {
   max-height: 86vh;
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: 12px;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
   overflow: hidden;
 }
 
@@ -1142,10 +1231,10 @@ html, body {
 .modal-head .spacer { flex: 1; }
 
 .modal-head .upload-btn {
-  background: var(--accent);
+  background: var(--accent-fill);
   color: #fff;
-  padding: 4px 12px;
-  border-radius: 4px;
+  padding: 5px 12px;
+  border-radius: 6px;
   cursor: pointer;
   font-size: 13px;
   user-select: none;
@@ -1178,7 +1267,7 @@ html, body {
 }
 
 .modal-body.drag-target {
-  background: rgba(0, 122, 204, 0.06);
+  background: var(--accent-soft);
   outline: 2px dashed var(--accent);
   outline-offset: -8px;
 }
@@ -1195,9 +1284,10 @@ html, body {
   position: relative;
   background: #fff;
   border: 2px solid transparent;
-  border-radius: 4px;
+  border-radius: 8px;
   overflow: hidden;
   cursor: pointer;
+  box-shadow: 0 0 0 1px var(--border);
   /* aspect-ratio only sizes the box when content is shorter than the implied
      height; a file-icon label long enough to wrap pushes min-content past it
      and the tile grows tall. Pin the height (and min-height:0) so the box is
@@ -1280,15 +1370,16 @@ html, body {
   color: var(--fg);
   border: 1px solid var(--border-strong);
   padding: 6px 14px;
-  border-radius: 4px;
+  border-radius: 6px;
   cursor: pointer;
   font: inherit;
   font-size: 13px;
+  font-weight: 500;
 }
 
 .modal-foot button:hover { background: var(--bg-button-hover); }
-.modal-foot button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.modal-foot button.primary:hover { background: #0e8be0; }
+.modal-foot button.primary { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
+.modal-foot button.primary:hover { background: var(--accent-fill-hover); }
 .modal-foot button:disabled { opacity: 0.4; cursor: not-allowed; }
 
 .inline-pick {
@@ -1409,8 +1500,8 @@ html, body {
   background: var(--bg-panel);
   color: var(--fg);
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  border-radius: 10px;
+  box-shadow: var(--menu-shadow);
   z-index: 9000;
   display: flex;
   flex-direction: column;
@@ -1423,8 +1514,8 @@ html, body {
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
-  background: var(--bg-button);
-  border-bottom: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
   cursor: move;
   user-select: none;
   flex: 0 0 auto;
