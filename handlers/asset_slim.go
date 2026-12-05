@@ -16,12 +16,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"image"
-	"image/color"
 	_ "image/gif" // register GIF for image.Decode; encode side never used
 	"image/jpeg"
 	"image/png"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // slimImagesHeader carries the slim directive, e.g. "maxpx=1920,q=82".
@@ -97,18 +98,23 @@ func slimAsset(orig []byte, maxPx, quality int) (data []byte, contentType string
 	if err != nil {
 		return nil, "", false
 	}
+	orient := 1
 	if isJPEG {
-		if o := jpegOrientation(orig); o != 1 {
-			img = applyOrientation(img, o)
-		}
+		orient = jpegOrientation(orig)
 	}
 
+	// Downscale first, then bake the orientation into the (much smaller)
+	// result. Orientations 5–8 swap the axes, so the target box is computed
+	// on the oriented size and swapped back for the source.
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if longest := max(w, h); longest > maxPx {
-		tw := w * maxPx / longest
-		th := h * maxPx / longest
-		img = downscale(img, max(tw, 1), max(th, 1))
+		tw := max(w*maxPx/longest, 1)
+		th := max(h*maxPx/longest, 1)
+		img = downscale(img, tw, th)
+	}
+	if orient != 1 {
+		img = applyOrientation(img, orient)
 	}
 
 	var out bytes.Buffer
@@ -170,86 +176,201 @@ func hasAlpha(img image.Image) bool {
 }
 
 // downscale shrinks src to tw×th with area (box) averaging — the right filter
-// for pure downscales, no ringing. Averages alpha-premultiplied values (what
-// RGBA() returns), which is the correct space for resampling.
+// for pure downscales, no ringing. Averages alpha-premultiplied 16-bit values
+// (what RGBA() returns), which is the correct space for resampling.
+//
+// Each source row is read once into a buffer through the concrete type's
+// accessor (YCbCrAt, NRGBAAt, ...) rather than the image.Image interface:
+// the same values as At().RGBA(), without an interface call and a boxed
+// color per pixel. Output rows are split across CPUs.
 func downscale(src image.Image, tw, th int) *image.RGBA {
 	sb := src.Bounds()
 	sw, sh := sb.Dx(), sb.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
-	for dy := range th {
-		y0 := sb.Min.Y + dy*sh/th
-		y1 := sb.Min.Y + (dy+1)*sh/th
-		if y1 <= y0 {
-			y1 = y0 + 1
-		}
-		for dx := range tw {
-			x0 := sb.Min.X + dx*sw/tw
-			x1 := sb.Min.X + (dx+1)*sw/tw
-			if x1 <= x0 {
-				x1 = x0 + 1
-			}
-			var r, g, b, a, n uint64
-			for y := y0; y < y1; y++ {
-				for x := x0; x < x1; x++ {
-					pr, pg, pb, pa := src.At(x, y).RGBA()
-					r += uint64(pr)
-					g += uint64(pg)
-					b += uint64(pb)
-					a += uint64(pa)
-					n++
+	if sw <= 0 || sh <= 0 {
+		return dst
+	}
+	// Column ranges are the same for every output row.
+	xr := make([]int, tw+1)
+	for dx := range tw {
+		xr[dx] = dx * sw / tw
+	}
+	xr[tw] = sw
+
+	workers := min(runtime.GOMAXPROCS(0), th, 8)
+	var wg sync.WaitGroup
+	for wk := range workers {
+		lo, hi := wk*th/workers, (wk+1)*th/workers
+		wg.Go(func() {
+			read := rowReader(src)
+			row := make([]uint32, 4*sw)
+			acc := make([]uint64, 4*tw)
+			for dy := lo; dy < hi; dy++ {
+				y0 := dy * sh / th
+				y1 := (dy + 1) * sh / th
+				if y1 <= y0 {
+					y1 = y0 + 1
+				}
+				clear(acc)
+				for y := y0; y < y1; y++ {
+					read(sb.Min.Y+y, row)
+					for dx := range tw {
+						x0, x1 := xr[dx], xr[dx+1]
+						if x1 <= x0 {
+							x1 = x0 + 1
+						}
+						var r, g, b, a uint64
+						for i := 4 * x0; i < 4*x1; i += 4 {
+							r += uint64(row[i])
+							g += uint64(row[i+1])
+							b += uint64(row[i+2])
+							a += uint64(row[i+3])
+						}
+						k := 4 * dx
+						acc[k] += r
+						acc[k+1] += g
+						acc[k+2] += b
+						acc[k+3] += a
+					}
+				}
+				off := dy * dst.Stride
+				for dx := range tw {
+					x0, x1 := xr[dx], xr[dx+1]
+					if x1 <= x0 {
+						x1 = x0 + 1
+					}
+					n := uint64((y1 - y0) * (x1 - x0))
+					k := 4 * dx
+					dst.Pix[off+k] = uint8(acc[k] / n >> 8)
+					dst.Pix[off+k+1] = uint8(acc[k+1] / n >> 8)
+					dst.Pix[off+k+2] = uint8(acc[k+2] / n >> 8)
+					dst.Pix[off+k+3] = uint8(acc[k+3] / n >> 8)
 				}
 			}
-			dst.SetRGBA(dx, dy, color.RGBA{
-				R: uint8(r / n >> 8),
-				G: uint8(g / n >> 8),
-				B: uint8(b / n >> 8),
-				A: uint8(a / n >> 8),
-			})
+		})
+	}
+	wg.Wait()
+	return dst
+}
+
+// rowReader returns a function that fills row (4 values per pixel) with the
+// premultiplied 16-bit RGBA of source row y, exactly as At(x, y).RGBA()
+// would, via the concrete accessor when the decoder's type is known.
+func rowReader(src image.Image) func(y int, row []uint32) {
+	b := src.Bounds()
+	put := func(row []uint32, i int, r, g, bl, a uint32) {
+		row[i], row[i+1], row[i+2], row[i+3] = r, g, bl, a
+	}
+	switch im := src.(type) {
+	case *image.YCbCr:
+		return func(y int, row []uint32) {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, g, bl, a := im.YCbCrAt(x, y).RGBA()
+				put(row, 4*(x-b.Min.X), r, g, bl, a)
+			}
+		}
+	case *image.RGBA:
+		return func(y int, row []uint32) {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, g, bl, a := im.RGBAAt(x, y).RGBA()
+				put(row, 4*(x-b.Min.X), r, g, bl, a)
+			}
+		}
+	case *image.NRGBA:
+		return func(y int, row []uint32) {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, g, bl, a := im.NRGBAAt(x, y).RGBA()
+				put(row, 4*(x-b.Min.X), r, g, bl, a)
+			}
+		}
+	case *image.Gray:
+		return func(y int, row []uint32) {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, g, bl, a := im.GrayAt(x, y).RGBA()
+				put(row, 4*(x-b.Min.X), r, g, bl, a)
+			}
+		}
+	case *image.Paletted:
+		// Resolve the palette once instead of per pixel.
+		pal := make([][4]uint32, len(im.Palette))
+		for i, c := range im.Palette {
+			r, g, bl, a := c.RGBA()
+			pal[i] = [4]uint32{r, g, bl, a}
+		}
+		return func(y int, row []uint32) {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				i := 4 * (x - b.Min.X)
+				if ci := int(im.ColorIndexAt(x, y)); ci < len(pal) {
+					c := pal[ci]
+					put(row, i, c[0], c[1], c[2], c[3])
+				} else {
+					put(row, i, 0, 0, 0, 0xffff) // bad index (At would panic): opaque black
+				}
+			}
 		}
 	}
-	return dst
+	return func(y int, row []uint32) {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bl, a := src.At(x, y).RGBA()
+			put(row, 4*(x-b.Min.X), r, g, bl, a)
+		}
+	}
 }
 
 // applyOrientation bakes an EXIF orientation (2–8) into pixels so the
 // re-encoded image renders the way Chrome would have rendered the original
-// (CSS image-orientation: from-image is the default).
+// (CSS image-orientation: from-image is the default). Runs on the downscaled
+// image, so the generic per-pixel path is cheap; an *image.RGBA (what
+// downscale returns) is remapped by copying 4-byte pixels directly.
 func applyOrientation(src image.Image, o int) image.Image {
 	sb := src.Bounds()
 	w, h := sb.Dx(), sb.Dy()
-	at := func(x, y int) color.Color { return src.At(sb.Min.X+x, sb.Min.Y+y) }
 
+	// srcXY maps a destination pixel to the source pixel it comes from.
 	var dw, dh int
-	var pick func(x, y int) color.Color
+	var srcXY func(x, y int) (int, int)
 	switch o {
 	case 2: // mirror horizontal
 		dw, dh = w, h
-		pick = func(x, y int) color.Color { return at(w-1-x, y) }
+		srcXY = func(x, y int) (int, int) { return w - 1 - x, y }
 	case 3: // rotate 180°
 		dw, dh = w, h
-		pick = func(x, y int) color.Color { return at(w-1-x, h-1-y) }
+		srcXY = func(x, y int) (int, int) { return w - 1 - x, h - 1 - y }
 	case 4: // mirror vertical
 		dw, dh = w, h
-		pick = func(x, y int) color.Color { return at(x, h-1-y) }
+		srcXY = func(x, y int) (int, int) { return x, h - 1 - y }
 	case 5: // transpose
 		dw, dh = h, w
-		pick = func(x, y int) color.Color { return at(y, x) }
+		srcXY = func(x, y int) (int, int) { return y, x }
 	case 6: // rotate 90° CW
 		dw, dh = h, w
-		pick = func(x, y int) color.Color { return at(y, h-1-x) }
+		srcXY = func(x, y int) (int, int) { return y, h - 1 - x }
 	case 7: // transverse
 		dw, dh = h, w
-		pick = func(x, y int) color.Color { return at(w-1-y, h-1-x) }
+		srcXY = func(x, y int) (int, int) { return w - 1 - y, h - 1 - x }
 	case 8: // rotate 270° CW
 		dw, dh = h, w
-		pick = func(x, y int) color.Color { return at(w-1-y, x) }
+		srcXY = func(x, y int) (int, int) { return w - 1 - y, x }
 	default:
 		return src
 	}
 
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	if rgba, ok := src.(*image.RGBA); ok {
+		for y := range dh {
+			for x := range dw {
+				sx, sy := srcXY(x, y)
+				si := rgba.PixOffset(sb.Min.X+sx, sb.Min.Y+sy)
+				di := dst.PixOffset(x, y)
+				copy(dst.Pix[di:di+4], rgba.Pix[si:si+4])
+			}
+		}
+		return dst
+	}
 	for y := range dh {
 		for x := range dw {
-			dst.Set(x, y, pick(x, y))
+			sx, sy := srcXY(x, y)
+			dst.Set(x, y, src.At(sb.Min.X+sx, sb.Min.Y+sy))
 		}
 	}
 	return dst

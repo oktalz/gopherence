@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"image"
 	"image/color"
+	"image/color/palette"
+	"image/draw"
 	"image/jpeg"
 	"image/png"
 	"math/rand"
@@ -324,4 +326,107 @@ func TestServeAsset_SlimHeaderLoopbackOnly(t *testing.T) {
 	if !bytes.Equal(rec.Body.Bytes(), orig) {
 		t.Error("non-loopback request must serve the original bytes")
 	}
+}
+
+// refDownscale is the previous, interface-based implementation, kept as the
+// reference the fast path must match bit for bit.
+func refDownscale(src image.Image, tw, th int) *image.RGBA {
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
+	for dy := range th {
+		y0 := sb.Min.Y + dy*sh/th
+		y1 := sb.Min.Y + (dy+1)*sh/th
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for dx := range tw {
+			x0 := sb.Min.X + dx*sw/tw
+			x1 := sb.Min.X + (dx+1)*sw/tw
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var r, g, b, a, n uint64
+			for y := y0; y < y1; y++ {
+				for x := x0; x < x1; x++ {
+					pr, pg, pb, pa := src.At(x, y).RGBA()
+					r += uint64(pr)
+					g += uint64(pg)
+					b += uint64(pb)
+					a += uint64(pa)
+					n++
+				}
+			}
+			dst.SetRGBA(dx, dy, color.RGBA{R: uint8(r / n >> 8), G: uint8(g / n >> 8), B: uint8(b / n >> 8), A: uint8(a / n >> 8)})
+		}
+	}
+	return dst
+}
+
+func TestDownscale_MatchesReference(t *testing.T) {
+	alpha := noisyImage(301, 197, true) // NRGBA with alpha
+	opaque := noisyImage(301, 197, false)
+	jpg, err := jpeg.Decode(bytes.NewReader(encJPEG(t, opaque, 90))) // *image.YCbCr 4:2:0
+	if err != nil {
+		t.Fatal(err)
+	}
+	rgba := image.NewRGBA(alpha.Bounds())
+	draw.Draw(rgba, rgba.Bounds(), alpha, image.Point{}, draw.Src)
+	gray := image.NewGray(opaque.Bounds())
+	draw.Draw(gray, gray.Bounds(), opaque, image.Point{}, draw.Src)
+	pal := image.NewPaletted(opaque.Bounds(), palette.Plan9)
+	draw.Draw(pal, pal.Bounds(), opaque, image.Point{}, draw.Src)
+	cmyk := image.NewCMYK(opaque.Bounds()) // generic At() fallback
+	draw.Draw(cmyk, cmyk.Bounds(), opaque, image.Point{}, draw.Src)
+
+	imgs := map[string]image.Image{
+		"nrgba": alpha, "ycbcr": jpg, "rgba": rgba, "gray": gray, "paletted": pal, "cmyk": cmyk,
+		"ycbcr-sub": jpg.(*image.YCbCr).SubImage(image.Rect(13, 7, 290, 180)),
+		"nrgba-sub": alpha.SubImage(image.Rect(5, 9, 211, 150)),
+	}
+	for name, img := range imgs {
+		for _, sz := range [][2]int{{100, 66}, {37, 91}, {1, 1}, {150, 98}, {299, 196}} {
+			got, want := downscale(img, sz[0], sz[1]), refDownscale(img, sz[0], sz[1])
+			if !bytes.Equal(got.Pix, want.Pix) {
+				t.Errorf("%s → %dx%d differs from reference", name, sz[0], sz[1])
+			}
+		}
+	}
+}
+
+// Downscale-then-orient must give the oriented size, and the same picture
+// (within box-filter rounding) as orient-then-downscale.
+func TestSlimOrientationAfterDownscale(t *testing.T) {
+	src := noisyImage(400, 200, false)
+	for _, o := range []int{2, 3, 4, 5, 6, 7, 8} {
+		a := applyOrientation(downscale(src, 100, 50), o)
+		ref := applyOrientation(src, o)
+		rb := ref.Bounds()
+		b := refDownscale(ref, a.Bounds().Dx(), a.Bounds().Dy())
+		if a.Bounds().Dx() != rb.Dx()/4 || a.Bounds().Dy() != rb.Dy()/4 {
+			t.Fatalf("o=%d: got %v, want %dx%d", o, a.Bounds(), rb.Dx()/4, rb.Dy()/4)
+		}
+		if !bytes.Equal(a.(*image.RGBA).Pix, b.Pix) {
+			t.Errorf("o=%d: downscale-then-orient differs from orient-then-downscale", o)
+		}
+	}
+}
+
+func BenchmarkSlimDownscale(b *testing.B) {
+	src := noisyImage(6000, 4000, false) // 24 MP
+	jpg, _ := jpeg.Decode(bytes.NewReader(func() []byte {
+		var buf bytes.Buffer
+		_ = jpeg.Encode(&buf, src, &jpeg.Options{Quality: 90})
+		return buf.Bytes()
+	}()))
+	b.Run("new", func(b *testing.B) {
+		for b.Loop() {
+			downscale(jpg, 1920, 1280)
+		}
+	})
+	b.Run("reference", func(b *testing.B) {
+		for b.Loop() {
+			refDownscale(jpg, 1920, 1280)
+		}
+	})
 }
