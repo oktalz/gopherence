@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "id": "terminal-code",
+  "title": "Edit the code, then run it",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Edit the code, then run it",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e-hello",
+      "type": "code",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 1060,
+        "h": 640
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "language": "go",
+        "source": "",
+        "fontSize": "30px",
+        "file": "hello/main.go",
+        "dynamic": true,
+        "editable": true
+      }
+    },
+    {
+      "id": "e-run",
+      "type": "terminal",
+      "position": {
+        "x": 1200,
+        "y": 240
+      },
+      "size": {
+        "w": 620,
+        "h": 640
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "command": "go run .",
+        "prompt": "$ ",
+        "fontSize": "28px",
+        "background": "#1e1e1e",
+        "color": "#f0f0f0",
+        "runButtonH": "right",
+        "runFontSize": "28px",
+        "cwd": "hello",
+        "useCodeId": "e-hello",
+        "showExitCode": true
+      }
+    }
+  ],
+  "notes": "The terminal splices the code element in before running, so edits made during the talk are what runs."
+}

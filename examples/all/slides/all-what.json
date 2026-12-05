@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "id": "all-what",
+  "title": "What it is",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "What it is",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 1060,
+        "h": 760
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "markdown": "- One Go binary, the UI is embedded\n- Positioned elements on a 1920×1080 canvas\n- Live code, a terminal, charts, diagrams, math\n- Editor, viewer and presenter in sync\n- Export to PDF, PNG or an offline HTML bundle",
+        "fontSize": "42px",
+        "color": "#13212e"
+      }
+    },
+    {
+      "id": "e02",
+      "type": "image",
+      "position": {
+        "x": 1260,
+        "y": 260
+      },
+      "size": {
+        "w": 560,
+        "h": 560
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "src": "/assets/gopherence-icon.svg",
+        "fit": "contain"
+      },
+      "lockRatio": true
+    }
+  ],
+  "notes": "The main idea: a design-tool canvas, but with live developer content."
+}

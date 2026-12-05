@@ -1,0 +1,205 @@
+{
+  "version": 1,
+  "id": "links-embed",
+  "title": "Embedded HTML and web pages",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Embedded HTML and web pages",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "embed",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 840,
+        "h": 620
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "html": "<style>body{margin:0;display:grid;place-items:center;height:100vh;font:600 48px sans-serif;background:linear-gradient(135deg,#00add8,#0d2b3e);color:#fff}</style><div>Any HTML, sandboxed</div>"
+      }
+    },
+    {
+      "id": "e02",
+      "type": "iframe",
+      "position": {
+        "x": 980,
+        "y": 240
+      },
+      "size": {
+        "w": 840,
+        "h": 620
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "url": "/assets/page.html"
+      }
+    },
+    {
+      "id": "e03",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 880
+      },
+      "size": {
+        "w": 840,
+        "h": 60
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "top"
+      },
+      "z": 5,
+      "content": {
+        "markdown": "embed: an HTML snippet",
+        "fontSize": "30px",
+        "color": "#5b6b7a"
+      }
+    },
+    {
+      "id": "e04",
+      "type": "text",
+      "position": {
+        "x": 980,
+        "y": 880
+      },
+      "size": {
+        "w": 840,
+        "h": 60
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "top"
+      },
+      "z": 6,
+      "content": {
+        "markdown": "iframe: a page, here assets/page.html",
+        "fontSize": "30px",
+        "color": "#5b6b7a"
+      }
+    }
+  ],
+  "notes": "embed renders an HTML snippet in a sandboxed frame; iframe shows a URL (if that site allows framing)."
+}

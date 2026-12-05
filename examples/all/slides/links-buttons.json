@@ -1,0 +1,404 @@
+{
+  "version": 1,
+  "id": "links-buttons",
+  "title": "Buttons that navigate",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Buttons that navigate",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "shape",
+      "position": {
+        "x": 140,
+        "y": 440
+      },
+      "size": {
+        "w": 360,
+        "h": 160
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8",
+        "radius": 24
+      },
+      "clickAction": {
+        "kind": "prev"
+      }
+    },
+    {
+      "id": "e02",
+      "type": "text",
+      "position": {
+        "x": 140,
+        "y": 440
+      },
+      "size": {
+        "w": 360,
+        "h": 160
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "middle"
+      },
+      "z": 4,
+      "content": {
+        "markdown": "◀ Previous",
+        "fontSize": "36px",
+        "color": "#ffffff",
+        "bold": true
+      },
+      "clickAction": {
+        "kind": "prev"
+      }
+    },
+    {
+      "id": "e03",
+      "type": "shape",
+      "position": {
+        "x": 560,
+        "y": 440
+      },
+      "size": {
+        "w": 360,
+        "h": 160
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 5,
+      "content": {
+        "shape": "rect",
+        "fill": "#0d2b3e",
+        "radius": 24
+      },
+      "clickAction": {
+        "kind": "menu"
+      }
+    },
+    {
+      "id": "e04",
+      "type": "text",
+      "position": {
+        "x": 560,
+        "y": 440
+      },
+      "size": {
+        "w": 360,
+        "h": 160
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "middle"
+      },
+      "z": 6,
+      "content": {
+        "markdown": "Slide menu",
+        "fontSize": "36px",
+        "color": "#ffffff",
+        "bold": true
+      },
+      "clickAction": {
+        "kind": "menu"
+      }
+    },
+    {
+      "id": "e05",
+      "type": "shape",
+      "position": {
+        "x": 980,
+        "y": 440
+      },
+      "size": {
+        "w": 360,
+        "h": 160
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 7,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8",
+        "radius": 24
+      },
+      "clickAction": {
+        "kind": "next"
+      }
+    },
+    {
+      "id": "e06",
+      "type": "text",
+      "position": {
+        "x": 980,
+        "y": 440
+      },
+      "size": {
+        "w": 360,
+        "h": 160
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "middle"
+      },
+      "z": 8,
+      "content": {
+        "markdown": "Next ▶",
+        "fontSize": "36px",
+        "color": "#ffffff",
+        "bold": true
+      },
+      "clickAction": {
+        "kind": "next"
+      }
+    },
+    {
+      "id": "e07",
+      "type": "shape",
+      "position": {
+        "x": 1400,
+        "y": 440
+      },
+      "size": {
+        "w": 360,
+        "h": 160
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 9,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8",
+        "radius": 24
+      },
+      "clickAction": {
+        "kind": "goto",
+        "slideIndex": 1
+      }
+    },
+    {
+      "id": "e08",
+      "type": "text",
+      "position": {
+        "x": 1400,
+        "y": 440
+      },
+      "size": {
+        "w": 360,
+        "h": 160
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "middle"
+      },
+      "z": 10,
+      "content": {
+        "markdown": "Back to start",
+        "fontSize": "36px",
+        "color": "#ffffff",
+        "bold": true
+      },
+      "clickAction": {
+        "kind": "goto",
+        "slideIndex": 1
+      }
+    },
+    {
+      "id": "e09",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 700
+      },
+      "size": {
+        "w": 1720,
+        "h": 60
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "top"
+      },
+      "z": 11,
+      "content": {
+        "markdown": "Click them in the viewer (in the editor, a click selects).",
+        "fontSize": "32px",
+        "color": "#5b6b7a"
+      }
+    }
+  ],
+  "notes": "Any element can get a click action in the viewer: next, previous, the slide menu, or jump to a slide."
+}

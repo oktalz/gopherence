@@ -373,16 +373,13 @@ The validator messages always include the element ID and a specific reason (e.g.
 
 ## Examples
 
-The repo's `examples/` deck has six starter chart slides — one per supported type:
+The `examples/charts` deck has one chart of each supported type:
 
-- [examples/slides/01HCHART-BAR.json](examples/slides/01HCHART-BAR.json) — multi-series bar with `k` Y-axis format.
-- [examples/slides/01HCHART-LINE.json](examples/slides/01HCHART-LINE.json) — two-city temperature line chart, including negative values.
-- [examples/slides/01HCHART-AREA.json](examples/slides/01HCHART-AREA.json) — Free vs Pro user growth, area fill.
-- [examples/slides/01HCHART-PIE.json](examples/slides/01HCHART-PIE.json) — market share, one tiny slice using the leader-line label.
-- [examples/slides/01HCHART-DOUGHNUT.json](examples/slides/01HCHART-DOUGHNUT.json) — build pipeline runtime breakdown.
-- [examples/slides/01HCHART-SCATTER.json](examples/slides/01HCHART-SCATTER.json) — height vs weight, two clusters.
+- [charts-bar-line.json](examples/charts/slides/charts-bar-line.json): a multi-series bar chart and a two-city temperature line chart with negative values.
+- [charts-area-scatter.json](examples/charts/slides/charts-area-scatter.json): Free vs Pro user growth (area, `k` Y-axis format) and height vs weight in two clusters (scatter).
+- [charts-pie.json](examples/charts/slides/charts-pie.json): editor market share with one small slice using the leader-line label (pie), and a build-time breakdown (doughnut).
 
-Run `go run . --dir examples` (or whatever your usual launch is) and open the editor to inspect them.
+Run `go run . --dir examples/charts` and open the editor to inspect them.
 
 ---
 

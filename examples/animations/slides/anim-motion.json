@@ -1,0 +1,223 @@
+{
+  "version": 1,
+  "id": "anim-motion",
+  "title": "Move, resize, rotate, recolour",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Move, resize, rotate, recolour",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e-ball",
+      "type": "shape",
+      "position": {
+        "x": 160,
+        "y": 420
+      },
+      "size": {
+        "w": 200,
+        "h": 200
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "shape": "ellipse",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e-star",
+      "type": "shape",
+      "position": {
+        "x": 860,
+        "y": 640
+      },
+      "size": {
+        "w": 200,
+        "h": 200
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "shape": "star",
+        "fill": "#007d9c"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 900
+      },
+      "size": {
+        "w": 1720,
+        "h": 60
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "top"
+      },
+      "z": 5,
+      "content": {
+        "markdown": "Plays on load, then the star spins on click.",
+        "fontSize": "32px",
+        "color": "#5b6b7a"
+      }
+    }
+  ],
+  "actions": [
+    {
+      "target": "e-ball",
+      "trigger": "auto",
+      "duration": 1200,
+      "easing": "ease-in-out",
+      "to": {
+        "position": {
+          "x": 860,
+          "y": 300
+        }
+      }
+    },
+    {
+      "target": "e-ball",
+      "trigger": "after-previous",
+      "duration": 900,
+      "to": {
+        "position": {
+          "x": 1560,
+          "y": 420
+        },
+        "size": {
+          "w": 200,
+          "h": 200
+        },
+        "background": "#fdd55c"
+      }
+    },
+    {
+      "target": "e-star",
+      "trigger": "click",
+      "duration": 1500,
+      "direction": "cw",
+      "to": {
+        "transform": {
+          "rotate": 360
+        }
+      }
+    },
+    {
+      "target": "e-star",
+      "trigger": "with-previous",
+      "duration": 1500,
+      "to": {
+        "opacity": 0.3
+      }
+    }
+  ],
+  "notes": "Property animations move an element to a new position, size, angle, opacity or colour. In the editor, drag the element at a playhead moment to set where it goes."
+}

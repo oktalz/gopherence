@@ -73,6 +73,19 @@ Things to know:
   symlinks and other special files are skipped, and unpacking is capped at
   8 GiB / 200,000 entries.
 
+## Examples
+
+`examples/` holds ready-to-run decks:
+
+- `examples/all`: a presentation about Gopherence that uses every element type.
+- One deck per feature: `text`, `code`, `terminal`, `mermaid`, `math`,
+  `charts`, `tables`, `shapes`, `media`, `links`, `animations`,
+  `transitions` and `presenting`.
+
+```sh
+go run . --dir examples/all
+```
+
 ## Deck layout
 
 A deck is a plain directory, so it can be versioned with git:

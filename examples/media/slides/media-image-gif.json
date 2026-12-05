@@ -1,0 +1,275 @@
+{
+  "version": 1,
+  "id": "media-image-gif",
+  "title": "Images and GIFs",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Images and GIFs",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "image",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 520,
+        "h": 520
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "src": "/assets/gopherence-icon.svg",
+        "fit": "contain"
+      },
+      "lockRatio": true
+    },
+    {
+      "id": "e02",
+      "type": "image",
+      "position": {
+        "x": 700,
+        "y": 240
+      },
+      "size": {
+        "w": 520,
+        "h": 520
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "src": "/assets/gopherence-icon.svg",
+        "fit": "cover",
+        "shape": "ellipse"
+      },
+      "lockRatio": true
+    },
+    {
+      "id": "e03",
+      "type": "gif",
+      "position": {
+        "x": 1300,
+        "y": 330
+      },
+      "size": {
+        "w": 560,
+        "h": 315
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 5,
+      "content": {
+        "src": "/assets/bounce.gif",
+        "fit": "contain"
+      }
+    },
+    {
+      "id": "e04",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 790
+      },
+      "size": {
+        "w": 560,
+        "h": 60
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "top"
+      },
+      "z": 6,
+      "content": {
+        "markdown": "contain",
+        "fontSize": "30px",
+        "color": "#5b6b7a"
+      }
+    },
+    {
+      "id": "e05",
+      "type": "text",
+      "position": {
+        "x": 700,
+        "y": 790
+      },
+      "size": {
+        "w": 560,
+        "h": 60
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "top"
+      },
+      "z": 7,
+      "content": {
+        "markdown": "clipped to an ellipse",
+        "fontSize": "30px",
+        "color": "#5b6b7a"
+      }
+    },
+    {
+      "id": "e06",
+      "type": "text",
+      "position": {
+        "x": 1300,
+        "y": 790
+      },
+      "size": {
+        "w": 560,
+        "h": 60
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "center",
+        "v": "top"
+      },
+      "z": 8,
+      "content": {
+        "markdown": "animated GIF",
+        "fontSize": "30px",
+        "color": "#5b6b7a"
+      }
+    }
+  ],
+  "notes": "Images and GIFs fit with contain or cover, and can be clipped to a shape."
+}

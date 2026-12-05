@@ -1,0 +1,210 @@
+{
+  "version": 1,
+  "id": "shapes-container",
+  "title": "Containers group and clip",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Containers group and clip",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e-group",
+      "type": "container",
+      "position": {
+        "x": 360,
+        "y": 260
+      },
+      "size": {
+        "w": 1200,
+        "h": 600
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "background": {
+          "color": "#e8f6fa"
+        },
+        "children": [
+          {
+            "id": "c1",
+            "type": "shape",
+            "position": {
+              "x": -120,
+              "y": 340
+            },
+            "size": {
+              "w": 400,
+              "h": 400
+            },
+            "transform": {
+              "scale": {
+                "x": 1,
+                "y": 1
+              },
+              "rotate": 0,
+              "skew": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            "align": {
+              "h": "center",
+              "v": "middle"
+            },
+            "z": 1,
+            "content": {
+              "shape": "ellipse",
+              "fill": "#00add8"
+            }
+          },
+          {
+            "id": "c2",
+            "type": "shape",
+            "position": {
+              "x": 960,
+              "y": -100
+            },
+            "size": {
+              "w": 400,
+              "h": 400
+            },
+            "transform": {
+              "scale": {
+                "x": 1,
+                "y": 1
+              },
+              "rotate": 0,
+              "skew": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            "align": {
+              "h": "center",
+              "v": "middle"
+            },
+            "z": 2,
+            "content": {
+              "shape": "star",
+              "fill": "#fdd55c"
+            }
+          },
+          {
+            "id": "c3",
+            "type": "text",
+            "position": {
+              "x": 300,
+              "y": 200
+            },
+            "size": {
+              "w": 600,
+              "h": 200
+            },
+            "transform": {
+              "scale": {
+                "x": 1,
+                "y": 1
+              },
+              "rotate": 0,
+              "skew": {
+                "x": 0,
+                "y": 0
+              }
+            },
+            "align": {
+              "h": "center",
+              "v": "middle"
+            },
+            "z": 3,
+            "content": {
+              "markdown": "Children are clipped to the box",
+              "fontSize": "44px",
+              "bold": true,
+              "color": "#13212e"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "notes": "A container holds child elements, clips them, and moves as one."
+}

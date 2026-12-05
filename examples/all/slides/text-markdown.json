@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "id": "text-markdown",
+  "title": "Text is markdown",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Text is markdown",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 840,
+        "h": 760
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "markdown": "Write **bold**, *italic*, `inline code` and [links](https://go.dev).\n\n- Bullet lists\n- with *nested*\n  - items\n\n1. Numbered lists\n2. keep their order",
+        "fontSize": "40px",
+        "color": "#13212e"
+      }
+    },
+    {
+      "id": "e02",
+      "type": "text",
+      "position": {
+        "x": 980,
+        "y": 240
+      },
+      "size": {
+        "w": 840,
+        "h": 760
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "markdown": "Task lists render as checkboxes:\n\n- [x] write the talk\n- [x] add a live demo\n- [ ] rehearse\n\n> Quotes and tables work too.",
+        "fontSize": "40px",
+        "color": "#13212e"
+      }
+    }
+  ],
+  "notes": "Every text element is markdown: headings, emphasis, lists, links and task lists."
+}

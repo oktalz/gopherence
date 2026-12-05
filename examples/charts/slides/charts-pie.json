@@ -1,0 +1,202 @@
+{
+  "version": 1,
+  "id": "charts-pie",
+  "title": "Charts: pie and doughnut",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Charts: pie and doughnut",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "chart",
+      "position": {
+        "x": 100,
+        "y": 230
+      },
+      "size": {
+        "w": 840,
+        "h": 700
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "type": "pie",
+        "style": {
+          "fontSize": "26px",
+          "palette": [
+            "#00add8",
+            "#0d2b3e",
+            "#fdd55c",
+            "#ce3262",
+            "#5dc9e2",
+            "#8a6fdf"
+          ]
+        },
+        "title": "Editor share",
+        "categories": [
+          "VS Code",
+          "GoLand",
+          "Vim",
+          "Other"
+        ],
+        "series": [
+          {
+            "name": "share",
+            "values": [
+              52,
+              28,
+              14,
+              6
+            ]
+          }
+        ],
+        "legend": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": "e02",
+      "type": "chart",
+      "position": {
+        "x": 980,
+        "y": 230
+      },
+      "size": {
+        "w": 840,
+        "h": 700
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "type": "doughnut",
+        "style": {
+          "fontSize": "26px",
+          "palette": [
+            "#00add8",
+            "#0d2b3e",
+            "#fdd55c",
+            "#ce3262",
+            "#5dc9e2",
+            "#8a6fdf"
+          ]
+        },
+        "title": "Build time",
+        "categories": [
+          "Compile",
+          "Test",
+          "Lint",
+          "Package"
+        ],
+        "series": [
+          {
+            "name": "time",
+            "values": [
+              40,
+              35,
+              15,
+              10
+            ]
+          }
+        ],
+        "legend": {
+          "show": false
+        }
+      }
+    }
+  ]
+}

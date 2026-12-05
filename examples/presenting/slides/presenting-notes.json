@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "id": "presenting-notes",
+  "title": "Presenter view and notes",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Presenter view and notes",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 1720,
+        "h": 760
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "markdown": "Open **/presenter** next to the viewer:\n\n- current and next slide\n- these speaker notes\n- an elapsed timer\n\nKeys: → ↓ Space next · ← ↑ previous · **r** run terminal · **m** overview",
+        "fontSize": "40px",
+        "color": "#13212e"
+      }
+    }
+  ],
+  "notes": "These are speaker notes. The presenter window shows them with the current and next slide and a timer. Viewers follow along live."
+}

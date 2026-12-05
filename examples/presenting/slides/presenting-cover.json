@@ -1,0 +1,141 @@
+{
+  "version": 1,
+  "id": "presenting-cover",
+  "background": {
+    "color": "#0d2b3e"
+  },
+  "elements": [
+    {
+      "id": "e-logo",
+      "type": "image",
+      "position": {
+        "x": 100,
+        "y": 300
+      },
+      "size": {
+        "w": 300,
+        "h": 300
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 1,
+      "content": {
+        "src": "/assets/gopherence-icon.svg",
+        "fit": "contain"
+      },
+      "lockRatio": true
+    },
+    {
+      "id": "e-cover-title",
+      "type": "text",
+      "position": {
+        "x": 460,
+        "y": 330
+      },
+      "size": {
+        "w": 1360,
+        "h": 150
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "markdown": "Presenting",
+        "fontSize": "104px",
+        "color": "#ffffff",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-cover-sub",
+      "type": "text",
+      "position": {
+        "x": 460,
+        "y": 490
+      },
+      "size": {
+        "w": 1360,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "markdown": "A Gopherence feature example",
+        "fontSize": "44px",
+        "color": "#a9d8e6"
+      }
+    },
+    {
+      "id": "e-cover-rule",
+      "type": "shape",
+      "position": {
+        "x": 460,
+        "y": 640
+      },
+      "size": {
+        "w": 160,
+        "h": 10
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "shape": "rect",
+        "fill": "#fdd55c"
+      }
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+gotake 1
+term 72x14
+title "gopherence quick start"
+
+marker 0.0 "build"
+out    0.4 "\e[1;32m~/talks\e[0m $ "
+type   0.3 "go build -o gopherence ." 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07
+out    0.3 "\r\n"
+out    1.2 "\e[1;32m~/talks\e[0m $ "
+marker 0.0 "run"
+type   0.3 "./gopherence --dir ./my-deck" 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07 0.06 0.08 0.05 0.07
+out    0.3 "\r\n"
+out    0.4 "gopherence: generated initial passcode for this deck.\r\n"
+out    0.05 "gopherence:   username: \e[1malice\e[0m\r\n"
+out    0.05 "gopherence:   passcode: \e[1m3q9X-7hTk-pL2m\e[0m\r\n"
+out    0.3 "listening on \e[36mhttp://127.0.0.1:8080\e[0m\r\n"

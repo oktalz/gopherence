@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "title": "Code",
+  "author": "Gopherence examples",
+  "canvas": {
+    "width": 1920,
+    "height": 1080
+  },
+  "slides": [
+    "code-cover",
+    "code-highlight",
+    "code-file"
+  ],
+  "theme": {
+    "background": "#ffffff",
+    "fontFamily": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    "color": "#13212e",
+    "codeTheme": "prism-one-dark"
+  },
+  "showSlideNumbers": true
+}

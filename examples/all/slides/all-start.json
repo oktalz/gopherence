@@ -1,0 +1,176 @@
+{
+  "version": 1,
+  "id": "all-start",
+  "title": "Quick start",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Quick start",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "code",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 1060,
+        "h": 320
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "language": "bash",
+        "source": "go build -o gopherence .\n./gopherence --dir ./my-deck\n\n# then open\n# http://127.0.0.1:8080/editor",
+        "fontSize": "36px"
+      }
+    },
+    {
+      "id": "e02",
+      "type": "text",
+      "position": {
+        "x": 1220,
+        "y": 240
+      },
+      "size": {
+        "w": 600,
+        "h": 400
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "markdown": "An empty folder becomes a new deck. The first start prints a passcode for the editor.",
+        "fontSize": "34px",
+        "color": "#13212e"
+      }
+    },
+    {
+      "id": "e03",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 700
+      },
+      "size": {
+        "w": 1720,
+        "h": 80
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 5,
+      "content": {
+        "markdown": "Or `docker run -p 8080:8080 -v $PWD/my-deck:/deck ghcr.io/oktalz/gopherence`",
+        "fontSize": "32px",
+        "color": "#5b6b7a"
+      }
+    }
+  ],
+  "notes": "Two commands. The passcode is printed only once."
+}

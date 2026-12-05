@@ -1,0 +1,165 @@
+{
+  "version": 1,
+  "id": "all-code-size",
+  "title": "Inside: Go per package",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Inside: Go per package",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "chart",
+      "position": {
+        "x": 100,
+        "y": 230
+      },
+      "size": {
+        "w": 1720,
+        "h": 720
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "type": "bar",
+        "style": {
+          "fontSize": "26px",
+          "palette": [
+            "#00add8",
+            "#0d2b3e",
+            "#fdd55c",
+            "#ce3262",
+            "#5dc9e2",
+            "#8a6fdf"
+          ]
+        },
+        "categories": [
+          "handlers",
+          "export",
+          "render",
+          "store",
+          "model",
+          "source",
+          "server",
+          "environment"
+        ],
+        "series": [
+          {
+            "name": "code",
+            "values": [
+              8029,
+              1784,
+              2496,
+              2297,
+              2032,
+              514,
+              331,
+              240
+            ]
+          },
+          {
+            "name": "tests",
+            "values": [
+              2105,
+              3934,
+              1096,
+              1247,
+              1111,
+              535,
+              89,
+              133
+            ]
+          }
+        ],
+        "yAxis": {
+          "grid": true,
+          "label": "lines"
+        },
+        "legend": {
+          "show": true,
+          "position": "bottom"
+        }
+      }
+    }
+  ],
+  "notes": "Counted from this repository when the examples were generated (top 8 packages)."
+}

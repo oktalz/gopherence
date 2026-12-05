@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "title": "Images, GIFs, video, audio and speech",
+  "author": "Gopherence examples",
+  "canvas": {
+    "width": 1920,
+    "height": 1080
+  },
+  "slides": [
+    "media-cover",
+    "media-image-gif",
+    "media-video-audio"
+  ],
+  "theme": {
+    "background": "#ffffff",
+    "fontFamily": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    "color": "#13212e",
+    "codeTheme": "prism-one-dark"
+  },
+  "showSlideNumbers": true
+}

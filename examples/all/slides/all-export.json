@@ -1,0 +1,179 @@
+{
+  "version": 1,
+  "id": "all-export",
+  "title": "Export anywhere",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Export anywhere",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "table",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 1720,
+        "h": 560
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "rows": [
+          {
+            "cells": [
+              {
+                "markdown": "**Export**",
+                "background": "#0d2b3e",
+                "color": "#ffffff"
+              },
+              {
+                "markdown": "**You get**",
+                "background": "#0d2b3e",
+                "color": "#ffffff"
+              }
+            ]
+          },
+          {
+            "cells": [
+              {
+                "markdown": "PDF"
+              },
+              {
+                "markdown": "vector PDF, a compressed one, or one JPEG per page"
+              }
+            ]
+          },
+          {
+            "cells": [
+              {
+                "markdown": "PNG"
+              },
+              {
+                "markdown": "the current slide, or a zip of all of them"
+              }
+            ]
+          },
+          {
+            "cells": [
+              {
+                "markdown": "HTML bundle"
+              },
+              {
+                "markdown": "an offline viewer in a zip"
+              }
+            ]
+          },
+          {
+            "cells": [
+              {
+                "markdown": "Raw deck"
+              },
+              {
+                "markdown": "a `.tar.gz` you can serve with `--archive`"
+              }
+            ]
+          }
+        ],
+        "headerRow": true,
+        "cellPadding": 18,
+        "fontSize": "38px",
+        "color": "#13212e",
+        "border": {
+          "color": "#c9d6df",
+          "width": 2
+        },
+        "columns": [
+          {
+            "width": 480
+          },
+          {
+            "width": 1240
+          }
+        ]
+      }
+    }
+  ],
+  "notes": "PDF and PNG are rendered by headless Chromium; the HTML bundle needs no server at all."
+}

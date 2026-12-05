@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "id": "mermaid-flow",
+  "title": "Mermaid diagrams",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Mermaid diagrams",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e-flow",
+      "type": "mermaid",
+      "position": {
+        "x": 100,
+        "y": 230
+      },
+      "size": {
+        "w": 1720,
+        "h": 720
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "source": "flowchart LR\n  E[Editor] -- save --> S((gopherence))\n  S -- SSE --> V1[Viewer]\n  S -- SSE --> V2[Viewer]\n  S -- SSE --> P[Presenter]\n  P -- next slide --> S\n  S -- render --> X[PDF / PNG / HTML]"
+      }
+    }
+  ],
+  "notes": "Mermaid source is stored in the slide and rendered in the browser. Theme, look and layout can be set per element or deck-wide."
+}

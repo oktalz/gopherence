@@ -1,0 +1,237 @@
+{
+  "version": 1,
+  "id": "charts-bar-line",
+  "title": "Charts: bar and line",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "Charts: bar and line",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e01",
+      "type": "chart",
+      "position": {
+        "x": 100,
+        "y": 230
+      },
+      "size": {
+        "w": 840,
+        "h": 700
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "type": "bar",
+        "style": {
+          "fontSize": "26px",
+          "palette": [
+            "#00add8",
+            "#0d2b3e",
+            "#fdd55c",
+            "#ce3262",
+            "#5dc9e2",
+            "#8a6fdf"
+          ]
+        },
+        "title": "Talks per quarter",
+        "categories": [
+          "Q1",
+          "Q2",
+          "Q3",
+          "Q4"
+        ],
+        "series": [
+          {
+            "name": "Meetups",
+            "values": [
+              4,
+              6,
+              5,
+              8
+            ]
+          },
+          {
+            "name": "Conferences",
+            "values": [
+              1,
+              2,
+              4,
+              3
+            ]
+          }
+        ],
+        "yAxis": {
+          "grid": true
+        },
+        "legend": {
+          "show": true,
+          "position": "bottom"
+        }
+      }
+    },
+    {
+      "id": "e02",
+      "type": "chart",
+      "position": {
+        "x": 980,
+        "y": 230
+      },
+      "size": {
+        "w": 840,
+        "h": 700
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "type": "line",
+        "style": {
+          "fontSize": "26px",
+          "palette": [
+            "#00add8",
+            "#0d2b3e",
+            "#fdd55c",
+            "#ce3262",
+            "#5dc9e2",
+            "#8a6fdf"
+          ]
+        },
+        "title": "Temperature (°C)",
+        "categories": [
+          "Jan",
+          "Mar",
+          "May",
+          "Jul",
+          "Sep",
+          "Nov"
+        ],
+        "series": [
+          {
+            "name": "Zagreb",
+            "values": [
+              1,
+              9,
+              17,
+              23,
+              17,
+              6
+            ],
+            "smooth": true
+          },
+          {
+            "name": "Oslo",
+            "values": [
+              -4,
+              1,
+              11,
+              17,
+              11,
+              0
+            ],
+            "smooth": true
+          }
+        ],
+        "yAxis": {
+          "grid": true
+        },
+        "legend": {
+          "show": true,
+          "position": "bottom"
+        }
+      }
+    }
+  ],
+  "notes": "Charts are drawn as SVG from data stored in the slide. Edit the numbers in the inspector."
+}

@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "id": "terminal-run",
+  "title": "A real terminal on the slide",
+  "background": {
+    "color": "#ffffff"
+  },
+  "elements": [
+    {
+      "id": "e-title",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 64
+      },
+      "size": {
+        "w": 1720,
+        "h": 120
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "middle"
+      },
+      "z": 1,
+      "content": {
+        "markdown": "A real terminal on the slide",
+        "fontSize": "72px",
+        "color": "#13212e",
+        "bold": true
+      }
+    },
+    {
+      "id": "e-rule",
+      "type": "shape",
+      "position": {
+        "x": 100,
+        "y": 186
+      },
+      "size": {
+        "w": 120,
+        "h": 8
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 2,
+      "content": {
+        "shape": "rect",
+        "fill": "#00add8"
+      }
+    },
+    {
+      "id": "e-term",
+      "type": "terminal",
+      "position": {
+        "x": 100,
+        "y": 240
+      },
+      "size": {
+        "w": 1720,
+        "h": 440
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 3,
+      "content": {
+        "command": "echo \"Hello from $(uname -s)\" && date && ls",
+        "prompt": "$ ",
+        "fontSize": "34px",
+        "background": "#1e1e1e",
+        "color": "#f0f0f0",
+        "runButtonH": "right",
+        "runFontSize": "28px",
+        "showExitCode": true
+      }
+    },
+    {
+      "id": "e01",
+      "type": "text",
+      "position": {
+        "x": 100,
+        "y": 720
+      },
+      "size": {
+        "w": 1720,
+        "h": 200
+      },
+      "transform": {
+        "scale": {
+          "x": 1,
+          "y": 1
+        },
+        "rotate": 0,
+        "skew": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "align": {
+        "h": "left",
+        "v": "top"
+      },
+      "z": 4,
+      "content": {
+        "markdown": "Commands run **on the server** in the deck directory. Output streams to every viewer. Press **r** or the ▶ button.",
+        "fontSize": "36px",
+        "color": "#5b6b7a"
+      }
+    }
+  ],
+  "notes": "Press the run button or 'r'. The command runs on the server, in the deck directory, and the output streams to every viewer."
+}

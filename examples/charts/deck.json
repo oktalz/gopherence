@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "title": "Charts",
+  "author": "Gopherence examples",
+  "canvas": {
+    "width": 1920,
+    "height": 1080
+  },
+  "slides": [
+    "charts-cover",
+    "charts-bar-line",
+    "charts-area-scatter",
+    "charts-pie"
+  ],
+  "theme": {
+    "background": "#ffffff",
+    "fontFamily": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    "color": "#13212e",
+    "codeTheme": "prism-one-dark"
+  },
+  "showSlideNumbers": true
+}

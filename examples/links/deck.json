@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "title": "Links, QR codes, embeds and buttons",
+  "author": "Gopherence examples",
+  "canvas": {
+    "width": 1920,
+    "height": 1080
+  },
+  "slides": [
+    "links-cover",
+    "links-qr-url",
+    "links-embed",
+    "links-buttons"
+  ],
+  "theme": {
+    "background": "#ffffff",
+    "fontFamily": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    "color": "#13212e",
+    "codeTheme": "prism-one-dark"
+  },
+  "showSlideNumbers": true
+}

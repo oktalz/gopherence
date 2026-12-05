@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "title": "Slide transitions",
+  "author": "Gopherence examples",
+  "canvas": {
+    "width": 1920,
+    "height": 1080
+  },
+  "slides": [
+    "transitions-cover",
+    "transition-fade",
+    "transition-slide-left",
+    "transition-slide-right",
+    "transition-zoom-in",
+    "transition-zoom-out"
+  ],
+  "theme": {
+    "background": "#ffffff",
+    "fontFamily": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    "color": "#13212e",
+    "codeTheme": "prism-one-dark"
+  },
+  "showSlideNumbers": true
+}

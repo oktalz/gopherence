@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "title": "Shapes, connectors and containers",
+  "author": "Gopherence examples",
+  "canvas": {
+    "width": 1920,
+    "height": 1080
+  },
+  "slides": [
+    "shapes-cover",
+    "shapes-gallery",
+    "shapes-connectors",
+    "shapes-container"
+  ],
+  "theme": {
+    "background": "#ffffff",
+    "fontFamily": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    "color": "#13212e",
+    "codeTheme": "prism-one-dark"
+  },
+  "showSlideNumbers": true
+}

@@ -1,0 +1,48 @@
+{
+  "version": 2,
+  "title": "Gopherence: every feature",
+  "author": "Gopherence examples",
+  "canvas": {
+    "width": 1920,
+    "height": 1080
+  },
+  "slides": [
+    "all-cover",
+    "all-what",
+    "all-start",
+    "terminal-take",
+    "all-layout",
+    "mermaid-flow",
+    "text-markdown",
+    "code-file",
+    "terminal-code",
+    "charts-bar-line",
+    "math-katex",
+    "table-basic",
+    "shapes-connectors",
+    "media-image-gif",
+    "media-video-audio",
+    "anim-entrances",
+    "anim-motion",
+    "all-collab",
+    "all-export",
+    "links-embed",
+    "links-buttons",
+    "all-ship",
+    "all-code-size",
+    "all-thanks",
+    "presenting-hidden"
+  ],
+  "theme": {
+    "background": "#ffffff",
+    "fontFamily": "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    "color": "#13212e",
+    "codeTheme": "prism-one-dark"
+  },
+  "showSlideNumbers": true,
+  "transition": {
+    "type": "fade",
+    "duration": 400,
+    "easing": "ease"
+  }
+}
