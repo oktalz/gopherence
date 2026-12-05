@@ -321,15 +321,11 @@
   </div>
 </div>
 
-<script src="/static/mermaid/mermaid.min.js"></script>
+<!-- mermaid, KaTeX, chart and QR load on demand (lazy-libs.js) once a slide
+     on the canvas or in the rail contains the matching element. -->
+<script src="/static/lazy-libs.js"></script>
 <script src="/static/mermaid-render.js"></script>
 <script src="/static/take-render.js"></script>
-<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });</script>
-<link rel="stylesheet" href="/static/katex/katex.min.css">
-<script src="/static/katex/katex.min.js"></script>
-<script src="/static/katex/macros.js"></script>
-<script src="/static/qrcode/qrcode.min.js"></script>
-<script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
 <script>
   // Editor-side fetch shim: when a deck has viewer-auth on, the public

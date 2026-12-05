@@ -13,11 +13,9 @@
 <script src="/static/prism/prism-autoloader.min.js"></script>
 <script src="/static/prism/loader.js"></script>
 <script src="/static/prism/scoped-loader.js"></script>
-<script src="/static/mermaid/mermaid.min.js"></script>
+<!-- mermaid, KaTeX, chart and QR load on demand (lazy-libs.js); see wireRenderers. -->
+<script src="/static/lazy-libs.js"></script>
 <script src="/static/mermaid-render.js"></script>
-<script>if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif, "Noto Color Emoji"' });</script>
-<script src="/static/qrcode/qrcode.min.js"></script>
-<script src="/static/chart.js"></script>
 <script src="/static/auth.js"></script>
 <script src="/static/markdown.js"></script>
 <script src="/static/shared-sse.js"></script>
@@ -236,7 +234,46 @@ function parseHashIndex() {
 
 function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
 
-// ─── Mermaid / QR / Chart wiring (mirrors viewer) ────────────────────────
+// ─── Mermaid / math / QR / chart wiring (mirrors viewer) ─────────────────
+// wireRenderers loads each heavy library only when `root` holds a matching
+// element, then wires it. root is a long-lived container (the preview scaler
+// or the next-slide thumb): if navigation replaced its content before a cold
+// load finished, the wiring simply runs over the newer slide, and every wire*
+// skips nodes it already did.
+function wireRenderers(root) {
+  const lazy = (sel, lib, wire) => {
+    if (root.querySelector(sel)) SlidesLibs.ensure(lib).then(() => wire(root)).catch(() => {});
+  };
+  lazy('.el-mermaid', 'mermaid', wireMermaids);
+  lazy('.el-math, .el-math-inline', 'katex', wireMaths);
+  lazy('.el-qrcode', 'qrcode', wireQRCodes);
+  lazy('.el-chart', 'chart', wireCharts);
+}
+
+function wireMaths(root) {
+  if (!window.katex) return;
+  const render = (host, tex, displayMode) => {
+    try {
+      katex.render(tex, host, { displayMode, throwOnError: false, output: 'html', macros: window.KATEX_MACROS || {} });
+    } catch (err) {
+      host.textContent = 'Math error: ' + (err && err.message || err);
+      host.style.color = '#c00';
+    }
+  };
+  root.querySelectorAll('.el-math').forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    const src = node.querySelector('.el-math-source');
+    const host = node.querySelector('.el-math-render');
+    if (src && host) render(host, src.textContent || '', node.dataset.displayMode === '1');
+  });
+  root.querySelectorAll('.el-math-inline').forEach(node => {
+    if (node.dataset.wired) return;
+    node.dataset.wired = '1';
+    render(node, node.textContent || '', node.dataset.displayMode === '1');
+  });
+}
+
 // Shared with the viewer/editor/print: /static/mermaid-render.js.
 function wireMermaids(root) {
   if (window.SlidesMermaid) window.SlidesMermaid.wire(root, 'mermaid-p-');
@@ -302,9 +339,7 @@ async function renderCurrent() {
   scaler.innerHTML = html;
   if (window.Prism) Prism.highlightAllUnder(scaler);
   if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(scaler);
-  wireMermaids(scaler);
-  wireQRCodes(scaler);
-  wireCharts(scaler);
+  wireRenderers(scaler);
   fitScale();
 
   // Notes (markdown).
@@ -347,9 +382,7 @@ async function renderNextThumb() {
     nextThumbInner.innerHTML = html;
     if (window.Prism) Prism.highlightAllUnder(nextThumbInner);
     if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(nextThumbInner);
-    wireMermaids(nextThumbInner);
-    wireQRCodes(nextThumbInner);
-    wireCharts(nextThumbInner);
+    wireRenderers(nextThumbInner);
     fitNextThumb();
     nextThumb.classList.remove('disabled');
     nextThumbCache = { id };

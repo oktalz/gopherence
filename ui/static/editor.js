@@ -1962,6 +1962,40 @@ async function toggleSlideHidden(id) {
   renderRail();
 }
 
+// ---------- Lazy renderer libraries ----------
+// mermaid / KaTeX / chart / QR are not in editor.html: needLib() reports
+// whether a library is usable and, when it isn't, starts loading it (once).
+// When it lands, the canvas is rebuilt and every painted thumb frame is
+// re-decorated, so callers simply skip rendering until then.
+let _libRepaintQueued = false;
+function needLib(name) {
+  if (window.SlidesLibs.has(name)) return true;
+  window.SlidesLibs.ensure(name).then(scheduleLibRepaint, err => console.warn('lazy lib', name, err));
+  return false;
+}
+function scheduleLibRepaint() {
+  if (_libRepaintQueued) return;
+  _libRepaintQueued = true;
+  requestAnimationFrame(() => {
+    _libRepaintQueued = false;
+    if (state.currentSlide) renderCanvasRAF(true);
+    document.querySelectorAll('.thumb-frame').forEach(decorateThumbFrame);
+  });
+}
+
+// decorateThumbFrame runs the client-side renderers over server-rendered
+// slide HTML (rail thumbnail or add-picker preview). Each one skips nodes it
+// already wired, so re-running it after a lazy library arrives is cheap.
+function decorateThumbFrame(frame) {
+  renderMermaidsIn(frame);
+  renderQRCodesIn(frame);
+  // .el-math (standalone) and .el-math-inline (inside text) both rendered.
+  renderMathsIn(frame);
+  if (frame.querySelector('.el-chart') && needLib('chart')) {
+    window.Slides.chart.renderChartsIn(frame, state.deck && state.deck.theme);
+  }
+}
+
 // paintThumbFrame fills a .thumb-frame (rail thumbnail or add-picker preview)
 // with the slide's server-rendered HTML, scales it to the frame, and runs the
 // same client-side decorators the rail uses (Prism, scoped code themes, mermaid,
@@ -1972,13 +2006,7 @@ function paintThumbFrame(frame, id) {
   fitThumb(frame);
   if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(frame);
   if (window.Prism) Prism.highlightAllUnder(frame);
-  renderMermaidsIn(frame);
-  renderQRCodesIn(frame);
-  // .el-math (standalone) and .el-math-inline (inside text) both rendered.
-  renderMathsIn(frame);
-  if (window.Slides && window.Slides.chart) {
-    window.Slides.chart.renderChartsIn(frame, state.deck && state.deck.theme);
-  }
+  decorateThumbFrame(frame);
 }
 
 function fitThumb(frame) {
@@ -2802,8 +2830,10 @@ function fillText(node, el) {
 // editor surface that paints inlineMd() output. Errors are surfaced
 // in the span itself, never thrown.
 function renderInlineMathsIn(root) {
-  if (!root || !window.katex) return;
-  root.querySelectorAll('.el-math-inline').forEach(node => {
+  if (!root) return;
+  const nodes = root.querySelectorAll('.el-math-inline');
+  if (!nodes.length || !needLib('katex')) return;
+  nodes.forEach(node => {
     if (node.dataset.wired) return;
     node.dataset.wired = '1';
     renderKatexInto(node, node.textContent || '', node.dataset.displayMode === '1');
@@ -2814,8 +2844,10 @@ function renderInlineMathsIn(root) {
 // source + render host) and inline .el-math-inline spans under `root`.
 // Used by rail thumbnails, which embed full server-rendered HTML.
 function renderMathsIn(root) {
-  if (!root || !window.katex) return;
-  root.querySelectorAll('.el-math').forEach(node => {
+  if (!root) return;
+  const nodes = root.querySelectorAll('.el-math');
+  if (nodes.length && !needLib('katex')) return; // inline ones wait too
+  nodes.forEach(node => {
     if (node.dataset.wired) return;
     node.dataset.wired = '1';
     const src = node.querySelector('.el-math-source');
@@ -3608,12 +3640,13 @@ function fillIframe(node, el) {
 // Process server-rendered mermaid elements (used by rail thumbs which embed
 // the same HTML the viewer/print page receives).
 function renderMermaidsIn(root) {
-  if (window.SlidesMermaid) window.SlidesMermaid.wire(root, 'mermaid-');
+  if (!root || !root.querySelector('.el-mermaid') || !needLib('mermaid')) return;
+  window.SlidesMermaid.wire(root, 'mermaid-');
 }
 
 function renderMermaidInto(host, source, theme) {
-  if (!window.SlidesMermaid) {
-    host.textContent = '[mermaid library not loaded]';
+  if (!needLib('mermaid')) {
+    host.textContent = 'Loading…';
     return;
   }
   window.SlidesMermaid.render(host, source || '', theme, 'mermaid-');
@@ -3722,7 +3755,7 @@ function fillMath(node, el) {
   host.className = 'el-math-render';
   host.style.cssText = 'width:100%;overflow:hidden;pointer-events:none;';
   node.appendChild(host);
-  if (!window.katex) { host.textContent = '[katex not loaded]'; host.style.color = '#888'; return; }
+  if (!needLib('katex')) { host.textContent = 'Loading…'; host.style.color = '#888'; return; }
   try {
     katex.render(c.latex || '', host, {
       displayMode: !!c.displayMode,
@@ -3737,8 +3770,8 @@ function fillMath(node, el) {
 }
 
 function renderQRCodeInto(host, text, opts) {
-  if (typeof qrcode !== 'function') {
-    host.textContent = '[qrcode library not loaded]';
+  if (!needLib('qrcode')) {
+    host.textContent = 'Loading…';
     return;
   }
   const ec = (opts && opts.ec) || 'M';
@@ -3773,6 +3806,8 @@ function renderQRCodeInto(host, text, opts) {
 function renderQRCodesIn(root) {
   if (!root) return;
   const nodes = root.querySelectorAll('.el-qrcode');
+  // Don't mark nodes wired before the library is here.
+  if (!nodes.length || !needLib('qrcode')) return;
   nodes.forEach(node => {
     if (node.dataset.wired) return;
     node.dataset.wired = '1';
@@ -3833,7 +3868,7 @@ function fillChart(node, el) {
   // Render after the node lands in the DOM with a real size. renderCanvas
   // appends the node, then DOM layout flushes synchronously when offsetWidth
   // is read inside chart.js, so calling immediately is enough.
-  if (window.Slides && window.Slides.chart) {
+  if (needLib('chart')) {
     queueMicrotask(() => {
       try { window.Slides.chart.renderChartNode(node, state.deck && state.deck.theme); }
       catch (e) { /* swallow — error already shown by chart.js */ }
