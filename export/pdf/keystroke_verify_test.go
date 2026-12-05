@@ -79,53 +79,102 @@ func TestKeystrokeVerify(t *testing.T) {
 	}
 	waitFor("editor boot", `(() => { try { return !!state.currentSlide; } catch { return false; } })()`)
 
-	// Put a text element on the current slide, select it, open its inspector.
+	// A text element, a mermaid diagram, a container with a text child and a
+	// table on the current slide; select the text, open its inspector.
 	if _, err := cdpEval(ctx, b, sessionID, `(() => {
-		state.currentSlide.elements.push({
-			id: 'kv1', type: 'text', position: {x: 100, y: 100}, size: {w: 600, h: 200},
-			transform: {scale: {x: 1, y: 1}, rotate: 0, skew: {x: 0, y: 0}},
-			align: {h: 'left', v: 'top'}, z: 99, content: {markdown: 'start'},
-		});
+		const geo = () => ({ transform: {scale: {x: 1, y: 1}, rotate: 0, skew: {x: 0, y: 0}}, align: {h: 'left', v: 'top'} });
+		state.currentSlide.elements.push(
+			Object.assign({ id: 'kv1', type: 'text', position: {x: 100, y: 100}, size: {w: 600, h: 200}, z: 99, content: {markdown: 'start'} }, geo()),
+			Object.assign({ id: 'kv-m', type: 'mermaid', position: {x: 800, y: 100}, size: {w: 500, h: 300}, z: 98, content: {source: 'graph TD; A-->B'} }, geo()),
+			Object.assign({ id: 'kv-c', type: 'container', position: {x: 100, y: 500}, size: {w: 600, h: 300}, z: 97, content: {children: [
+				Object.assign({ id: 'kv-ct', type: 'text', position: {x: 10, y: 10}, size: {w: 400, h: 100}, z: 1, content: {markdown: 'child'} }, geo()),
+			]} }, geo()),
+			Object.assign({ id: 'kv-t', type: 'table', position: {x: 800, y: 500}, size: {w: 400, h: 200}, z: 96, content: {
+				columns: [{width: 200}, {width: 200}], rows: [0, 1].map(() => ({ height: 100, cells: [{markdown: 'a'}, {markdown: 'b'}] })) } }, geo()));
 		selectOnly('kv1'); renderCanvas(); renderInspector();
 		return true;
 	})()`); err != nil {
 		t.Fatal(err)
 	}
 	waitFor("text inspector", `!!document.getElementById('c-md')`)
+	waitFor("mermaid rendered", `!!document.querySelector('.el[data-id="kv-m"] svg')`)
 
-	// Count full rebuilds while firing 20 input events in one task.
+	// Fire 20 input events in one task; count full rebuilds, and check the
+	// mermaid node (and its SVG) survive untouched.
 	v, err := cdpEval(ctx, b, sessionID, `new Promise(res => {
 		let n = 0;
 		const orig = renderCanvas;
 		renderCanvas = function (...a) { n++; return orig.apply(this, a); };
+		const mer = document.querySelector('.el[data-id="kv-m"]');
+		const svg = mer.querySelector('svg');
+		const handles = document.querySelector('#canvas-scaler > [data-handles]');
 		const md = document.getElementById('c-md');
-		const t0 = performance.now();
 		for (let i = 0; i < 20; i++) { md.value = 'typed ' + i; md.dispatchEvent(new Event('input')); }
-		const sync = n, dt = performance.now() - t0;
 		requestAnimationFrame(() => requestAnimationFrame(() => {
 			renderCanvas = orig;
 			const node = document.querySelector('.el[data-id="kv1"]');
-			res(JSON.stringify({ sync, total: n, dispatchMs: Math.round(dt), text: node && node.textContent.trim() }));
+			res(JSON.stringify({ full: n, text: node && node.textContent.trim(),
+				mermaidKept: document.querySelector('.el[data-id="kv-m"]') === mer && mer.querySelector('svg') === svg,
+				handlesKept: document.querySelector('#canvas-scaler > [data-handles]') === handles,
+				selected: node.classList.contains('selected') }));
 		}));
 	})`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("result: %s", v)
-	want := `{"sync":0,"total":1,`
-	if len(v) < len(want) || v[:len(want)] != want {
-		t.Fatalf("expected 0 sync rebuilds and 1 coalesced rebuild, got %s", v)
+	t.Logf("text typing: %s", v)
+	if v != `{"full":0,"text":"typed 19","mermaidKept":true,"handlesKept":true,"selected":true}` {
+		t.Fatalf("unexpected: %s", v)
 	}
-	if !contains(v, `"text":"typed 19"`) {
-		t.Fatalf("canvas did not show final text: %s", v)
-	}
-}
 
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
+	// Container child: the container node is rebuilt, the rest is not.
+	if _, err := cdpEval(ctx, b, sessionID, `(() => { selectOnly('kv-ct'); renderCanvas(); renderInspector(); return true; })()`); err != nil {
+		t.Fatal(err)
 	}
-	return false
+	waitFor("child inspector", `!!document.getElementById('c-md')`)
+	v, err = cdpEval(ctx, b, sessionID, `new Promise(res => {
+		let n = 0;
+		const orig = renderCanvas;
+		renderCanvas = function (...a) { n++; return orig.apply(this, a); };
+		const mer = document.querySelector('.el[data-id="kv-m"]');
+		const md = document.getElementById('c-md');
+		md.value = 'child edited'; md.dispatchEvent(new Event('input'));
+		requestAnimationFrame(() => requestAnimationFrame(() => {
+			renderCanvas = orig;
+			const child = document.querySelector('#canvas-scaler > .el[data-id="kv-c"] .el[data-id="kv-ct"]');
+			res(JSON.stringify({ full: n, text: child && child.textContent.trim(), mermaidKept: document.querySelector('.el[data-id="kv-m"]') === mer }));
+		}));
+	})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("container child: %s", v)
+	if v != `{"full":0,"text":"child edited","mermaidKept":true}` {
+		t.Fatalf("unexpected: %s", v)
+	}
+
+	// Table cell markdown.
+	if _, err := cdpEval(ctx, b, sessionID, `(() => { selectOnly('kv-t'); activateCell(state.currentSlide.elements.find(e => e.id === 'kv-t'), 0, 1); renderCanvas(); renderInspector(); return true; })()`); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("cell inspector", `!!document.getElementById('cell-md')`)
+	v, err = cdpEval(ctx, b, sessionID, `new Promise(res => {
+		let n = 0;
+		const orig = renderCanvas;
+		renderCanvas = function (...a) { n++; return orig.apply(this, a); };
+		const md = document.getElementById('cell-md');
+		md.value = 'cell edited'; md.dispatchEvent(new Event('input'));
+		requestAnimationFrame(() => requestAnimationFrame(() => {
+			renderCanvas = orig;
+			const cells = [...document.querySelectorAll('.el[data-id="kv-t"] td, .el[data-id="kv-t"] th')].map(c => c.textContent.trim());
+			res(JSON.stringify({ full: n, cells }));
+		}));
+	})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("table cell: %s", v)
+	if v != `{"full":0,"cells":["a","cell edited","a","b"]}` {
+		t.Fatalf("unexpected: %s", v)
+	}
 }

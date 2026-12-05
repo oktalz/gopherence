@@ -2135,6 +2135,9 @@ function renderCanvas(skipFit) {
   // (e.g. re-adding guides after up() cleared them). Guard against the flush
   // path itself, which calls renderCanvas re-entrantly.
   if (_rcRAF && !_rcRunning) { cancelAnimationFrame(_rcRAF); _rcRAF = 0; _rcAfter = []; _rcSkipFit = true; }
+  // A full rebuild also covers any queued single-element patch.
+  if (_reRAF) { cancelAnimationFrame(_reRAF); _reRAF = 0; }
+  _rePending.clear();
   const scaler = $('canvas-scaler');
   const empty = $('canvas-empty');
   // Keep the bottom speaker-notes pane in step with the slide we're showing.
@@ -2305,6 +2308,57 @@ function flushRenderCanvasRAF() {
     cancelAnimationFrame(_rcRAF);
     _rcFlush();
   }
+  if (_reRAF) {
+    cancelAnimationFrame(_reRAF);
+    _reFlush();
+  }
+}
+
+// renderElementRAF is the content-edit counterpart of renderCanvasRAF: an
+// inspector keystroke that changes one element's content rebuilds only that
+// element's node (its top-level ancestor, for a container/table child) once
+// per frame, instead of the whole canvas — so typing next to a mermaid
+// diagram or a chart doesn't re-render them. Geometry is untouched by these
+// edits, so handles, guides, ghosts, badges and presence rings stay valid.
+// Anything patchElementNode can't handle falls back to a full rebuild.
+let _reRAF = 0;
+const _rePending = new Set();
+function renderElementRAF(el) {
+  if (!el) return renderCanvasRAF();
+  if (_rcRAF) return; // a full rebuild is already queued and covers this
+  _rePending.add(el.id);
+  if (!_reRAF) _reRAF = requestAnimationFrame(_reFlush);
+}
+function _reFlush() {
+  _reRAF = 0;
+  const ids = [..._rePending];
+  _rePending.clear();
+  if (_rcRAF) return;
+  for (const id of ids) {
+    if (!patchElementNode(id)) { renderCanvas(true); return; }
+  }
+}
+
+// patchElementNode replaces the canvas node of element `id`'s top-level
+// ancestor with a freshly built one. Returns false (caller does a full
+// rebuild) when the element is gone, its node isn't on the canvas, or it is a
+// line (content like stroke width reshapes a line's box and its bindings).
+function patchElementNode(id) {
+  const sl = state.currentSlide;
+  const scaler = $('canvas-scaler');
+  if (!sl || !scaler) return false;
+  const r = findElementAndOwner(id);
+  if (!r) return false;
+  let root = r.el;
+  if (r.container) root = r.container;
+  else if (r.cellRef) root = sl.elements.find(e => e.id === r.cellRef.tableID);
+  if (!root || !sl.elements.includes(root) || isLine(root)) return false;
+  const esc = window.CSS && CSS.escape ? CSS.escape(root.id) : root.id;
+  const old = scaler.querySelector(':scope > .el[data-id="' + esc + '"]');
+  if (!old) return false;
+  const view = state.showEndState ? collapseElementEndState(sl, root) : applyInitsToElementView(sl, root);
+  old.replaceWith(buildElementNode(view));
+  return true;
 }
 
 // refreshSelectionHandles re-seats the selection handles against the current
@@ -5892,7 +5946,7 @@ function wireCellInspector(tableEl, ec) {
   $('cell-md').oninput = () => {
     cell.markdown = $('cell-md').value;
     markDirty();
-    renderCanvasRAF();
+    renderElementRAF(tableEl);
   };
 
   $('cell-h-grp').querySelectorAll('button').forEach(b => {
@@ -9426,7 +9480,7 @@ function wireElementInspector(el) {
     case 'text': {
       const md = $('c-md');
       const fitMd = () => { md.style.height = 'auto'; md.style.height = md.scrollHeight + 'px'; };
-      md.oninput = () => { el.content.markdown = md.value; fitMd(); markDirty(); renderCanvasRAF(); };
+      md.oninput = () => { el.content.markdown = md.value; fitMd(); markDirty(); renderElementRAF(el); };
       requestAnimationFrame(fitMd);
       $('c-plain').onchange = () => { el.content.isPlaintext = $('c-plain').checked; markDirty(); renderCanvas(); };
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
@@ -9438,7 +9492,7 @@ function wireElementInspector(el) {
     }
     case 'image':
     case 'gif':
-      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvasRAF(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderElementRAF(el); };
       $('c-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
         if (picked) {
@@ -9463,7 +9517,7 @@ function wireElementInspector(el) {
       $('c-shape-ellipse').onclick = () => { el.content.shape = 'ellipse'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'video':
-      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvasRAF(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderElementRAF(el); };
       $('c-browse').onclick = async () => {
         // Asset picker has no 'video' filter; show all so the user can pick.
         const picked = await openAssetPicker({ mode: 'pick' });
@@ -9483,7 +9537,7 @@ function wireElementInspector(el) {
           commitDirty(); renderCanvas();
         }
       };
-      $('c-poster').oninput = () => { el.content.poster = stripAssetPrefix($('c-poster').value); markDirty(); renderCanvasRAF(); };
+      $('c-poster').oninput = () => { el.content.poster = stripAssetPrefix($('c-poster').value); markDirty(); renderElementRAF(el); };
       $('c-poster-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick', accept: 'image' });
         if (picked) {
@@ -9604,7 +9658,7 @@ function wireElementInspector(el) {
       break;
     }
     case 'audio':
-      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderCanvasRAF(); };
+      $('c-src').oninput = () => { el.content.src = stripAssetPrefix($('c-src').value); markDirty(); renderElementRAF(el); };
       $('c-browse').onclick = async () => {
         const picked = await openAssetPicker({ mode: 'pick' });
         if (picked) {
@@ -9760,15 +9814,15 @@ function wireElementInspector(el) {
         };
         setEnd('from', 'x', 'c-x1'); setEnd('from', 'y', 'c-y1');
         setEnd('to',   'x', 'c-x2'); setEnd('to',   'y', 'c-y2');
-        $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 1; recomputeLineBox(el); markDirty(); renderCanvasRAF(); };
+        $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 1; recomputeLineBox(el); markDirty(); renderElementRAF(el); };
         $('c-arrow-start').onchange = () => { el.content.startArrow = $('c-arrow-start').checked; recomputeLineBox(el); markDirty(); renderCanvas(); };
         $('c-arrow-end').onchange   = () => { el.content.endArrow   = $('c-arrow-end').checked;   recomputeLineBox(el); markDirty(); renderCanvas(); };
         break;
       }
       wireColorPicker('c-fill', val => { el.content.fill = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-stroke', val => { el.content.stroke = val; markDirty(); renderCanvas(); });
-      $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 0; markDirty(); renderCanvasRAF(); };
-      $('c-rad').oninput = () => { el.content.radius = parseInt($('c-rad').value, 10) || 0; markDirty(); renderCanvasRAF(); };
+      $('c-sw').oninput = () => { el.content.strokeWidth = parseInt($('c-sw').value, 10) || 0; markDirty(); renderElementRAF(el); };
+      $('c-rad').oninput = () => { el.content.radius = parseInt($('c-rad').value, 10) || 0; markDirty(); renderElementRAF(el); };
       // Image fill: empty input drops the field entirely so the shape falls
       // back to its solid Fill color. Fit toggle is hidden until there's an
       // image to apply it to.
@@ -9813,7 +9867,7 @@ function wireElementInspector(el) {
       $('c-img-fit-contain').onclick = () => { el.content.imageFit = 'contain'; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'code':
-      $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderCanvasRAF(); };
+      $('c-lang').oninput = () => { el.content.language = $('c-lang').value; markDirty(); renderElementRAF(el); };
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
@@ -9828,14 +9882,14 @@ function wireElementInspector(el) {
       $('c-scroll-end').onchange = () => { el.content.scrollToEnd = $('c-scroll-end').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-x').onchange = () => { el.content.hideScrollbarX = $('c-hide-scroll-x').checked; markDirty(); renderCanvas(); };
-      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvasRAF(); };
+      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderElementRAF(el); };
       $('c-dyn').onchange = () => {
         el.content.dynamic = $('c-dyn').checked;
         $('c-dyn-opts').style.display = el.content.dynamic ? 'block' : 'none';
         $('c-src-opt').style.display = el.content.dynamic ? 'none' : 'block';
         markDirty(); renderCanvas();
       };
-      $('c-file').oninput = () => { el.content.file = $('c-file').value; markDirty(); renderCanvasRAF(); };
+      $('c-file').oninput = () => { el.content.file = $('c-file').value; markDirty(); renderElementRAF(el); };
       $('c-file-browse').onclick = async () => {
         // In tmp/context mode the path is relative to a terminal run's tmp dir
         // or a named context dir, so browse those listings instead of assets/.
@@ -9868,8 +9922,8 @@ function wireElementInspector(el) {
         markDirty(); renderCanvas();
       };
       $('c-from-context').onchange = () => { renderInspector(); };
-      $('c-start').oninput = () => { el.content.startLine = parseInt($('c-start').value, 10) || 1; markDirty(); renderCanvasRAF(); };
-      $('c-lines').oninput = () => { el.content.lines = parseInt($('c-lines').value, 10) || 0; markDirty(); renderCanvasRAF(); };
+      $('c-start').oninput = () => { el.content.startLine = parseInt($('c-start').value, 10) || 1; markDirty(); renderElementRAF(el); };
+      $('c-lines').oninput = () => { el.content.lines = parseInt($('c-lines').value, 10) || 0; markDirty(); renderElementRAF(el); };
       $('c-savefile').oninput = () => { el.content.saveFile = $('c-savefile').value; markDirty(); };
       $('c-save-go').onclick = async () => {
         const status = $('c-save-status');
@@ -9890,25 +9944,25 @@ function wireElementInspector(el) {
       };
       break;
     case 'embed':
-      $('c-html').oninput = () => { el.content.html = $('c-html').value; markDirty(); renderCanvasRAF(); };
+      $('c-html').oninput = () => { el.content.html = $('c-html').value; markDirty(); renderElementRAF(el); };
       break;
     case 'iframe':
-      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvasRAF(); };
+      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderElementRAF(el); };
       $('c-renderas').onchange = () => { el.content.renderAs = $('c-renderas').value; markDirty(); renderCanvas(); };
-      $('c-iframetype').oninput = () => { el.content.type = $('c-iframetype').value; markDirty(); renderCanvasRAF(); };
-      $('c-sandbox').oninput = () => { el.content.sandbox = $('c-sandbox').value; markDirty(); renderCanvasRAF(); };
+      $('c-iframetype').oninput = () => { el.content.type = $('c-iframetype').value; markDirty(); renderElementRAF(el); };
+      $('c-sandbox').oninput = () => { el.content.sandbox = $('c-sandbox').value; markDirty(); renderElementRAF(el); };
       $('c-allowfs').onchange = () => { el.content.allowFullscreen = $('c-allowfs').checked; markDirty(); renderCanvas(); };
       $('c-refpol').onchange = () => { el.content.referrerPolicy = $('c-refpol').value; markDirty(); renderCanvas(); };
       break;
     case 'math':
-      $('c-latex').oninput = () => { el.content.latex = $('c-latex').value; markDirty(); renderCanvasRAF(); };
+      $('c-latex').oninput = () => { el.content.latex = $('c-latex').value; markDirty(); renderElementRAF(el); };
       $('c-display').onchange = () => { el.content.displayMode = $('c-display').checked; markDirty(); renderCanvas(); };
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       break;
     case 'mermaid':
-      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderCanvasRAF(); };
+      $('c-src').oninput = () => { el.content.source = $('c-src').value; markDirty(); renderElementRAF(el); };
       for (const [id, key] of [['c-theme', 'theme'], ['c-look', 'look'], ['c-layout', 'layout']]) {
         $(id).onchange = () => {
           const v = $(id).value;
@@ -9919,7 +9973,7 @@ function wireElementInspector(el) {
       wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
       break;
     case 'qrcode':
-      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvasRAF(); };
+      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderElementRAF(el); };
       $('c-ec').onchange = () => { el.content.errorCorrection = $('c-ec').value; markDirty(); renderCanvas(); };
       $('c-margin').oninput = () => {
         const v = parseInt($('c-margin').value, 10);
@@ -9930,8 +9984,8 @@ function wireElementInspector(el) {
       wireColorPicker('c-fg', val => { el.content.foreground = val; markDirty(); renderCanvas(); });
       break;
     case 'url':
-      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderCanvasRAF(); };
-      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderCanvasRAF(); };
+      $('c-url').oninput = () => { el.content.url = $('c-url').value; markDirty(); renderElementRAF(el); };
+      $('c-text').oninput = () => { el.content.text = $('c-text').value; markDirty(); renderElementRAF(el); };
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
@@ -9939,18 +9993,18 @@ function wireElementInspector(el) {
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
       break;
     case 'terminal':
-      $('c-cmd').oninput = () => { el.content.command = $('c-cmd').value; markDirty(); renderCanvasRAF(); };
+      $('c-cmd').oninput = () => { el.content.command = $('c-cmd').value; markDirty(); renderElementRAF(el); };
       $('c-prepare').oninput = () => { el.content.prepare = $('c-prepare').value; markDirty(); };
       $('c-cleanup').oninput = () => { el.content.cleanup = $('c-cleanup').value; markDirty(); };
-      $('c-cwd').oninput = () => { el.content.cwd = $('c-cwd').value; markDirty(); renderCanvasRAF(); };
-      $('c-prompt').oninput = () => { el.content.prompt = $('c-prompt').value; markDirty(); renderCanvasRAF(); };
+      $('c-cwd').oninput = () => { el.content.cwd = $('c-cwd').value; markDirty(); renderElementRAF(el); };
+      $('c-prompt').oninput = () => { el.content.prompt = $('c-prompt').value; markDirty(); renderElementRAF(el); };
       $('c-auto').onchange = () => { el.content.autoRun = $('c-auto').checked; markDirty(); };
       $('c-hide').onchange = () => { el.content.hideCommand = $('c-hide').checked; markDirty(); renderCanvas(); };
       $('c-show-exit').onchange = () => { el.content.showExitCode = $('c-show-exit').checked; markDirty(); };
       $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-x').onchange = () => { el.content.hideScrollbarX = $('c-hide-scroll-x').checked; markDirty(); renderCanvas(); };
       $('c-usetmp').onchange = () => { el.content.useTmp = $('c-usetmp').checked; markDirty(); renderCanvas(); };
-      $('c-tmpctx').oninput = () => { el.content.context = $('c-tmpctx').value.trim(); markDirty(); renderCanvasRAF(); };
+      $('c-tmpctx').oninput = () => { el.content.context = $('c-tmpctx').value.trim(); markDirty(); renderElementRAF(el); };
       $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
         el.content.runButtonH = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
       });
@@ -9965,7 +10019,7 @@ function wireElementInspector(el) {
         el.content.commandFromCodeId = $('c-cmdfrom-id').value;
         markDirty(); renderCanvas(); renderInspector();
       };
-      $('c-tgtfile').oninput = () => { el.content.targetFile = $('c-tgtfile').value; markDirty(); renderCanvasRAF(); };
+      $('c-tgtfile').oninput = () => { el.content.targetFile = $('c-tgtfile').value; markDirty(); renderElementRAF(el); };
       $('c-run').onclick = () => {
         const out = $('c-run-out');
         out.style.display = 'block';
@@ -10068,8 +10122,8 @@ function wireElementInspector(el) {
         refresh();
       };
       $('c-chart-type').onchange = onTypeChange;
-      $('c-chart-title').oninput = () => { c.title = $('c-chart-title').value; markDirty(); renderCanvasRAF(); };
-      $('c-chart-subtitle').oninput = () => { c.subtitle = $('c-chart-subtitle').value; markDirty(); renderCanvasRAF(); };
+      $('c-chart-title').oninput = () => { c.title = $('c-chart-title').value; markDirty(); renderElementRAF(el); };
+      $('c-chart-subtitle').oninput = () => { c.subtitle = $('c-chart-subtitle').value; markDirty(); renderElementRAF(el); };
 
       // Series-name inputs are common to both modes.
       document.querySelectorAll('input[data-ser-name-idx]').forEach(inp => {
@@ -10213,8 +10267,8 @@ function wireElementInspector(el) {
       }
 
       // Axes
-      $('c-chart-xlabel').oninput = () => { c.xAxis.label = $('c-chart-xlabel').value; markDirty(); renderCanvasRAF(); };
-      $('c-chart-ylabel').oninput = () => { c.yAxis.label = $('c-chart-ylabel').value; markDirty(); renderCanvasRAF(); };
+      $('c-chart-xlabel').oninput = () => { c.xAxis.label = $('c-chart-xlabel').value; markDirty(); renderElementRAF(el); };
+      $('c-chart-ylabel').oninput = () => { c.yAxis.label = $('c-chart-ylabel').value; markDirty(); renderElementRAF(el); };
       $('c-chart-xgrid').onchange = () => { c.xAxis.grid = $('c-chart-xgrid').checked; markDirty(); renderCanvas(); };
       $('c-chart-ygrid').onchange = () => { c.yAxis.grid = $('c-chart-ygrid').checked; markDirty(); renderCanvas(); };
       $('c-chart-yfmt').onchange = () => {
@@ -10227,8 +10281,8 @@ function wireElementInspector(el) {
         if (val === '' || isNaN(f)) delete c.yAxis[key];
         else c.yAxis[key] = f;
       };
-      $('c-chart-ymin').oninput = () => { setNumOrUndef('min', $('c-chart-ymin').value); markDirty(); renderCanvasRAF(); };
-      $('c-chart-ymax').oninput = () => { setNumOrUndef('max', $('c-chart-ymax').value); markDirty(); renderCanvasRAF(); };
+      $('c-chart-ymin').oninput = () => { setNumOrUndef('min', $('c-chart-ymin').value); markDirty(); renderElementRAF(el); };
+      $('c-chart-ymax').oninput = () => { setNumOrUndef('max', $('c-chart-ymax').value); markDirty(); renderElementRAF(el); };
 
       // Legend
       $('c-chart-legend-show').onchange = () => { c.legend.show = $('c-chart-legend-show').checked; markDirty(); renderCanvas(); };
