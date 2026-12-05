@@ -110,6 +110,15 @@ func TestGestureInspectorVerify(t *testing.T) {
 		}
 		document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
 		out.lineEnd = { got: [line.content.to.x, line.content.to.y], want: want.at(-1) };
+		// A bound endpoint follows its target through reflowLines.
+		line.content.from.bind = { elementId: 'gv-box', anchor: 'c' };
+		box().position.x += 40;
+		renderCanvas();
+		const anchor = elementAnchorPoints(box()).c;
+		out.bound = { got: [line.content.from.x, line.content.from.y], want: [anchor.x, anchor.y], kept: !!line.content.from.bind };
+		line.content.to.bind = { elementId: 'gv-line', anchor: 'c' }; // self-bind is dropped
+		renderCanvas();
+		out.selfBindDropped = !line.content.to.bind;
 		renderInspector = orig;
 		return JSON.stringify(out);
 	})()`)
@@ -122,6 +131,17 @@ func TestGestureInspectorVerify(t *testing.T) {
 	_ = json.Unmarshal([]byte(v), &parsed)
 	if parsed.LineEnd.Got != parsed.LineEnd.Want || parsed.LineEnd.Got == [2]int{} {
 		t.Fatalf("line endpoint drag: got %v want %v", parsed.LineEnd.Got, parsed.LineEnd.Want)
+	}
+	var bound struct {
+		Bound struct {
+			Got, Want [2]float64
+			Kept      bool
+		}
+		SelfBindDropped bool
+	}
+	_ = json.Unmarshal([]byte(v), &bound)
+	if bound.Bound.Got != bound.Bound.Want || !bound.Bound.Kept || !bound.SelfBindDropped {
+		t.Fatalf("bound line reflow wrong: %+v", bound)
 	}
 	for _, w := range want {
 		if !containsStr(v, w) {

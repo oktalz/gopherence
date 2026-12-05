@@ -3437,12 +3437,20 @@ function reflowLines() {
     else if (e.type === 'table') for (const cc of tableContainerCells(e)) owners.push(cc.elements);
   }
   for (const owner of owners) {
+    // id → element, built lazily: only owners with a bound endpoint pay for
+    // it, and then once rather than one linear search per endpoint.
+    let byID = null;
     for (const el of owner) {
       if (!isLine(el)) continue;
       for (const key of ['from', 'to']) {
         const pt = el.content[key];
         if (!pt || !pt.bind) continue;
-        const target = owner.find(t => t.id === pt.bind.elementId && t.id !== el.id);
+        if (!byID) {
+          byID = new Map();
+          // First occurrence wins, matching the Array.find this replaced.
+          for (const t of owner) if (!byID.has(t.id)) byID.set(t.id, t);
+        }
+        const target = pt.bind.elementId !== el.id ? byID.get(pt.bind.elementId) : null;
         if (!target) { delete pt.bind; continue; }
         const a = elementAnchorPoints(target)[pt.bind.anchor];
         if (a) { pt.x = a.x; pt.y = a.y; }
