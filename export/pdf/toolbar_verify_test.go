@@ -131,10 +131,13 @@ func TestToolbarVerify(t *testing.T) {
 			return JSON.stringify(res);
 		})()`)
 		t.Logf("%dpx menus: %s", width, menus)
+		// Present: View, Presenter, Print, Admin. Export: three PDFs, page
+		// range, two PNGs, HTML bundle, raw deck. ⋯: Keys, History, theme,
+		// two cache clears.
 		for _, want := range []string{
-			`"present-menu":{"open":["present-menu"],"items":3,"inside":true}`,
-			`"export-menu":{"open":["export-menu"],"items":7,"inside":true}`,
-			`"more-menu":{"open":["more-menu"],"items":6,"inside":true}`,
+			`"present-menu":{"open":["present-menu"],"items":4,"inside":true}`,
+			`"export-menu":{"open":["export-menu"],"items":8,"inside":true}`,
+			`"more-menu":{"open":["more-menu"],"items":5,"inside":true}`,
 			`"afterOutsideClick":0`,
 		} {
 			if !strings.Contains(menus, want) {
