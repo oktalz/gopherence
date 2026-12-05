@@ -4122,32 +4122,36 @@ function snapPosition(el, nx, ny, opts) {
   const parentOrigin = parentOriginInCanvas(owner);
   const offX = parentOrigin.x, offY = parentOrigin.y;
 
-  // Build candidates per axis. Each candidate is { coord, dist, guides }, where
-  // `coord` is the proposed nx (axis 'x') or ny (axis 'y') and `dist` is the
-  // distance from the un-snapped value. Edge/center alignment and equal-spacing
-  // distribution compete on the same footing; the closest within tolerance wins.
-  const candX = [], candY = [];
+  // Pick the best candidate per axis. A candidate is { coord, dist, guides },
+  // where `coord` is the proposed nx (axis 'x') or ny (axis 'y') and `dist` is
+  // the distance from the un-snapped value. Edge/center alignment and
+  // equal-spacing distribution compete on the same footing; the closest within
+  // tolerance wins (the first one on a tie). This runs per mousemove and the
+  // spacing search is O(n²), so only a candidate that beats the current best
+  // is materialized: no per-candidate allocation.
+  const boxX = { v: null }, boxY = { v: null };
 
   // --- edge / center alignment ---
-  for (const c of [{ v: nx }, { v: nx + w / 2 }, { v: nx + w }]) {
+  const cxs = [nx, nx + w / 2, nx + w];
+  for (const cv of cxs) {
     for (const ln of xLines) {
-      candX.push({ coord: nx + (ln - c.v), dist: Math.abs(ln - c.v), guides: [{ axis: 'x', at: ln + offX }] });
+      const d = Math.abs(ln - cv);
+      if (snapBetter(boxX, d)) boxX.v = { coord: nx + (ln - cv), dist: d, guides: [{ axis: 'x', at: ln + offX }] };
     }
   }
-  for (const c of [{ v: ny }, { v: ny + h / 2 }, { v: ny + h }]) {
+  const cys = [ny, ny + h / 2, ny + h];
+  for (const cv of cys) {
     for (const ln of yLines) {
-      candY.push({ coord: ny + (ln - c.v), dist: Math.abs(ln - c.v), guides: [{ axis: 'y', at: ln + offY }] });
+      const d = Math.abs(ln - cv);
+      if (snapBetter(boxY, d)) boxY.v = { coord: ny + (ln - cv), dist: d, guides: [{ axis: 'y', at: ln + offY }] };
     }
   }
 
   // --- equal-spacing distribution ---
-  pushSpacingCandidates('x', candX, nx, ny, w, h, rects, offX, offY);
-  pushSpacingCandidates('y', candY, nx, ny, w, h, rects, offX, offY);
+  pushSpacingCandidates('x', boxX, nx, ny, w, h, rects, offX, offY);
+  pushSpacingCandidates('y', boxY, nx, ny, w, h, rects, offX, offY);
 
-  let bestX = null;
-  for (const c of candX) if (c.dist <= SNAP_DIST && (!bestX || c.dist < bestX.dist)) bestX = c;
-  let bestY = null;
-  for (const c of candY) if (c.dist <= SNAP_DIST && (!bestY || c.dist < bestY.dist)) bestY = c;
+  const bestX = boxX.v, bestY = boxY.v;
 
   const guides = [];
   if (bestX) { nx = bestX.coord; guides.push(...bestX.guides); }
@@ -4193,12 +4197,17 @@ function snapPoint(el, x, y) {
   return { x: Math.round(x), y: Math.round(y), guides };
 }
 
-// Add equal-spacing snap candidates for one axis. The dragged element snaps so
+// snapBetter: would a candidate at distance d replace the box's current best?
+function snapBetter(box, d) {
+  return d <= SNAP_DIST && (!box.v || d < box.v.dist);
+}
+
+// Offer equal-spacing snap candidates for one axis to `box` (see snapPosition). The dragged element snaps so
 // that the gap it forms with a neighbour matches an existing gap between two
 // peers that share the same row (axis 'x') or column (axis 'y') — i.e. peers
 // whose perpendicular interval overlaps the dragged element's. Each candidate
 // carries gap-measurement guides: the reference gap plus the newly-equal gap.
-function pushSpacingCandidates(axis, out, nx, ny, w, h, rects, offX, offY) {
+function pushSpacingCandidates(axis, box, nx, ny, w, h, rects, offX, offY) {
   const isX = axis === 'x';
   const dragNear = isX ? nx : ny;                 // leading edge along the axis
   const size = isX ? w : h;
@@ -4236,14 +4245,16 @@ function pushSpacingCandidates(axis, out, nx, ny, w, h, rects, offX, offY) {
   // Match each existing gap by placing the dragged element just before/after a
   // band peer with the same gap.
   for (const ref of gaps) {
-    const G = ref.g, rp = refPerpOf(ref);
+    const G = ref.g;
     for (const p of band) {
       const after = p.far + G;                    // dragged.near = after
-      out.push({ coord: after, dist: Math.abs(after - dragNear),
-        guides: [mkGap(ref.a.far, ref.b.near, rp), mkGap(p.far, after, drawPerp)] });
+      const dA = Math.abs(after - dragNear);
+      if (snapBetter(box, dA)) box.v = { coord: after, dist: dA,
+        guides: [mkGap(ref.a.far, ref.b.near, refPerpOf(ref)), mkGap(p.far, after, drawPerp)] };
       const before = p.near - G - size;           // dragged.far = p.near - G
-      out.push({ coord: before, dist: Math.abs(before - dragNear),
-        guides: [mkGap(ref.a.far, ref.b.near, rp), mkGap(before + size, p.near, drawPerp)] });
+      const dB = Math.abs(before - dragNear);
+      if (snapBetter(box, dB)) box.v = { coord: before, dist: dB,
+        guides: [mkGap(ref.a.far, ref.b.near, refPerpOf(ref)), mkGap(before + size, p.near, drawPerp)] };
     }
   }
 
@@ -4254,9 +4265,10 @@ function pushSpacingCandidates(axis, out, nx, ny, w, h, rects, offX, offY) {
     if (free <= size) continue;
     const gap = (free - size) / 2;
     const coord = a.far + gap;
+    const d = Math.abs(coord - dragNear);
+    if (!snapBetter(box, d)) continue;
     const p = (Math.max(a.pa, b.pa) + Math.min(a.pb, b.pb)) / 2;
-    out.push({ coord, dist: Math.abs(coord - dragNear),
-      guides: [mkGap(a.far, coord, p), mkGap(coord + size, b.near, p)] });
+    box.v = { coord, dist: d, guides: [mkGap(a.far, coord, p), mkGap(coord + size, b.near, p)] };
   }
 }
 
