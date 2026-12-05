@@ -81,7 +81,7 @@
         <input type="checkbox" id="btn-end-state" style="margin:0">
         End
       </label>
-      <button id="btn-actions" title="Toggle actions panel">Actions</button>
+      <button id="btn-actions" title="Show the animation timeline">Actions</button>
       <button id="btn-play" title="Preview slide actions">▶ Play</button>
       <button id="btn-stop" title="Stop preview" style="display:none">■ Stop</button>
     </div>
@@ -141,6 +141,7 @@
       <div id="canvas-scaler" class="canvas-scaler"></div>
     </div>
     <div id="canvas-empty" class="canvas-empty">Loading…</div>
+    <div id="moment-banner" class="moment-banner" hidden></div>
 
     <!-- Speaker-notes pane docked below the slide. Always reflects the current
          slide's `notes`; edits sync with the inspector's Notes field (both
@@ -151,7 +152,10 @@
     <div id="notes-pane" class="notes-pane">
       <div id="notes-resize" class="notes-resize" title="Drag to resize notes"></div>
       <div class="notes-pane-head">
-        <span class="notes-pane-title">Speaker notes</span>
+        <div class="pane-tabs" role="tablist">
+          <button type="button" class="pane-tab" role="tab" data-pane-tab="notes">Speaker notes</button>
+          <button type="button" class="pane-tab" role="tab" data-pane-tab="timeline">Timeline <span id="tl-count" class="pane-tab-count"></span></button>
+        </div>
         <span style="flex:1"></span>
         <button id="notes-font-dec" class="notes-pane-btn" type="button" title="Smaller notes font">A−</button>
         <button id="notes-font-inc" class="notes-pane-btn" type="button" title="Larger notes font">A+</button>
@@ -159,6 +163,10 @@
       </div>
       <textarea id="notes-pane-text" class="notes-pane-text"
                 placeholder="Speaker notes for this slide — shown in the presenter view, not on the slide."></textarea>
+      <div id="timeline-body" class="timeline-body">
+        <div id="tl-head" class="tl-head"></div>
+        <div id="tl-scroll" class="tl-scroll"></div>
+      </div>
     </div>
   </div>
 
@@ -168,23 +176,7 @@
   <div class="empty-msg">No slide selected.</div>
 </div>
 
-<!-- Floating slide-actions panel. Hidden by default; toggled by #btn-actions
-     in the toolbar. Body markup is written by renderActionsPanel() in
-     editor.js; drag/resize/close wiring is in wireActionsPanelChrome(). -->
-<div id="actions-panel" class="actions-panel" hidden>
-  <div class="actions-panel-head" data-drag-handle>
-    <span class="actions-panel-title">Slide actions</span>
-    <span class="actions-panel-count" id="actions-panel-count"></span>
-    <span style="flex:1"></span>
-    <button class="actions-panel-close" id="actions-panel-close" title="Close" type="button">×</button>
-  </div>
-  <div class="actions-panel-body" id="actions-panel-body">
-    <div class="empty-msg">No slide selected.</div>
-  </div>
-  <div class="actions-panel-resize" data-resize-handle></div>
-</div>
-
-<!-- Floating keybindings panel. Same chrome as #actions-panel (drag header,
+<!-- Floating keybindings panel. Shared .actions-panel chrome (drag header,
      resize grip, close X, geometry persisted to localStorage). Body is
      written by renderKeybindingsPanel() in editor.js. The bindings
      themselves persist under `slides.keybindings` and are shared with the
@@ -414,5 +406,6 @@
 <script src="/static/markdown.js"></script>
 <script src="/static/shared-sse.js"></script>
 <script src="/static/editor.js"></script>
+<script src="/static/timeline.js"></script>
 </body>
 </html>

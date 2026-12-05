@@ -31,12 +31,6 @@ const state = {
   // and dragged individually), this points at it. Mirrors activeContainerID
   // but for table cells; mutually exclusive with it.
   activeContainerCell: null, // { tableID, row, col }
-  // Floating actions panel: when true, only one row of slide.actions is
-  // shown expanded at a time (the rest collapse to a one-line summary).
-  // Defaults to true (lots of actions read better one-at-a-time); persisted
-  // alongside panel geometry under slides.actionsPanel.
-  actionsFocusOne: true,
-  actionsFocusIdx: 0,
 };
 
 // editorCurrentVisibleIndex returns the 1-based index of the currently-
@@ -2141,14 +2135,12 @@ async function selectSlide(id) {
   const idx = state.slideIDs.indexOf(id);
   if (idx >= 0) history.replaceState(null, '', '#' + (idx + 1));
   selectOnly(null);
+  if (window.Timeline) Timeline.onSlideChange();
   resetHistoryToCurrent();
   renderRail();
   scrollRailToActive();
   renderCanvas();
   renderInspector();
-  // The actions panel can stay open across slide changes; refresh it
-  // explicitly since renderInspector may not always take the slide branch.
-  renderActionsPanel();
   if (historyPanelOpen()) renderHistoryPanel(); // log follows the selected slide
   markPresenceDirty();
 }
@@ -2219,7 +2211,9 @@ function renderCanvas(skipFit) {
       // when an element has init actions, the handles draw at the base
       // position (which may differ from the rendered position). Edit the
       // init values from the inspector to move it visually.
-      const ghosts = buildActionGhosts(sel);
+      // Ghosts mark future positions in the start view; at a timeline moment
+      // the element itself is the thing to drag.
+      const ghosts = (window.Timeline && Timeline.editingMoment()) ? [] : buildActionGhosts(sel);
       for (const g of ghosts) scaler.appendChild(g);
       // For elements inside a container or container-cell the handles still
       // render in canvas-absolute coords (the scaler is the canvas root), so
@@ -2244,6 +2238,7 @@ function renderCanvas(skipFit) {
     guides.style.pointerEvents = 'none';
     guides.style.zIndex = 9999;
     scaler.appendChild(guides);
+    afterCanvasRender();
     if (!skipFit) fitCanvas();
     return;
   }
@@ -2290,7 +2285,17 @@ function renderCanvas(skipFit) {
   guides.style.pointerEvents = 'none';
   guides.style.zIndex = 9999;
   scaler.appendChild(guides);
+  afterCanvasRender();
   if (!skipFit) fitCanvas();
+}
+
+// afterCanvasRender repaints the timeline playhead preview onto the fresh
+// nodes (synchronously, so the start state never flashes) and refreshes the
+// timeline tab.
+function afterCanvasRender() {
+  if (!window.Timeline) return;
+  Timeline.applyPlayhead();
+  Timeline.scheduleRender();
 }
 
 // renderCanvasRAF coalesces canvas rebuilds onto animation frames for the
@@ -2384,6 +2389,7 @@ function patchElementNode(id) {
   if (!old) return false;
   const view = state.showEndState ? collapseElementEndState(sl, root) : applyInitsToElementView(sl, root);
   old.replaceWith(buildElementNode(view));
+  if (window.Timeline) Timeline.applyPlayhead();
   return true;
 }
 
@@ -3480,6 +3486,7 @@ function initLineContent(el, fromPt, toPt) {
 // their endpoints (via moveElementBy); other elements shift their base position
 // directly (preserving the long-standing nudge behavior).
 function nudgeEl(el, dx, dy) {
+  if (window.Timeline && Timeline.momentNudge(el, dx, dy)) return;
   if (isLine(el)) moveElementBy(el, dx, dy);
   else { el.position.x += dx; el.position.y += dy; }
 }
@@ -4495,8 +4502,10 @@ function buildHandles(el, offset) {
   // Lines get two endpoint handles instead of the 8 box handles + rotate.
   if (isLine(el)) return buildLineHandles(el, offset);
   const wrap = document.createElement('div');
-  const p = visiblePos(el);
-  const sz = visibleSize(el);
+  // At a timeline moment the handles sit where the element is then.
+  const mg = window.Timeline ? Timeline.momentGeom(el) : null;
+  const p = mg ? { x: mg.x, y: mg.y } : visiblePos(el);
+  const sz = mg ? { w: mg.w, h: mg.h } : visibleSize(el);
   const ox = offset ? offset.x : 0;
   const oy = offset ? offset.y : 0;
   wrap.style.position = 'absolute';
@@ -4508,7 +4517,7 @@ function buildHandles(el, offset) {
   wrap.style.zIndex = 9998;
   const sx = el.transform.scale.x || 1;
   const sy = el.transform.scale.y || 1;
-  wrap.style.transform = `rotate(${el.transform.rotate || 0}deg) scale(${sx},${sy})`;
+  wrap.style.transform = `rotate(${mg ? mg.rot : (el.transform.rotate || 0)}deg) scale(${sx},${sy})`;
   wrap.style.transformOrigin = 'center center';
 
   const positions = [
@@ -5313,6 +5322,9 @@ function onElementMouseDown(ev, el) {
 }
 
 function startDrag(ev, el) {
+  // With the timeline's playhead on a moment, a drag sets where the element
+  // is at that moment (an action), never its start position.
+  if (window.Timeline && Timeline.momentDrag(ev, el)) return;
   // Position-locked elements ignore user drag entirely. Actions/init actions
   // still write positions; the lock only suppresses the pointer-driven path.
   if (el.lockPosition) return;
@@ -5401,6 +5413,7 @@ function toWorld(dx, dy, deg) {
 }
 
 function startResize(ev, el, dir) {
+  if (window.Timeline && Timeline.momentResize(ev, el, dir)) return;
   ev.stopPropagation();
   pushHistory();
   const startX = ev.clientX, startY = ev.clientY;
@@ -5494,6 +5507,7 @@ function startResize(ev, el, dir) {
 }
 
 function startRotate(ev, el) {
+  if (window.Timeline && Timeline.momentRotate(ev, el)) return;
   ev.stopPropagation();
   pushHistory();
   const scaler = $('canvas-scaler');
@@ -5779,13 +5793,6 @@ function updateAlignBar() {
 
 function renderInspector() {
   updateAlignBar();
-  // The Actions panel's creation footer ("Add to: …") mirrors the canvas
-  // selection, so refresh it whenever the inspector re-renders (which happens
-  // on every selection change). Guarded by visibility to avoid needless work
-  // and so it doesn't fight with a closed panel. Runs before the early returns
-  // below so it fires for cell/container contexts too.
-  const _ap = $('actions-panel');
-  if (_ap && !_ap.hidden) renderActionsPanel();
   const ins = $('inspector');
   if (!state.currentSlide) {
     ins.innerHTML = '<div class="empty-msg">No slide selected.</div>';
@@ -6499,10 +6506,6 @@ function wireSlideInspector(sl) {
     markDirty();
   };
 
-  // The actions list lives in a floating panel, not the inspector. Re-render
-  // it whenever the slide inspector re-renders so its target dropdown / row
-  // count stays in sync with the slide's current elements.
-  renderActionsPanel();
 }
 
 // Wire the inputs inside the floating Deck panel. Called by renderDeckPanel
@@ -6692,6 +6695,8 @@ function elementInspectorHTML(el) {
     ${contentEditorHTML(el)}
     ${line ? '' : `
     <h3 style="margin-top:12px">Layout</h3>
+    ${(window.Timeline && Timeline.editingMoment() && elementHasActions(state.currentSlide, el.id))
+      ? '<div class="moment-note">Start position. To change where it is at the timeline moment, drag it on the slide.</div>' : ''}
     <div class="grid-2 grid-centered">
       <div><label>X</label>${numStepperHTML('i-x', el.position.x)}</div>
       <div><label>Y</label>${numStepperHTML('i-y', el.position.y)}</div>
@@ -6757,7 +6762,7 @@ function elementInspectorHTML(el) {
     <h3 style="margin-top:12px">Animation</h3>
     <button id="i-el-add-action" type="button"
       style="width:100%;padding:6px;border-radius:3px;cursor:pointer"
-      title="Open the Actions panel to animate this element">✦ Add animation action…</button>
+      title="Open the timeline: this element gets a row there; click in it to add an effect at that moment">✦ Animate in the timeline…</button>
     <h3 style="margin-top:12px">Click action</h3>
     ${clickActionEditorHTML(el)}
     <h3 style="margin-top:12px">Order</h3>
@@ -6888,267 +6893,6 @@ function ensureSlideActionsArray(sl) {
 function resolveActionTarget(sl, a) {
   if (!a || !a.target) return null;
   return targetableElements(sl).find(e => e.id === a.target) || null;
-}
-
-function slideActionsHTML(sl) {
-  const actions = Array.isArray(sl.actions) ? sl.actions : [];
-  const targets = targetableElements(sl);
-  const focusOne = !!state.actionsFocusOne;
-  // Clamp the focused index so it always points at a real row even after
-  // a delete trims the list.
-  let focusIdx = state.actionsFocusIdx | 0;
-  if (focusIdx < 0) focusIdx = 0;
-  if (focusIdx >= actions.length) focusIdx = Math.max(0, actions.length - 1);
-  state.actionsFocusIdx = focusIdx;
-
-  const rowsHTML = actions.map((a, i) => {
-    const expanded = !focusOne || i === focusIdx;
-    return expanded
-      ? slideActionRowHTML(sl, a, i, targets)
-      : slideActionRowSummaryHTML(sl, a, i);
-  }).join('');
-
-  // Creation is driven by the canvas selection: whatever element(s) you've
-  // selected are the target, so there's no dropdown to hunt through. The
-  // fallback <select> only appears when nothing is selected (e.g. to target a
-  // container child that isn't directly clickable on the canvas).
-  const selIDs = state.selectedIDs ? Array.from(state.selectedIDs) : [];
-  const selTargets = selIDs.map(id => targets.find(e => e.id === id)).filter(Boolean);
-  let selLabel, selLabelColor;
-  if (selTargets.length === 1) {
-    selLabel = targetSummary(selTargets[0]); selLabelColor = '#cfd8e3';
-  } else if (selTargets.length > 1) {
-    selLabel = `${selTargets.length} elements selected`; selLabelColor = '#cfd8e3';
-  } else if (targets.length) {
-    selLabel = 'pick a target below'; selLabelColor = '#888';
-  } else {
-    selLabel = '(no elements on this slide)'; selLabelColor = '#888';
-  }
-  const fallbackSelHTML = selTargets.length ? '' : `
-    <select id="i-act-add-target" style="width:100%;margin-bottom:6px">
-      ${targets.map(e => `<option value="${escAttr(e.id)}">${escHTML(targetSummary(e))}</option>`).join('') || '<option value="">(no elements)</option>'}
-    </select>`;
-  // One-click type grid: clicking a type creates the action(s) for the current
-  // target(s) immediately — no separate "Add" step. Replaces the old
-  // Target + Type dropdowns + Add button.
-  const disabledAttr = (selTargets.length === 0 && targets.length === 0) ? 'disabled' : '';
-  const typeGridHTML = ACTION_TYPE_OPTIONS.map(o =>
-    `<button type="button" class="act-new-type" data-act-new-type="${o.value}" ${disabledAttr}
-       style="font-size:11px;padding:5px 4px;border:1px solid #3a3a3a;border-radius:4px;
-              background:#2a2a2a;color:#ddd;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
-       title="Add &quot;${escAttr(o.label)}&quot; to the selected target">${escHTML(o.label)}</button>`).join('');
-  // Focus-mode prev/next nav: only useful when there are at least 2 actions.
-  const navHTML = (focusOne && actions.length > 1) ? `
-    <div style="display:flex;align-items:center;gap:6px;margin-top:6px">
-      <button id="i-act-focus-prev" type="button" ${focusIdx === 0 ? 'disabled' : ''}>← Prev</button>
-      <span style="flex:1;text-align:center;font-size:11px;color:#888">${focusIdx + 1} / ${actions.length}</span>
-      <button id="i-act-focus-next" type="button" ${focusIdx >= actions.length - 1 ? 'disabled' : ''}>Next →</button>
-    </div>` : '';
-  return `
-    <div style="display:flex;align-items:center;gap:6px;padding-bottom:6px;border-bottom:1px solid #333;margin-bottom:6px">
-      <label style="display:flex;align-items:center;gap:4px;font-size:11px;cursor:pointer;user-select:none;margin:0;">
-        <input type="checkbox" id="i-act-focus-one" ${focusOne ? 'checked' : ''} style="margin:0;width:auto">
-        Show one at a time
-      </label>
-    </div>
-    <div id="i-actions-list">${rowsHTML || '<div class="empty-msg" style="margin:6px 0">No actions yet.</div>'}</div>
-    ${navHTML}
-    <div style="margin-top:8px;padding-top:8px;border-top:1px solid #333">
-      <div style="font-size:11px;color:#888;margin-bottom:5px">
-        Add to: <span style="color:${selLabelColor}">${escHTML(selLabel)}</span>
-      </div>
-      ${fallbackSelHTML}
-      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px">${typeGridHTML}</div>
-    </div>
-    <div style="margin-top:6px"><button id="i-act-preview" type="button" style="width:100%;padding:6px;border-radius:3px;cursor:pointer">▶ Preview sequence</button></div>
-  `;
-}
-
-// Compact one-line summary for collapsed action rows in focus mode.
-// Shows "<n>. <target> · <trigger> · <type/desc>". Click to expand.
-function slideActionRowSummaryHTML(sl, a, i) {
-  const tk = actionTypeKey(a);
-  const targetEl = resolveActionTarget(sl, a);
-  const targetTxt = targetEl ? targetSummary(targetEl) : (a.target ? `(missing: ${a.target})` : '(no target)');
-  let detail = tk;
-  if (a.to) {
-    if (a.to.position) detail = `move → ${a.to.position.x ?? '·'},${a.to.position.y ?? '·'}`;
-    else if (a.to.size) detail = `resize → ${a.to.size.w ?? '·'}×${a.to.size.h ?? '·'}`;
-    else if (a.to.transform && typeof a.to.transform.rotate === 'number') detail = `rotate → ${a.to.transform.rotate}°`;
-    else if (typeof a.to.opacity === 'number') detail = `opacity → ${Math.round(a.to.opacity * 100)}%`;
-    else if (a.to.color) detail = `color → ${a.to.color}`;
-    else if (a.to.background) detail = `bg → ${a.to.background}`;
-  }
-  return `
-    <div class="action-row action-row-collapsed" data-act-i="${i}"
-         style="display:flex;align-items:center;gap:6px;padding:4px 6px;margin-top:4px;
-                border:1px solid #333;border-radius:4px;cursor:pointer;font-size:11px;">
-      <span style="font-weight:700;color:#888;flex:0 0 auto;min-width:14px">${i + 1}</span>
-      <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-        <span style="color:#aaa">${escHTML(targetTxt)}</span>
-        <span style="color:#666"> · </span>
-        <span style="color:#ffb060">${escHTML(a.trigger || 'click')}</span>
-        <span style="color:#666"> · </span>
-        <span>${escHTML(detail)}</span>
-      </span>
-    </div>`;
-}
-
-// Per-action row for the slide-level Actions panel. `i` is the index into
-// sl.actions; `targets` is the precomputed list of target elements so the
-// dropdown stays consistent across rows.
-function slideActionRowHTML(sl, a, i, targets) {
-  const tk = actionTypeKey(a);
-  const t  = a.trigger || 'click';
-  const dur = a.duration ?? 500;
-  const delay = a.delay || 0;
-  const targetEl = resolveActionTarget(sl, a);
-  // Bases for default-suggested values when the action has no `to.position`/
-  // `to.size` set yet. Fallbacks are zero so a missing target still renders.
-  const baseP = targetEl ? visiblePos(targetEl) : { x: 0, y: 0 };
-  const baseS = targetEl ? visibleSize(targetEl) : { w: 0, h: 0 };
-  const baseRot = targetEl ? (targetEl.transform?.rotate || 0) : 0;
-
-  let body = '';
-  switch (tk) {
-    case 'fade-in':
-    case 'fade-out':
-    case 'zoom-in':
-    case 'wait':
-      break;
-    case 'fly-in':
-    case 'wipe':
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Direction</label>
-          <select data-act-dir>
-            <option value="left"  ${a.direction === 'left'  ? 'selected' : ''}>Left</option>
-            <option value="right" ${a.direction === 'right' ? 'selected' : ''}>Right</option>
-            <option value="up"    ${a.direction === 'up'    ? 'selected' : ''}>Up</option>
-            <option value="down"  ${a.direction === 'down'  ? 'selected' : ''}>Down</option>
-          </select>
-        </div></div>`;
-      break;
-    case 'spin':
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label><input type="checkbox" data-act-loop ${a.loop ? 'checked' : ''}> Loop forever</label>
-        </div></div>`;
-      break;
-    case 'move':
-      body = `
-        <div class="grid-2" style="margin-top:4px">
-          <div><label>X</label><input type="number" data-act-px value="${a.to?.position?.x ?? baseP.x}"></div>
-          <div><label>Y</label><input type="number" data-act-py value="${a.to?.position?.y ?? baseP.y}"></div>
-        </div>`;
-      break;
-    case 'resize': {
-      // Lock-ratio defaults to the target element's own setting; an explicit
-      // a.lockRatio (true/false) overrides it. Drives the ghost resize handles.
-      const ratioOn = (a.lockRatio === true || a.lockRatio === false)
-        ? a.lockRatio : !!(targetEl && targetEl.lockRatio);
-      body = `
-        <div class="grid-2" style="margin-top:4px">
-          <div><label>W</label><input type="number" data-act-sw value="${a.to?.size?.w ?? baseS.w}"></div>
-          <div><label>H</label><input type="number" data-act-sh value="${a.to?.size?.h ?? baseS.h}"></div>
-        </div>
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label><input type="checkbox" data-act-lockratio ${ratioOn ? 'checked' : ''}> Lock w/h ratio</label>
-        </div></div>`;
-      break;
-    }
-    case 'rotate': {
-      const dir = a.direction || 'shortest';
-      body = `
-        <div class="grid-2" style="margin-top:4px">
-          <div>
-            <label>Rotate (°)</label>
-            <input type="number" data-act-rot value="${a.to?.transform?.rotate ?? baseRot}">
-          </div>
-          <div>
-            <label>Direction</label>
-            <select data-act-rot-dir>
-              <option value="shortest" ${dir === 'shortest' ? 'selected' : ''}>Shortest</option>
-              <option value="cw"       ${dir === 'cw'       ? 'selected' : ''}>Clockwise</option>
-              <option value="ccw"      ${dir === 'ccw'      ? 'selected' : ''}>Counter-clockwise</option>
-            </select>
-          </div>
-        </div>`;
-      break;
-    }
-    case 'opacity': {
-      const opVal = a.to?.opacity ?? 1;
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Opacity (<span data-act-op-pct>${Math.round(opVal * 100)}</span>%)</label>
-          <input type="range" min="0" max="1" step="0.05" data-act-op value="${opVal}" style="width:100%">
-        </div></div>`;
-      break;
-    }
-    case 'color':
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Color</label>
-          <input type="text" data-act-col value="${escAttr(a.to?.color || '')}" placeholder="#222 or rgb(...)">
-        </div></div>`;
-      break;
-    case 'bg':
-      body = `
-        <div class="row" style="margin-top:4px"><div style="flex:1">
-          <label>Background</label>
-          <input type="text" data-act-bg value="${escAttr(a.to?.background || '')}" placeholder="#fff or transparent">
-        </div></div>`;
-      break;
-  }
-
-  const typeOptsHTML = ACTION_TYPE_OPTIONS.map(o =>
-    `<option value="${o.value}" ${tk === o.value ? 'selected' : ''}>${o.label}</option>`).join('');
-  // Target dropdown — include the saved target even if it's no longer in the
-  // slide so the row doesn't silently re-bind to the wrong element.
-  let targetOpts = targets.map(e =>
-    `<option value="${escAttr(e.id)}" ${e.id === a.target ? 'selected' : ''}>${escHTML(targetSummary(e))}</option>`).join('');
-  if (a.target && !targets.some(e => e.id === a.target)) {
-    targetOpts = `<option value="${escAttr(a.target)}" selected>(missing: ${escHTML(a.target)})</option>` + targetOpts;
-  }
-  return `
-    <div class="action-row" data-act-i="${i}" style="border:1px solid #444;border-radius:4px;padding:6px;margin-top:6px">
-      <div style="display:flex;align-items:center;gap:4px;min-width:0">
-        <span style="font-weight:700;color:#888;min-width:14px;flex:0 0 auto">${i + 1}</span>
-        <select data-act-trig style="flex:1 1 0;min-width:0">
-          <option value="init"           ${t === 'init'           ? 'selected' : ''}>Init (instant)</option>
-          <option value="auto"           ${t === 'auto'           ? 'selected' : ''}>On load</option>
-          <option value="click"          ${t === 'click'          ? 'selected' : ''}>On click</option>
-          <option value="after-previous" ${t === 'after-previous' ? 'selected' : ''}>After prev.</option>
-          <option value="with-previous"  ${t === 'with-previous'  ? 'selected' : ''}>With prev. (parallel)</option>
-        </select>
-        <button data-act-up   type="button" title="Move up"   style="flex:0 0 auto;padding:2px 6px" ${i === 0 ? 'disabled' : ''}>↑</button>
-        <button data-act-down type="button" title="Move down" style="flex:0 0 auto;padding:2px 6px">↓</button>
-        <button data-act-del  type="button" title="Remove"    style="flex:0 0 auto;padding:2px 6px;color:#f88">×</button>
-      </div>
-      <div style="margin-top:4px">
-        <label>Target</label>
-        <select data-act-target>${targetOpts}</select>
-      </div>
-      <div style="margin-top:4px">
-        <label>Type</label>
-        <select data-act-type>${typeOptsHTML}</select>
-      </div>
-      <div class="grid-2" style="margin-top:4px">
-        <div><label>Duration (ms)</label><input type="number" min="0" step="50" data-act-dur value="${dur}"></div>
-        <div><label>Delay (ms)</label><input type="number" min="0" step="50" data-act-delay value="${delay}"></div>
-      </div>
-      <div style="margin-top:4px">
-        <label>Easing</label>
-        <select data-act-ease>
-          <option value="ease"        ${(a.easing || 'ease') === 'ease'        ? 'selected' : ''}>ease</option>
-          <option value="linear"      ${a.easing === 'linear'      ? 'selected' : ''}>linear</option>
-          <option value="ease-in"     ${a.easing === 'ease-in'     ? 'selected' : ''}>ease-in</option>
-          <option value="ease-out"    ${a.easing === 'ease-out'    ? 'selected' : ''}>ease-out</option>
-          <option value="ease-in-out" ${a.easing === 'ease-in-out' ? 'selected' : ''}>ease-in-out</option>
-        </select>
-      </div>
-      ${body}
-    </div>`;
 }
 
 function contentEditorHTML(el) {
@@ -7996,174 +7740,12 @@ function convertSlideActionType(a, typeKey, sl) {
   return fresh;
 }
 
-// ─── Floating actions panel ──────────────────────────────────────────────
-//
-// Lives in #actions-panel (defined in editor.html). Hidden by default;
-// toggled by the toolbar button #btn-actions. Inside, it hosts the same
-// markup as the old in-inspector Actions section (slideActionsHTML) and
-// the same wiring (wireSlideActionsInspector). Position + size persist
-// to localStorage so the panel reopens where the author last left it.
-
-const ACTIONS_PANEL_KEY = 'slides.actionsPanel';
-
-function loadActionsPanelState() {
-  try {
-    const raw = localStorage.getItem(ACTIONS_PANEL_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch {}
-  return null;
-}
-
-function saveActionsPanelState(s) {
-  try { localStorage.setItem(ACTIONS_PANEL_KEY, JSON.stringify(s)); } catch {}
-}
-
-// One-time DOM wiring: drag the header to move the panel, drag the
-// bottom-right grip to resize, X-button to close. Called once at editor
-// boot from initActionsPanel().
-function wireActionsPanelChrome() {
-  const panel = $('actions-panel');
-  if (!panel || panel.dataset.wired === '1') return;
-  panel.dataset.wired = '1';
-
-  // Restore saved geometry (if any). Keep within current viewport so a
-  // panel saved on a wider screen doesn't open off-screen.
-  const saved = loadActionsPanelState() || {};
-  // Hydrate focus-mode flags from the same store. Honor an explicitly-saved
-  // `false` so a user who turned the toggle off keeps it off across reloads —
-  // hence the typeof check rather than a plain truthy test.
-  if (typeof saved.focusOne === 'boolean') state.actionsFocusOne = saved.focusOne;
-  if (typeof saved.focusIdx === 'number') state.actionsFocusIdx = saved.focusIdx;
-  let w, h, x, y;
-  if (Number.isFinite(parseInt(saved.w, 10)) && Number.isFinite(parseInt(saved.h, 10))) {
-    // Remembered geometry: restore it, clamped into the current viewport so a
-    // panel saved on a wider screen doesn't open off-screen. The low floor
-    // (vs. the manual-resize floor of 280) preserves a saved rail-width dock.
-    w = clampInt(saved.w, 120, Math.max(120, window.innerWidth - 40), 380);
-    h = clampInt(saved.h, 120, Math.max(120, window.innerHeight), 480);
-    const defX = Math.max(16, window.innerWidth - w - 16);
-    x = clampInt(saved.x, 0, Math.max(0, window.innerWidth - 60), defX);
-    y = clampInt(saved.y, 0, Math.max(0, window.innerHeight - 60), 80);
-  } else {
-    // No remembered size: dock down the full left edge — full window height and
-    // the thumbnail rail's width, sitting over the rail. The author can drag or
-    // resize from there and that geometry is then remembered.
-    const app = document.querySelector('.app');
-    const railW = parseInt(getComputedStyle(app || document.documentElement).getPropertyValue('--rail-w'), 10) || 264;
-    w = railW;
-    h = window.innerHeight;
-    x = 0;
-    y = 0;
-  }
-  Object.assign(panel.style, {
-    left:  x + 'px', top: y + 'px',
-    right: 'auto',   bottom: 'auto',
-    width: w + 'px', height: h + 'px',
-    // Override the CSS min-* (280×200) so the dock can be exactly the rail
-    // width and full viewport height; the resize handler keeps its own floor.
-    minWidth: '0', minHeight: '0',
-  });
-  if (saved.open) panel.hidden = false;
-
-  function persist() {
-    const r = panel.getBoundingClientRect();
-    saveActionsPanelState({
-      x: Math.round(r.left), y: Math.round(r.top),
-      w: Math.round(r.width), h: Math.round(r.height),
-      open: !panel.hidden,
-    });
-  }
-
-  // Drag the header to move.
-  const head = panel.querySelector('[data-drag-handle]');
-  if (head) {
-    head.addEventListener('mousedown', e => {
-      // Don't start a drag from the close button.
-      if (e.target.closest('button')) return;
-      e.preventDefault();
-      const r = panel.getBoundingClientRect();
-      const ox = e.clientX - r.left, oy = e.clientY - r.top;
-      function move(ev) {
-        const nx = Math.max(0, Math.min(window.innerWidth  - 60, ev.clientX - ox));
-        const ny = Math.max(0, Math.min(window.innerHeight - 30, ev.clientY - oy));
-        panel.style.left = nx + 'px';
-        panel.style.top  = ny + 'px';
-      }
-      function up() {
-        document.removeEventListener('mousemove', move);
-        document.removeEventListener('mouseup', up);
-        persist();
-      }
-      document.addEventListener('mousemove', move);
-      document.addEventListener('mouseup', up);
-    });
-  }
-
-  // Bottom-right grip resize.
-  const grip = panel.querySelector('[data-resize-handle]');
-  if (grip) {
-    grip.addEventListener('mousedown', e => {
-      e.preventDefault();
-      const r = panel.getBoundingClientRect();
-      const ox = e.clientX, oy = e.clientY;
-      const baseW = r.width, baseH = r.height;
-      function move(ev) {
-        const nw = Math.max(280, baseW + (ev.clientX - ox));
-        const nh = Math.max(200, baseH + (ev.clientY - oy));
-        panel.style.width  = nw + 'px';
-        panel.style.height = nh + 'px';
-      }
-      function up() {
-        document.removeEventListener('mousemove', move);
-        document.removeEventListener('mouseup', up);
-        persist();
-      }
-      document.addEventListener('mousemove', move);
-      document.addEventListener('mouseup', up);
-    });
-  }
-
-  // X close.
-  const closeBtn = $('actions-panel-close');
-  if (closeBtn) {
-    closeBtn.onclick = () => { panel.hidden = true; persist(); };
-  }
-
-  // Toolbar toggle.
-  const toggle = $('btn-actions');
-  if (toggle) {
-    toggle.onclick = () => {
-      panel.hidden = !panel.hidden;
-      if (!panel.hidden) renderActionsPanel();
-      persist();
-    };
-  }
-}
-
-function clampInt(v, lo, hi, fallback) {
-  const n = parseInt(v, 10);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(lo, Math.min(hi, n));
-}
-
-// Re-render the panel body for the current slide. Called from
-// wireSlideInspector (so the panel stays in sync as the author switches
-// slides) and from the toggle handler. No-op when the panel isn't in the
-// DOM yet (i.e. before initActionsPanel has run).
-function renderActionsPanel() {
-  const panel = $('actions-panel');
-  const body  = $('actions-panel-body');
-  const count = $('actions-panel-count');
-  if (!panel || !body) return;
-  const sl = state.currentSlide;
-  if (!sl) {
-    body.innerHTML = '<div class="empty-msg">No slide selected.</div>';
-    if (count) count.textContent = '';
-    return;
-  }
-  body.innerHTML = slideActionsHTML(sl);
-  if (count) count.textContent = `(${(sl.actions || []).length})`;
-  wireSlideActionsInspector(sl);
+// openTimeline shows the Timeline tab of the bottom pane — where slide
+// actions are seen and edited. Used by the toolbar "Actions" button, the
+// inspector's Animation button and the element context menu.
+function openTimeline() {
+  const tab = document.querySelector('[data-pane-tab="timeline"]');
+  if (tab) tab.click();
 }
 
 // wirePanelResize gives the rail (slide thumbnails) and inspector (right
@@ -8241,11 +7823,6 @@ function wirePanelResize() {
       ro.observe(rail);
     }
   }
-}
-
-function initActionsPanel() {
-  wireActionsPanelChrome();
-  renderActionsPanel();
 }
 
 // ─── Floating keybindings panel ──────────────────────────────────────────
@@ -8788,222 +8365,6 @@ function initDeckPanel() {
   renderDeckPanel();
 }
 
-function wireSlideActionsInspector(sl) {
-  const list = $('i-actions-list');
-  if (!list) return;
-
-  // The list lives in the floating panel; renderInspector() only refreshes
-  // the panel when the slide branch runs. Always re-render the panel
-  // explicitly so action add/delete/reorder updates the rows immediately
-  // even while an element is selected.
-  const refresh = () => { renderInspector(); renderActionsPanel(); renderCanvas(); };
-
-  const reorder = (i, delta) => {
-    const acts = ensureSlideActionsArray(sl);
-    const j = i + delta;
-    if (j < 0 || j >= acts.length) return;
-    const tmp = acts[i]; acts[i] = acts[j]; acts[j] = tmp;
-    markDirty(); refresh();
-  };
-
-  // Focus-mode chrome: the "show one at a time" checkbox + prev/next
-  // navigation. State is owned by editor state (state.actionsFocusOne /
-  // state.actionsFocusIdx) and persisted alongside the panel geometry.
-  const focusCb = $('i-act-focus-one');
-  if (focusCb) {
-    focusCb.onchange = () => {
-      state.actionsFocusOne = focusCb.checked;
-      saveActionsPanelState({
-        ...(loadActionsPanelState() || {}),
-        focusOne: state.actionsFocusOne,
-      });
-      renderActionsPanel();
-    };
-  }
-  const persistFocusIdx = () => {
-    saveActionsPanelState({
-      ...(loadActionsPanelState() || {}),
-      focusOne: !!state.actionsFocusOne,
-      focusIdx: state.actionsFocusIdx | 0,
-    });
-  };
-  const focusPrev = $('i-act-focus-prev');
-  if (focusPrev) focusPrev.onclick = () => {
-    state.actionsFocusIdx = Math.max(0, (state.actionsFocusIdx | 0) - 1);
-    persistFocusIdx();
-    renderActionsPanel();
-  };
-  const focusNext = $('i-act-focus-next');
-  if (focusNext) focusNext.onclick = () => {
-    const acts = Array.isArray(sl.actions) ? sl.actions : [];
-    state.actionsFocusIdx = Math.min(acts.length - 1, (state.actionsFocusIdx | 0) + 1);
-    persistFocusIdx();
-    renderActionsPanel();
-  };
-
-  // Click on a collapsed row to focus / expand it.
-  list.querySelectorAll('.action-row-collapsed').forEach(row => {
-    row.onclick = () => {
-      state.actionsFocusIdx = parseInt(row.dataset.actI, 10) || 0;
-      persistFocusIdx();
-      renderActionsPanel();
-    };
-  });
-
-  list.querySelectorAll('.action-row').forEach(row => {
-    const i = parseInt(row.dataset.actI, 10);
-    const get = sel => row.querySelector(sel);
-    const acts = ensureSlideActionsArray(sl);
-    const a = acts[i];
-    if (!a) return;
-
-    const tgtSel = get('[data-act-target]');
-    if (tgtSel) tgtSel.onchange = () => {
-      acts[i].target = tgtSel.value;
-      markDirty(); refresh();
-    };
-    const trigSel = get('[data-act-trig]');
-    if (trigSel) trigSel.onchange = () => {
-      acts[i].trigger = trigSel.value;
-      markDirty(); refresh();
-    };
-    const typeSel = get('[data-act-type]');
-    if (typeSel) typeSel.onchange = () => {
-      acts[i] = convertSlideActionType(acts[i], typeSel.value, sl);
-      markDirty(); refresh();
-    };
-    const durIn = get('[data-act-dur]');
-    if (durIn) durIn.oninput = () => {
-      acts[i].duration = parseInt(durIn.value, 10) || 0;
-      markDirty();
-    };
-    const delayIn = get('[data-act-delay]');
-    if (delayIn) delayIn.oninput = () => {
-      const v = parseInt(delayIn.value, 10) || 0;
-      if (v) acts[i].delay = v; else delete acts[i].delay;
-      markDirty();
-    };
-    const easeSel = get('[data-act-ease]');
-    if (easeSel) easeSel.onchange = () => {
-      if (easeSel.value && easeSel.value !== 'ease') acts[i].easing = easeSel.value;
-      else delete acts[i].easing;
-      markDirty();
-    };
-
-    const dirSel = get('[data-act-dir]');
-    if (dirSel) dirSel.onchange = () => {
-      acts[i].direction = dirSel.value;
-      markDirty();
-    };
-    const loopCb = get('[data-act-loop]');
-    if (loopCb) loopCb.onchange = () => {
-      if (loopCb.checked) acts[i].loop = true; else delete acts[i].loop;
-      markDirty();
-    };
-    const px = get('[data-act-px]'), py = get('[data-act-py]');
-    if (px) px.oninput = () => {
-      acts[i].to = acts[i].to || {}; acts[i].to.position = acts[i].to.position || {};
-      acts[i].to.position.x = parseInt(px.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    if (py) py.oninput = () => {
-      acts[i].to = acts[i].to || {}; acts[i].to.position = acts[i].to.position || {};
-      acts[i].to.position.y = parseInt(py.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    const sw = get('[data-act-sw]'), sh = get('[data-act-sh]');
-    if (sw) sw.oninput = () => {
-      acts[i].to = acts[i].to || {}; acts[i].to.size = acts[i].to.size || {};
-      acts[i].to.size.w = parseInt(sw.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    if (sh) sh.oninput = () => {
-      acts[i].to = acts[i].to || {}; acts[i].to.size = acts[i].to.size || {};
-      acts[i].to.size.h = parseInt(sh.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    const lockr = get('[data-act-lockratio]');
-    if (lockr) lockr.onchange = () => {
-      // Store the explicit choice so it overrides the element's lockRatio and
-      // persists across reloads (model.SlideAction.LockRatio). renderCanvas so
-      // the ghost handles pick up the new constraint immediately.
-      acts[i].lockRatio = lockr.checked;
-      markDirty(); renderCanvas();
-    };
-    const rot = get('[data-act-rot]');
-    if (rot) rot.oninput = () => {
-      acts[i].to = acts[i].to || {}; acts[i].to.transform = acts[i].to.transform || {};
-      acts[i].to.transform.rotate = parseInt(rot.value, 10) || 0;
-      markDirty(); renderCanvas();
-    };
-    const rotDir = get('[data-act-rot-dir]');
-    if (rotDir) rotDir.onchange = () => {
-      const v = rotDir.value;
-      if (v && v !== 'shortest') acts[i].direction = v;
-      else delete acts[i].direction;
-      markDirty();
-    };
-    const op = get('[data-act-op]');
-    if (op) op.oninput = () => {
-      acts[i].to = acts[i].to || {};
-      const v = parseFloat(op.value);
-      acts[i].to.opacity = v;
-      const pct = get('[data-act-op-pct]');
-      if (pct) pct.textContent = Math.round(v * 100);
-      markDirty(); renderCanvas();
-    };
-    const col = get('[data-act-col]');
-    if (col) col.oninput = () => {
-      acts[i].to = acts[i].to || {}; acts[i].to.color = col.value;
-      markDirty(); renderCanvas();
-    };
-    const bg = get('[data-act-bg]');
-    if (bg) bg.oninput = () => {
-      acts[i].to = acts[i].to || {}; acts[i].to.background = bg.value;
-      markDirty(); renderCanvas();
-    };
-
-    get('[data-act-up]')  && (get('[data-act-up]').onclick   = () => reorder(i, -1));
-    get('[data-act-down]') && (get('[data-act-down]').onclick = () => reorder(i, +1));
-    get('[data-act-del]') && (get('[data-act-del]').onclick  = () => {
-      acts.splice(i, 1);
-      markDirty(); refresh();
-    });
-  });
-
-  // Type grid: clicking a type creates the action(s) in one click. Targets are
-  // the canvas selection (one action per selected element, in selection order);
-  // when nothing is selected we fall back to the #i-act-add-target dropdown.
-  list.parentElement.querySelectorAll('[data-act-new-type]').forEach(btn => {
-    btn.onclick = () => {
-      const typeKey = btn.dataset.actNewType;
-      const all = targetableElements(sl);
-      const selIDs = state.selectedIDs ? Array.from(state.selectedIDs) : [];
-      let targetEls = selIDs.map(id => all.find(e => e.id === id)).filter(Boolean);
-      if (!targetEls.length) {
-        const sel = $('i-act-add-target');
-        const t = sel ? all.find(e => e.id === sel.value) : null;
-        if (t) targetEls = [t];
-      }
-      if (!targetEls.length) return;
-      const acts = ensureSlideActionsArray(sl);
-      for (const t of targetEls) acts.push(defaultSlideActionFor(sl, t, typeKey));
-      // In focus mode, jump to the last newly-added row so the author can edit
-      // it (or drag its ghost) without first hunting for it.
-      state.actionsFocusIdx = acts.length - 1;
-      markDirty(); refresh();
-    };
-  });
-
-  if ($('i-act-preview')) {
-    $('i-act-preview').onclick = () => playSlideSequence();
-  }
-}
-
-// Per-element preview is gone; the slide-level "Preview sequence" button
-// owns playback now. Kept this comment as a navigation breadcrumb in case
-// anyone greps for the old name.
-
 // Parse "rotate(<n>deg) scale(<n>,<n>) skew(<n>deg,<n>deg)" into its
 // component values so partial action updates can preserve the unmentioned
 // axes (e.g. a rotate-only action keeps the existing scale).
@@ -9334,7 +8695,7 @@ function wireElementInspector(el) {
     const node = document.querySelector('#canvas-scaler .el[data-id="' + (window.CSS && CSS.escape ? CSS.escape(el.id) : el.id) + '"]');
     if (node) node.title = el.name || '';
     markDirty();
-    renderActionsPanel();
+    if (window.Timeline) Timeline.scheduleRender(); // row labels use the name
   };
   // Numeric geometry fields: per keystroke only the edited element's node is
   // restyled (patchInspectorGeometry); the full rebuild that re-runs every
@@ -9485,19 +8846,10 @@ function wireElementInspector(el) {
     if (targetSel) targetSel.onchange = writeClickAction;
   }
 
-  // Open the floating Actions panel from the inspector. Creation there is
-  // selection-driven, so with this element selected the type grid already
-  // targets it — one more click on a type adds the action.
+  // Animate this element: open the timeline, where the selected element has
+  // a row to click into.
   const elAddAction = $('i-el-add-action');
-  if (elAddAction) elAddAction.onclick = () => {
-    const panel = $('actions-panel');
-    if (panel && panel.hidden) {
-      panel.hidden = false;
-      saveActionsPanelState({ ...(loadActionsPanelState() || {}), open: true });
-    }
-    renderActionsPanel();
-    if (panel) panel.scrollIntoView({ block: 'nearest' });
-  };
+  if (elAddAction) elAddAction.onclick = openTimeline;
 
   $('i-front').onclick = () => changeOrder('front');
   $('i-fwd').onclick = () => changeOrder('fwd');
@@ -10668,6 +10020,7 @@ function markDirty() {
   if (state.saveTimer) clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(saveNow, 1000);
   scheduleHistorySnapshot();
+  if (window.Timeline) Timeline.scheduleRender();
 }
 
 let pasteAttempted = false;
@@ -11162,7 +10515,7 @@ function elementContextItems() {
   if (el) {
     items.push({ sep: true });
     items.push({ label: el.lockPosition ? 'Unlock position' : 'Lock position', action: () => { el.lockPosition = !el.lockPosition; commitDirty(); renderCanvas(); renderInspector(); } });
-    items.push({ label: 'Add animation action…', action: () => { selectOnly(el.id); renderInspector(); const p = $('actions-panel'); if (p && p.hidden) { p.hidden = false; saveActionsPanelState({ ...(loadActionsPanelState() || {}), open: true }); } renderActionsPanel(); } });
+    items.push({ label: 'Animate…', action: () => { selectOnly(el.id); renderCanvas(); renderInspector(); openTimeline(); } });
     items.push({ label: 'Rename…', action: () => { selectOnly(el.id); renderInspector(); const n = $('i-el-name'); if (n) { n.focus(); n.select(); } } });
   }
   return items;
@@ -11670,9 +11023,36 @@ function initNotesPane() {
     area.style.setProperty('--notes-h', (collapsed ? COLLAPSED_H : height) + 'px');
     pane.classList.toggle('collapsed', collapsed);
     toggle.textContent = collapsed ? '▴' : '▾';
-    toggle.title = collapsed ? 'Show notes' : 'Hide notes';
+    toggle.title = collapsed ? 'Show pane' : 'Hide pane';
     if (typeof fitCanvas === 'function') fitCanvas();
+    if (!collapsed && tab === 'timeline' && window.Timeline) Timeline.render();
   }
+
+  // Tabs: speaker notes | action timeline. The choice persists.
+  const TAB_KEY = 'slides:editor:paneTab';
+  let tab = localStorage.getItem(TAB_KEY) === 'timeline' ? 'timeline' : 'notes';
+  function applyTab() {
+    pane.dataset.tab = tab;
+    pane.querySelectorAll('[data-pane-tab]').forEach(b => {
+      const on = b.dataset.paneTab === tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+  }
+  pane.querySelectorAll('[data-pane-tab]').forEach(b => {
+    b.onclick = () => {
+      tab = b.dataset.paneTab;
+      try { localStorage.setItem(TAB_KEY, tab); } catch {}
+      applyTab();
+      if (collapsed) {
+        collapsed = false;
+        try { localStorage.setItem(COLLAPSE_KEY, '0'); } catch {}
+      }
+      apply();
+    };
+  });
+  applyTab();
+  if (window.Timeline) Timeline.init();
 
   toggle.onclick = () => {
     collapsed = !collapsed;
@@ -11781,6 +11161,10 @@ function onKeyDown(e) {
   if (e.key === 'Escape' && state.activeContainerCell) {
     e.preventDefault();
     exitActiveContainerCell();
+    return;
+  }
+  if (e.key === 'Escape' && !state.selectedIDs.size && window.Timeline && Timeline.exitMoment()) {
+    e.preventDefault();
     return;
   }
   const cmd = e.metaKey || e.ctrlKey;
@@ -12025,11 +11409,12 @@ window.addEventListener('DOMContentLoaded', () => {
     $('btn-end-state').checked = state.showEndState;
     $('btn-end-state').onchange = () => {
       state.showEndState = $('btn-end-state').checked;
+      if (state.showEndState && window.timelineState) timelineState.playhead = null;
       localStorage.setItem('slides.showEndState', state.showEndState ? '1' : '0');
       renderCanvas();
     };
   }
-  initActionsPanel();
+  if ($('btn-actions')) $('btn-actions').onclick = openTimeline;
   initKeybindingsPanel();
   initDeckPanel();
   initHistoryPanel();
