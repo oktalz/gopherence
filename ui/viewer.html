@@ -1812,6 +1812,11 @@ async function renderCurrent(opts = {}) {
   // Reapply current scale/position to both scalers.
   inactiveScaler.style.transform = scalerTransform;
 
+  // Build the step queue before the slide is shown: it hides elements that
+  // enter later, and building after the transition showed them first.
+  // The runtime is bound to this scaler, which becomes the active one below.
+  buildActionsRuntime(inactiveScaler);
+
   if (!opts.instant && trType && !transitioning) {
     // ── Animated transition ──────────────────────────────────────────────
     transitioning = true;
@@ -1867,8 +1872,7 @@ async function renderCurrent(opts = {}) {
   inactiveScaler.style.zIndex = '';
   activeScaler.style.zIndex   = '';
 
-  // Build step queue for this slide.
-  buildActionsRuntime(activeScaler);
+  // The step queue was built on this scaler before the transition.
   if (opts.targetStep) applyStepsInstant(opts.targetStep);
   playAutoActions();
 

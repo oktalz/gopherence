@@ -67,3 +67,18 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Fill actions on shapes. A shape's colour is its SVG fill, not the box
+   background, so actions set --shape-fill (and the shape-fill-var class) and
+   the shape's own fill follows it. Registered as <color> so the Web
+   Animations API interpolates it instead of jumping at the midpoint. Only
+   the direct child shape is painted: <defs> (arrow markers, image patterns)
+   keep their own fill. */
+@property --shape-fill {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+.el-shape.shape-fill-var > svg > :is(rect, ellipse, polygon, path) {
+  fill: var(--shape-fill);
+}

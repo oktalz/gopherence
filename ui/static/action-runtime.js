@@ -26,6 +26,9 @@
 (function (global) {
   // ── Pure helpers (no DOM, no state) ──────────────────────────────────────
 
+  // Canned types that bring an element in; keep in step with timeline.js ENTER.
+  const ENTRANCES = new Set(['fade-in', 'fly-in', 'zoom-in', 'wipe']);
+
   function parseTransform(s) {
     const out = { rotate: 0, sx: 1, sy: 1, skx: 0, sky: 0 };
     if (!s) return out;
@@ -57,8 +60,19 @@
     toProps.transform.rotate = r0 + delta;
   }
 
+  // shapeFill returns the SVG shape whose fill a "background" action paints,
+  // or null when the element isn't a fillable shape (a line, an image-filled
+  // shape, any other element: those keep using the box background).
+  function shapeFill(node) {
+    if (!node.classList.contains('el-shape')) return null;
+    const s = node.querySelector(':scope > svg > :is(rect, ellipse, polygon, path)');
+    if (!s || (s.getAttribute('fill') || '').startsWith('url(')) return null;
+    return s;
+  }
+
   function readBaseProps(node) {
     const cs = node.style;
+    const sf = shapeFill(node);
     return {
       left:       cs.left,
       top:        cs.top,
@@ -67,7 +81,8 @@
       transform:  parseTransform(cs.transform),
       opacity:    cs.opacity || '1',
       color:      cs.color   || '',
-      background: cs.background || cs.backgroundColor || '',
+      background: sf ? (cs.getPropertyValue('--shape-fill').trim() || sf.getAttribute('fill') || '')
+                     : (cs.background || cs.backgroundColor || ''),
     };
   }
 
@@ -112,7 +127,14 @@
     }
     if (set('opacity') && props.opacity !== undefined) node.style.opacity = props.opacity;
     if (set('color') && props.color !== undefined && props.color !== '') node.style.color = props.color;
-    if (set('background') && props.background !== undefined && props.background !== '') node.style.background = props.background;
+    if (set('background') && props.background !== undefined && props.background !== '') {
+      if (shapeFill(node)) {
+        node.classList.add('shape-fill-var');
+        node.style.setProperty('--shape-fill', props.background);
+      } else {
+        node.style.background = props.background;
+      }
+    }
   }
 
   function diffProps(from, to) {
@@ -163,10 +185,8 @@
     }
 
     // Seed tgtState from the DOM for every target referenced by any action.
-    // Hide elements that have a click-triggered canned entrance as their
-    // first action (the legacy "appear on first click" behaviour, now
-    // expressed at slide level: a target whose first non-init action in
-    // declaration order is a click-canned entry).
+    // Hide elements whose first non-init action (declaration order) is a
+    // canned entrance, whatever its trigger: they appear when it plays.
     function seedTargets() {
       tgtState.clear();
       // Track the first action index per target so we can decide whether to
@@ -175,7 +195,7 @@
       for (let i = 0; i < actions.length; i++) {
         const a = actions[i];
         if (!a || !a.target) continue;
-        if (!firstActionByTarget.has(a.target)) firstActionByTarget.set(a.target, i);
+        if (a.trigger !== 'init' && !firstActionByTarget.has(a.target)) firstActionByTarget.set(a.target, i);
         if (!tgtState.has(a.target)) {
           const node = find(a.target);
           if (node) tgtState.set(a.target, { props: readBaseProps(node) });
@@ -185,7 +205,10 @@
         const a = actions[idx];
         const node = find(target);
         if (!node) continue;
-        if (a.trigger === 'click' && !a.to) {
+        // Any trigger: an entrance that runs with or after a click, or on
+        // load, must not show the element before it plays. Same rule as the
+        // editor timeline (timeline.js fold / ENTER).
+        if (!a.to && ENTRANCES.has(a.type || 'fade-in')) {
           node.style.visibility = 'hidden';
         }
       }
@@ -281,6 +304,12 @@
         return Promise.resolve();
       }
       return new Promise(resolve => {
+        // Shapes animate their fill through --shape-fill (see animations.css).
+        if ('background' in from && shapeFill(node)) {
+          node.classList.add('shape-fill-var');
+          from['--shape-fill'] = from.background; delete from.background;
+          to['--shape-fill'] = to.background; delete to.background;
+        }
         const anim = node.animate([from, to], { duration: dur, delay, easing: ease, fill: 'forwards' });
         let done = false;
         const finish = () => {

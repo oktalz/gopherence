@@ -602,6 +602,15 @@
     return out;
   }
 
+  // shapeFill: the SVG shape a "background" (fill) action paints; null for
+  // lines, image-filled shapes and other elements. Same as action-runtime.js.
+  function shapeFill(node) {
+    if (!node.classList.contains('el-shape')) return null;
+    const s = node.querySelector(':scope > svg > :is(rect, ellipse, polygon, path)');
+    if (!s || (s.getAttribute('fill') || '').startsWith('url(')) return null;
+    return s;
+  }
+
   // fold advances `cur` (numeric geometry + opacity/colors) through `list`
   // (one element's step items, in play order) up to the playhead and returns
   // the visibility multiplier from canned entrances / exits. An element whose
@@ -698,7 +707,8 @@
         node.__tlBase = {
           left: node.style.left, top: node.style.top, width: node.style.width, height: node.style.height,
           transform: node.style.transform, opacity: node.style.opacity, color: node.style.color,
-          background: node.style.background, visibility: node.style.visibility,
+          background: shapeFill(node) ? (node.style.getPropertyValue('--shape-fill').trim() || shapeFill(node).getAttribute('fill') || '') : node.style.background,
+          visibility: node.style.visibility,
         };
       }
       const b = node.__tlBase;
@@ -717,7 +727,10 @@
       node.style.transform = `rotate(${cur.rotate}deg) scale(${cur.sx},${cur.sy}) skew(${cur.skx}deg,${cur.sky}deg)`;
       node.style.opacity = String(cur.opacity * show);
       if (cur.color) node.style.color = cur.color;
-      if (cur.background) node.style.background = cur.background;
+      if (cur.background) {
+        if (shapeFill(node)) { node.classList.add('shape-fill-var'); node.style.setProperty('--shape-fill', cur.background); }
+        else node.style.background = cur.background;
+      }
       node.style.visibility = show <= 0 ? 'hidden' : b.visibility;
     }
   }
