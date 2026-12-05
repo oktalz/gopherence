@@ -393,10 +393,9 @@ async function renderNextThumb() {
   }
 }
 
-function fitNextThumb() {
+function fitNextThumb(tw = nextThumb.clientWidth, th = nextThumb.clientHeight) {
   if (!deck) return;
   const cw = deck.canvas.width, ch = deck.canvas.height;
-  const tw = nextThumb.clientWidth, th = nextThumb.clientHeight;
   if (!tw || !th) return;
   const s = Math.min(tw / cw, th / ch);
   // The renderer emits a `.slide-canvas` div sized in canvas px; size and
@@ -409,7 +408,10 @@ function fitNextThumb() {
 function fitScale() {
   if (!deck) return;
   const cw = deck.canvas.width, ch = deck.canvas.height;
+  // Read both boxes before writing any style, so one layout serves both
+  // fits (reading the thumb after the preview writes forced a second one).
   const vw = previewPane.clientWidth, vh = previewPane.clientHeight;
+  const tw = nextThumb.clientWidth, th = nextThumb.clientHeight;
   if (!vw || !vh) return;
   const s = Math.min(vw / cw, vh / ch);
   const sw = cw * s, sh = ch * s;
@@ -418,7 +420,7 @@ function fitScale() {
   scaler.style.width  = cw + 'px';
   scaler.style.height = ch + 'px';
   scaler.style.transform = `scale(${s})`;
-  fitNextThumb();
+  fitNextThumb(tw, th);
 }
 
 // Use ResizeObserver so we re-fit whenever the preview pane changes size —
@@ -784,32 +786,33 @@ function bindNotesSplitter() {
   const splitter = $('splitter-h');
   if (!splitter) return;
   const main = $('main');
-  let dragging = false;
   let startY = 0;
   let startTopH = 0;
+  // Move/up listeners live only for the duration of a drag. No fitScale per
+  // move: the preview/next-thumb ResizeObservers refit once per frame after
+  // layout, which a per-move call only duplicated (forcing extra layouts).
+  const onMove = e => {
+    const dy = e.clientY - startY;
+    const next = Math.max(120, Math.min(window.innerHeight - 80, startTopH + dy));
+    main.style.setProperty('--top-h', next + 'px');
+  };
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    splitter.classList.remove('dragging');
+    const px = $('preview-pane').getBoundingClientRect().height;
+    if (px > 0) saveLayout({ topH: Math.round(px) });
+  };
   splitter.addEventListener('mousedown', e => {
-    dragging = true;
     startY = e.clientY;
     // Measure the current top row's actual pixel height (the preview pane's
     // bounding box reflects the resolved row height regardless of whether
     // --top-h is currently a px value or a percentage).
     startTopH = $('preview-pane').getBoundingClientRect().height;
     splitter.classList.add('dragging');
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
     e.preventDefault();
-  });
-  window.addEventListener('mousemove', e => {
-    if (!dragging) return;
-    const dy = e.clientY - startY;
-    const next = Math.max(120, Math.min(window.innerHeight - 80, startTopH + dy));
-    main.style.setProperty('--top-h', next + 'px');
-    fitScale();
-  });
-  window.addEventListener('mouseup', () => {
-    if (!dragging) return;
-    dragging = false;
-    splitter.classList.remove('dragging');
-    const px = $('preview-pane').getBoundingClientRect().height;
-    if (px > 0) saveLayout({ topH: Math.round(px) });
   });
   splitter.addEventListener('dblclick', () => {
     main.style.removeProperty('--top-h');
@@ -824,30 +827,30 @@ function bindSplitter() {
   const splitter = $('splitter');
   if (!splitter) return; // 3-column layout has no draggable column splitter
   const main     = $('main');
-  let dragging = false;
   let startX = 0;
   let startCol = 0;
+  // As in bindNotesSplitter: listeners only while dragging; the
+  // ResizeObservers do the refit.
+  const onMove = e => {
+    const dx = startX - e.clientX;
+    const next = Math.max(220, Math.min(900, startCol + dx));
+    main.style.setProperty('--right-col', next + 'px');
+  };
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    splitter.classList.remove('dragging');
+    const px = parseInt(getComputedStyle(main).getPropertyValue('--right-col'), 10);
+    if (!Number.isNaN(px)) saveLayout({ rightCol: px });
+  };
   splitter.addEventListener('mousedown', e => {
-    dragging = true;
     startX = e.clientX;
     startCol = main.getBoundingClientRect().right
              - $('preview-pane').getBoundingClientRect().right;
     splitter.classList.add('dragging');
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
     e.preventDefault();
-  });
-  window.addEventListener('mousemove', e => {
-    if (!dragging) return;
-    const dx = startX - e.clientX;
-    const next = Math.max(220, Math.min(900, startCol + dx));
-    main.style.setProperty('--right-col', next + 'px');
-    fitScale();
-  });
-  window.addEventListener('mouseup', () => {
-    if (!dragging) return;
-    dragging = false;
-    splitter.classList.remove('dragging');
-    const px = parseInt(getComputedStyle(main).getPropertyValue('--right-col'), 10);
-    if (!Number.isNaN(px)) saveLayout({ rightCol: px });
   });
   splitter.addEventListener('dblclick', () => {
     main.style.setProperty('--right-col', '360px');
