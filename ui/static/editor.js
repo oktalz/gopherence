@@ -1366,11 +1366,13 @@ function sendPresenceHeartbeat() {
 }
 
 // renderPresence repaints the avatar strip and per-element/per-thumb badges.
-// Called on every presence event and after our own state changes.
+// Called on every presence event and after our own state changes. Most
+// events are 30s keepalives that change nothing, so the strip and rail dots
+// are keyed reconciles: a node is rebuilt only when what it shows changed,
+// and an unchanged <img> is never re-created (no gravatar refetch/flash).
 function renderPresence() {
   const strip = $('presence-strip');
   if (!strip) return;
-  strip.innerHTML = '';
   // Show our own avatar first so the user sees how others see them. Built
   // from presence.me + live state — never goes through the SSE roundtrip
   // since we filter our own echoes out of presence.users.
@@ -1389,37 +1391,64 @@ function renderPresence() {
   const others = Array.from(presence.users.values());
   others.sort((a, b) => (a.username || '').localeCompare(b.username || ''));
   list.push(...others);
+
+  const existing = new Map();
+  for (const n of strip.children) if (n.dataset.sid) existing.set(n.dataset.sid, n);
+  let prev = null;
   for (const u of list) {
-    const a = document.createElement('span');
-    a.className = 'presence-avatar';
-    if (u.isSelf) a.classList.add('self');
-    if (!u.isSelf && u.slideId !== state.currentID) a.classList.add('on-other-slide');
-    a.style.background = u.color || '#888';
-    // Letter fallback always present underneath; if the Gravatar image
-    // loads successfully we layer it on top via an absolutely positioned
-    // <img>. If the image errors out (offline, CSP, no avatar) we just
-    // remove it and the letter shows through.
     const label = avatarLabel(u);
-    a.textContent = label.slice(0, 1);
     const suffix = u.isSelf
       ? ' (you)'
       : u.slideId === state.currentID
         ? ' (this slide)'
         : u.slideId ? ' (another slide)' : '';
-    a.title = `${label}${suffix}`;
-    const gURL = avatarImageURL(u);
-    if (gURL) {
-      const img = document.createElement('img');
-      img.src = gURL;
-      img.alt = '';
-      img.className = 'presence-avatar-img';
-      img.onerror = () => img.remove();
-      a.appendChild(img);
+    const other = !u.isSelf && u.slideId !== state.currentID;
+    const gURL = avatarImageURL(u) || '';
+    const sig = [label, u.color || '', gURL, !!u.isSelf].join('\u0000');
+    let a = existing.get(u.sessionId);
+    existing.delete(u.sessionId);
+    if (!a || a._presSig !== sig) {
+      const fresh = presenceAvatarNode('presence-avatar', u, label, gURL);
+      if (u.isSelf) fresh.classList.add('self');
+      fresh.dataset.sid = u.sessionId;
+      fresh._presSig = sig;
+      if (a) a.replaceWith(fresh);
+      a = fresh;
     }
-    strip.appendChild(a);
+    // Cheap per-render bits: no node rebuild needed.
+    a.classList.toggle('on-other-slide', other);
+    const title = `${label}${suffix}`;
+    if (a.title !== title) a.title = title;
+    const want = prev ? prev.nextSibling : strip.firstChild;
+    if (want !== a) strip.insertBefore(a, want);
+    prev = a;
   }
+  for (const n of existing.values()) n.remove();
+  // Anything not keyed (legacy content) goes too.
+  for (const n of [...strip.children]) if (!n.dataset.sid) n.remove();
+
   renderPresenceRings();
   renderPresenceRailDots();
+}
+
+// presenceAvatarNode builds one avatar: the letter fallback always present
+// underneath; if the image loads we layer it on top via an absolutely
+// positioned <img>. If it errors out (offline, CSP, no avatar) we just
+// remove it and the letter shows through.
+function presenceAvatarNode(className, u, label, gURL) {
+  const a = document.createElement('span');
+  a.className = className;
+  a.style.background = u.color || '#888';
+  a.textContent = label.slice(0, 1);
+  if (gURL) {
+    const img = document.createElement('img');
+    img.src = gURL;
+    img.alt = '';
+    img.className = 'presence-avatar-img';
+    img.onerror = () => img.remove();
+    a.appendChild(img);
+  }
+  return a;
 }
 
 // renderPresenceRings draws a colored ring around every element other users
@@ -1456,7 +1485,8 @@ function renderPresenceRings() {
 }
 
 // renderPresenceRailDots paints a small dot per other-user on each slide
-// thumbnail so you can see "who's where" in the rail at a glance.
+// thumbnail so you can see "who's where" in the rail at a glance. Each thumb
+// remembers what it shows (_presSig) and is only touched when that changes.
 function renderPresenceRailDots() {
   // Group users by slideId.
   const bySlide = new Map();
@@ -1466,30 +1496,22 @@ function renderPresenceRailDots() {
     bySlide.get(u.slideId).push(u);
   }
   document.querySelectorAll('.thumb').forEach(t => {
-    const old = t.querySelector('.thumb-presence');
+    const users = bySlide.get(t.dataset.id) || [];
+    const sig = users.map(u => [u.sessionId, avatarLabel(u), u.color || '', avatarImageURL(u) || ''].join('\u0000')).join('\u0001');
+    const old = t.querySelector(':scope > .thumb-presence');
+    // Skip when unchanged — unless the dots we think are there went missing
+    // (the thumb's content was rebuilt under us).
+    if (t._presSig === sig && (!sig || old)) return;
+    t._presSig = sig;
     if (old) old.remove();
-    const sid = t.dataset.id;
-    if (!sid || !bySlide.has(sid)) return;
+    if (!users.length) return;
     const wrap = document.createElement('div');
     wrap.className = 'thumb-presence';
-    for (const u of bySlide.get(sid)) {
-      // Same letter+gravatar pattern as the toolbar strip, just smaller.
-      // Letter underneath shows immediately; gravatar layers on top once
-      // the SHA-256 digest resolves.
-      const av = document.createElement('span');
-      av.className = 'thumb-presence-avatar';
-      av.style.background = u.color || '#888';
-      av.textContent = avatarLabel(u).slice(0, 1);
-      av.title = avatarLabel(u);
-      const gURL = avatarImageURL(u);
-      if (gURL) {
-        const img = document.createElement('img');
-        img.src = gURL;
-        img.alt = '';
-        img.className = 'presence-avatar-img';
-        img.onerror = () => img.remove();
-        av.appendChild(img);
-      }
+    for (const u of users) {
+      // Same letter+image pattern as the toolbar strip, just smaller.
+      const label = avatarLabel(u);
+      const av = presenceAvatarNode('thumb-presence-avatar', u, label, avatarImageURL(u));
+      av.title = label;
       wrap.appendChild(av);
     }
     t.appendChild(wrap);
