@@ -3,13 +3,16 @@ package render
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/oktalz/gopherence/model"
@@ -1809,10 +1812,50 @@ func readDynamicAsset(deckRoot, file string) ([]byte, error) {
 		strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
 		return nil, fmt.Errorf("invalid path")
 	}
-	root, err := os.OpenRoot(filepath.Join(deckRoot, "assets"))
+	root, err := cachedAssetsRoot(deckRoot)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	return root.ReadFile(rel)
+	b, err := root.ReadFile(rel)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return b, err
+	}
+	// Not found through the cached handle: either the file really doesn't
+	// exist yet (normal for a dynamic element) or the assets directory was
+	// replaced under the fd. A fresh open tells them apart; the cache moves
+	// to it only in the second case, so "missing file" never churns fds.
+	fresh, ferr := os.OpenRoot(filepath.Join(deckRoot, "assets"))
+	if ferr != nil {
+		return nil, err
+	}
+	b2, err2 := fresh.ReadFile(rel)
+	if err2 != nil {
+		_ = fresh.Close()
+		return nil, err2
+	}
+	// The stale handle may be mid-read in another render; leave it open
+	// (a directory swap is rare) rather than racing a Close.
+	assetRoots.Store(deckRoot, fresh)
+	return b2, nil
+}
+
+// assetRoots caches one open os.Root per deck's assets directory
+// (deckRoot → *os.Root): dynamic code elements read through it on every
+// render, and an open/close pair per element per render is pure overhead.
+// Bounded by the number of decks a process renders (normally one).
+var assetRoots sync.Map
+
+func cachedAssetsRoot(deckRoot string) (*os.Root, error) {
+	if r, ok := assetRoots.Load(deckRoot); ok {
+		return r.(*os.Root), nil
+	}
+	r, err := os.OpenRoot(filepath.Join(deckRoot, "assets"))
+	if err != nil {
+		return nil, err
+	}
+	if prev, loaded := assetRoots.LoadOrStore(deckRoot, r); loaded {
+		_ = r.Close()
+		return prev.(*os.Root), nil
+	}
+	return r, nil
 }
