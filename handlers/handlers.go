@@ -249,6 +249,9 @@ type TerminalEvent struct {
 	Stream  string `json:"stream,omitempty"`
 	Text    string `json:"text,omitempty"`
 	Ts      int64  `json:"ts,omitempty"`
+	// Lines carries a batch of output lines on a "lines" event (see
+	// terminalStreamTick): one frame per tick rather than one per line.
+	Lines []TerminalLine `json:"lines,omitempty"`
 	// Context is the named shared tmp context this run used (if any). Carried
 	// on every kind so subscribers can refresh code elements bound to the
 	// context (data-from-context) when the run finishes.
@@ -2726,20 +2729,28 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	var capMu sync.Mutex
 	captured := make([]TerminalLine, 0, 64)
 	live := req.SlideID != "" && req.ElID != ""
+	// Lines for other tabs are batched: capture queues them and
+	// flushLive broadcasts whatever is queued as one "lines" event. A
+	// 10k-line burst becomes a few hundred frames per subscriber instead of
+	// 10k (each its own marshal + flush, and enough to overflow the
+	// subscriber channel and get dropped).
+	var pendingLive []TerminalLine
+	flushLive := func() {
+		capMu.Lock()
+		batch := pendingLive
+		pendingLive = nil
+		capMu.Unlock()
+		if len(batch) > 0 {
+			d.broadcast(TerminalEvent{Kind: "lines", SlideID: req.SlideID, ElID: req.ElID, Lines: batch, Context: req.Context})
+		}
+	}
 	capture := func(stream, line string) {
 		capMu.Lock()
 		captured = append(captured, TerminalLine{Stream: stream, Text: line})
-		capMu.Unlock()
 		if live {
-			d.broadcast(TerminalEvent{
-				Kind:    "line",
-				SlideID: req.SlideID,
-				ElID:    req.ElID,
-				Stream:  stream,
-				Text:    line,
-				Context: req.Context,
-			})
+			pendingLive = append(pendingLive, TerminalLine{Stream: stream, Text: line})
 		}
+		capMu.Unlock()
 	}
 	if live {
 		d.broadcast(TerminalEvent{
@@ -2760,9 +2771,46 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Line writers queue frames on w without flushing; the ticker below
+	// flushes the runner's stream and broadcasts queued lines to other tabs
+	// at most once per terminalStreamTick. stopTicker must run before this
+	// handler writes to w on its own again (no lock is held there).
 	var mu sync.Mutex
 	stdoutW := newSSELineWriter(w, flusher, &mu, "stdout", capture)
 	stderrW := newSSELineWriter(w, flusher, &mu, "stderr", capture)
+	tickDone := make(chan struct{})
+	tickStopped := make(chan struct{})
+	go func() {
+		defer close(tickStopped)
+		t := time.NewTicker(terminalStreamTick)
+		defer t.Stop()
+		for {
+			select {
+			case <-tickDone:
+				return
+			case <-t.C:
+				mu.Lock()
+				if stdoutW.dirty || stderrW.dirty {
+					stdoutW.dirty, stderrW.dirty = false, false
+					safeFlush(flusher)
+				}
+				mu.Unlock()
+				if live {
+					flushLive()
+				}
+			}
+		}
+	}()
+	tickerStopped := false
+	stopTicker := func() {
+		if tickerStopped {
+			return
+		}
+		tickerStopped = true
+		close(tickDone)
+		<-tickStopped
+	}
+	defer stopTicker()
 
 	// Prepare and Cleanup run on the SAME runner as Command (so a `cd`/`export`
 	// in prepare is visible to the command), but their output is neither
@@ -2830,7 +2878,15 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	// 2) Command — the only streamed + persisted phase.
 	streaming.Store(true)
 	exitCode := 0
-	if err := runner.Run(runCtx, prog); err != nil {
+	runErr := runner.Run(runCtx, prog)
+	// Partial last lines, then stop the ticker: from here on the handler
+	// writes to w directly. The final queued lines go out before "run".
+	stdoutW.flush()
+	stderrW.flush()
+	streaming.Store(false)
+	stopTicker()
+	safeFlush(flusher)
+	if err := runErr; err != nil {
 		var status interp.ExitStatus
 		if errors.As(err, &status) {
 			exitCode = int(status)
@@ -2840,9 +2896,9 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 			capture("stderr", err.Error())
 		}
 	}
-	stdoutW.flush()
-	stderrW.flush()
-	streaming.Store(false)
+	if live {
+		flushLive()
+	}
 	d.persistRun(req.SlideID, req.ElID, req.Context, captured, exitCode)
 
 	// 3) Teardown — same shell session, output discarded. Runs even if the
@@ -2861,6 +2917,11 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 // runs detached from the client request (so a disconnect doesn't skip teardown),
 // so it needs its own ceiling; it is still cancelled early on server shutdown.
 const terminalCleanupTimeout = 2 * time.Minute
+
+// terminalStreamTick is how often a running terminal's output is flushed to
+// the runner and broadcast to other tabs. ~40 updates/s reads as live while
+// collapsing line bursts into a handful of frames.
+const terminalStreamTick = 25 * time.Millisecond
 
 // writerFunc adapts a function to io.Writer.
 type writerFunc func([]byte) (int, error)
@@ -3500,6 +3561,7 @@ type sseLineWriter struct {
 	stream  string
 	buf     []byte
 	capture func(stream, line string) // optional: invoked for each emitted line
+	dirty   bool                      // frames written since the last flush; guarded by mu
 }
 
 func newSSELineWriter(w http.ResponseWriter, f http.Flusher, mu *sync.Mutex, stream string, capture func(stream, line string)) *sseLineWriter {
@@ -3535,9 +3597,14 @@ func (s *sseLineWriter) flush() {
 	s.emit(line)
 }
 
+// emit writes one frame without flushing; the owner flushes on a tick.
 func (s *sseLineWriter) emit(line string) {
+	b, err := json.Marshal(map[string]string{"line": line})
 	s.mu.Lock()
-	sseWriteJSON(s.w, s.flusher, s.stream, map[string]string{"line": line})
+	if err == nil {
+		_, _ = s.w.Write(sseFrameBytes(s.stream, b))
+		s.dirty = true
+	}
 	s.mu.Unlock()
 	if s.capture != nil {
 		s.capture(s.stream, line)
@@ -3580,6 +3647,11 @@ func sseFrame(event string, payload any) []byte {
 	if err != nil {
 		return nil
 	}
+	return sseFrameBytes(event, b)
+}
+
+// sseFrameBytes wraps already-marshalled JSON as an SSE frame.
+func sseFrameBytes(event string, b []byte) []byte {
 	buf := make([]byte, 0, len("event: \ndata: \n\n")+len(event)+len(b))
 	buf = append(buf, "event: "...)
 	buf = append(buf, event...)

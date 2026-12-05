@@ -50,7 +50,7 @@
   const CHANNELS = {
     slide:    { url: () => withAuth('/api/slide/events'),    events: ['goto'] },
     deck:     { url: () => withAuth('/api/deck/events'),     events: ['deck'] },
-    terminal: { url: () => withAuth('/api/terminal/events'), events: ['begin', 'line', 'run'] },
+    terminal: { url: () => withAuth('/api/terminal/events'), events: ['begin', 'lines', 'run'] },
     presence: {
       // The leader tab might be a viewer/presenter that never loaded the
       // NoAdmin module from editor.js. Read the persisted no-admin email

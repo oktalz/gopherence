@@ -705,7 +705,8 @@ async function broadcastGoto(index, step) {
 // frames arrive:
 //   begin — another tab started a run; wipe the matching box so old output
 //           doesn't sit under the new stream.
-//   line  — one stdout/stderr line; append it live.
+//   lines — a batch of stdout/stderr lines (the server sends one frame per
+//           ~25ms tick, not one per line); append them live.
 //   run   — the run finished; refetch the cached full output to reconcile any
 //           lines we may have missed (e.g. dropped on a slow consumer or
 //           emitted before the viewer mounted the box).
@@ -715,14 +716,20 @@ function findTerminalBoxes(slideID, elID) {
               '"] .el-terminal-box[data-el-id="' + CSS.escape(elID) + '"]';
   return Array.from(activeScaler.querySelectorAll(sel));
 }
-function appendTerminalLine(box, stream, text) {
-  const out = box.querySelector('.el-terminal-out');
-  if (!out) return;
+function terminalLineNode(stream, text) {
   const d = document.createElement('div');
   if (stream === 'stderr') d.style.color = '#ff8888';
   if (stream === 'status') { d.style.color = '#bbb'; d.style.opacity = '.85'; }
   d.textContent = text || '';
-  out.appendChild(d);
+  return d;
+}
+// appendTerminalLines appends a batch in one DOM insertion and scrolls once.
+function appendTerminalLines(box, lines) {
+  const out = box.querySelector('.el-terminal-out');
+  if (!out || !lines.length) return;
+  const frag = document.createDocumentFragment();
+  for (const l of lines) frag.appendChild(terminalLineNode(l.stream || 'stdout', l.text));
+  out.appendChild(frag);
   box.scrollTop = box.scrollHeight;
 }
 let terminalSubscribed = false;
@@ -826,13 +833,13 @@ function ensureTerminalEvents() {
       if (out) out.textContent = '';
     });
   });
-  SharedSSE.subscribe('terminal', 'line', e => {
+  SharedSSE.subscribe('terminal', 'lines', e => {
     let payload = null;
     try { payload = JSON.parse(e.data); } catch { return; }
-    if (!payload) return;
+    if (!payload || !Array.isArray(payload.lines)) return;
     if (localTerminalRuns.has(payload.slideId + ':' + payload.elId)) return;
     findTerminalBoxes(payload.slideId, payload.elId).forEach(box => {
-      appendTerminalLine(box, payload.stream || 'stdout', payload.text || '');
+      appendTerminalLines(box, payload.lines);
     });
   });
   SharedSSE.subscribe('terminal', 'run', e => {
@@ -1477,13 +1484,19 @@ function wireTerminals(root) {
         runCmd = code.source || '';
       }
 
+      // Lines arrive in bursts (the server flushes per tick): scroll once per
+      // frame, not per line — reading scrollHeight forces a layout each time.
+      let scrollQueued = false;
       abortCtrl = streamRun(runCmd, cwd, { slideID, elID, useTmp, tmpContext, prepare, cleanup }, {
         onLine: (line, stream) => {
           const d = document.createElement('div');
           if (stream === 'stderr') d.style.color = '#ff8888';
           d.textContent = line;
           out.appendChild(d);
-          box.scrollTop = box.scrollHeight;
+          if (!scrollQueued) {
+            scrollQueued = true;
+            requestAnimationFrame(() => { scrollQueued = false; box.scrollTop = box.scrollHeight; });
+          }
           recordLine(stream, line);
         },
         onDone: code => {

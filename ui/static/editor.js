@@ -9939,7 +9939,11 @@ function wireElementInspector(el) {
             if (stream === 'stderr') span.style.color = '#ff8888';
             span.textContent = line;
             out.appendChild(span);
-            out.scrollTop = out.scrollHeight;
+            // One scroll per frame: lines arrive in bursts.
+            if (!out._scrollQueued) {
+              out._scrollQueued = true;
+              requestAnimationFrame(() => { out._scrollQueued = false; out.scrollTop = out.scrollHeight; });
+            }
           },
           onDone: code => {
             const span = document.createElement('div');
