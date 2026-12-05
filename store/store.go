@@ -181,6 +181,15 @@ type Store struct {
 	// on every presence heartbeat (adminIdentity lookup).
 	adminCacheMu sync.RWMutex
 	adminCache   *adminCacheEntry
+
+	// gitignoreOK remembers, per pattern, the .gitignore stamp at which the
+	// pattern was last confirmed present. ensureGitignore runs on every
+	// login and every token flush; an unchanged file then costs one stat,
+	// and a hand edit (new stamp) is re-checked. gitignoreMu also
+	// serializes the read-modify-write so concurrent callers can't append
+	// the same pattern twice.
+	gitignoreMu sync.Mutex
+	gitignoreOK map[string]fileStamp
 }
 
 // fileStamp identifies one on-disk version of a JSON sidecar: every rewrite
@@ -576,6 +585,27 @@ func (s *Store) WriteAuthTokens(toks []AuthToken) error {
 // Creates the file if missing. Idempotent.
 func (s *Store) ensureGitignore(pattern string) error {
 	path := filepath.Join(s.root, ".gitignore")
+	s.gitignoreMu.Lock()
+	defer s.gitignoreMu.Unlock()
+	stampOf := func() (fileStamp, bool) {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return fileStamp{}, false
+		}
+		return fileStamp{modTime: fi.ModTime(), size: fi.Size()}, true
+	}
+	if st, ok := stampOf(); ok && s.gitignoreOK[pattern] == st {
+		return nil
+	}
+	remember := func() {
+		if st, ok := stampOf(); ok {
+			if s.gitignoreOK == nil {
+				s.gitignoreOK = map[string]fileStamp{}
+			}
+			s.gitignoreOK[pattern] = st
+		}
+	}
+
 	existing, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -583,6 +613,7 @@ func (s *Store) ensureGitignore(pattern string) error {
 	for _, line := range strings.Split(string(existing), "\n") {
 		t := strings.TrimSpace(line)
 		if t == pattern || t == "/"+pattern {
+			remember()
 			return nil
 		}
 	}
@@ -593,7 +624,11 @@ func (s *Store) ensureGitignore(pattern string) error {
 	}
 	b.WriteString(pattern)
 	b.WriteByte('\n')
-	return os.WriteFile(path, []byte(b.String()), deckPerm)
+	if err := os.WriteFile(path, []byte(b.String()), deckPerm); err != nil {
+		return err
+	}
+	remember()
+	return nil
 }
 
 func (s *Store) AssetsDir() string { return filepath.Join(s.root, assetsDir) }
