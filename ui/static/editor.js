@@ -4568,9 +4568,11 @@ function startLineEndpointDrag(ev, el, which) {
   const origin = r0 ? parentOriginInCanvas(r0) : { x: 0, y: 0 };
   const siblings = (r0 ? r0.owner : (state.currentSlide ? state.currentSlide.elements : []))
     .filter(s => s.id !== el.id && !isLine(s));
+  // Measured once: the canvas doesn't move during the drag, and reading the
+  // rect per mousemove forces a layout right after the previous frame's rebuild.
+  const rect = scaler.getBoundingClientRect();
 
   function move(e) {
-    const rect = scaler.getBoundingClientRect();
     let x = (e.clientX - rect.left) / state.scale - origin.x;
     let y = (e.clientY - rect.top)  / state.scale - origin.y;
     let bind = null;

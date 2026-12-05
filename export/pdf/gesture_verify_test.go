@@ -7,6 +7,7 @@ package pdf
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -91,6 +92,24 @@ func TestGestureInspectorVerify(t *testing.T) {
 		out.rotate.afterModel = box().transform.rotate;
 		await run('col', 'gv-tbl', ev => startColResize(ev, tbl(), 0), 12, () => tbl().content.columns[0].width);
 		await run('row', 'gv-tbl', ev => startRowResize(ev, tbl(), 0), 12, () => tbl().content.rows[0].height);
+		// Line endpoint drag (Alt: no snapping) lands where the pointer is.
+		state.currentSlide.elements.push(Object.assign({ id: 'gv-line', type: 'shape', position: { x: 0, y: 0 }, size: { w: 10, h: 10 },
+			content: { shape: 'line', stroke: '#000', strokeWidth: 4, from: { x: 100, y: 900 }, to: { x: 500, y: 950 } } }, structuredClone(geo)));
+		recomputeLineBox(state.currentSlide.elements.at(-1));
+		selectOnly('gv-line'); renderCanvas(); renderInspector();
+		await frame();
+		const rect = document.getElementById('canvas-scaler').getBoundingClientRect();
+		const line = state.currentSlide.elements.find(e => e.id === 'gv-line');
+		startLineEndpointDrag(new MouseEvent('mousedown', { clientX: 0, clientY: 0 }), line, 'to');
+		const want = [];
+		for (let i = 1; i <= 5; i++) {
+			const cx = Math.round(rect.left + (600 + i * 20) * state.scale), cy = Math.round(rect.top + (700 + i * 10) * state.scale);
+			document.dispatchEvent(new MouseEvent('mousemove', { clientX: cx, clientY: cy, altKey: true, bubbles: true }));
+			want.push([Math.round((cx - rect.left) / state.scale), Math.round((cy - rect.top) / state.scale)]);
+			await frame();
+		}
+		document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+		out.lineEnd = { got: [line.content.to.x, line.content.to.y], want: want.at(-1) };
 		renderInspector = orig;
 		return JSON.stringify(out);
 	})()`)
@@ -99,6 +118,11 @@ func TestGestureInspectorVerify(t *testing.T) {
 	}
 	t.Logf("gestures: %s", v)
 	want := []string{`"rotate":{"during":0,"after":1`, `"col":{"during":0,"after":1`, `"row":{"during":0,"after":1`}
+	var parsed struct{ LineEnd struct{ Got, Want [2]int } }
+	_ = json.Unmarshal([]byte(v), &parsed)
+	if parsed.LineEnd.Got != parsed.LineEnd.Want || parsed.LineEnd.Got == [2]int{} {
+		t.Fatalf("line endpoint drag: got %v want %v", parsed.LineEnd.Got, parsed.LineEnd.Want)
+	}
 	for _, w := range want {
 		if !containsStr(v, w) {
 			t.Fatalf("want %s in %s", w, v)
