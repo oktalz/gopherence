@@ -1,0 +1,56 @@
+# GoReleaser (v2): binaries, archives and the GitHub release for a v* tag.
+# Run by .github/workflows/release.yml; the container image is built by
+# .github/workflows/docker.yml from the Dockerfile.
+#
+# Local dry run:  make release-snapshot   (output in dist/)
+version: 2
+
+project_name: gopherence
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: gopherence
+    main: .
+    binary: gopherence
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s
+      - -X github.com/oktalz/gopherence/version.Version={{ .Version }}
+      - -X github.com/oktalz/gopherence/version.CommitDate={{ .CommitDate }}
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    # Reproducible: file times come from the commit, not the build machine.
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: gopherence
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+release:
+  # v1.2.3-rc1 and the like are marked as pre-releases.
+  prerelease: auto

@@ -20,9 +20,17 @@ func Set() error {
 		return ErrBuildDataNotReadable
 	}
 	Repo = buildinfo.Main.Path
-	CommitDate = get(buildinfo, "vcs.time")
-
-	Version = strings.Replace(buildinfo.Main.Version, "(devel)", "dev", 1)
+	// Release builds (GoReleaser, the container image) stamp Version and
+	// CommitDate with -ldflags -X; those win. Otherwise fall back to what the
+	// Go toolchain recorded (module version from the VCS tag, vcs.time).
+	if CommitDate == "" {
+		CommitDate = get(buildinfo, "vcs.time")
+	}
+	if Version == "dev" {
+		if v := strings.Replace(buildinfo.Main.Version, "(devel)", "dev", 1); v != "" {
+			Version = v
+		}
+	}
 
 	return nil
 }

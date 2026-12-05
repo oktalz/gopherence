@@ -1,4 +1,9 @@
 IMAGE   ?= gopherence-sandbox
+# Release image (root Dockerfile), published to GHCR by .github/workflows/docker.yml.
+GHCR_IMAGE ?= ghcr.io/oktalz/gopherence
+VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT_DATE = $(shell git log -1 --format=%cI 2>/dev/null)
+ENGINE     ?= $(shell command -v docker >/dev/null 2>&1 && echo docker || echo podman)
 PORT    ?= 8080
 # Deck served by the sandbox; lives in the meetup/ subfolder by default.
 DECK    ?= ./meetup
@@ -21,7 +26,8 @@ DECK_MOUNT := $(if $(DECK),-v $(abspath $(DECK)):/deck:Z,)
 # the directory, leaving orphans like "impress_slides_1" that block recreation).
 COMPOSE_ENV := env UID=$(UID) GID=$(GID) DECK=$(DECK) COMPOSE_PROJECT_NAME=gopherence
 
-.PHONY: help sandbox build run sh stop clean up down restart logs purge
+.PHONY: help sandbox build run sh stop clean up down restart logs purge \
+        image image-push release-check release-snapshot
 
 ## help: list available targets
 help:
@@ -32,7 +38,7 @@ sandbox: build run
 
 ## build: build the sandbox image (baked for the current host user)
 build:
-	podman build --build-arg UID=$(UID) --build-arg GID=$(GID) -t $(IMAGE) .
+	podman build -f .local/Dockerfile --build-arg UID=$(UID) --build-arg GID=$(GID) -t $(IMAGE) .
 
 ## run: run the sandbox rootless, serving on http://localhost:$(PORT)/editor
 run:
@@ -87,3 +93,23 @@ purge:
 ## logs: follow logs of the compose stack
 logs:
 	$(COMPOSE_ENV) podman compose logs -f
+
+# --- release: GHCR image + GoReleaser ----------------------------------------
+
+## image: build the release image (GHCR_IMAGE:VERSION) for this machine
+image:
+	$(ENGINE) build --build-arg VERSION=$(VERSION) --build-arg COMMIT_DATE=$(COMMIT_DATE) \
+		-t $(GHCR_IMAGE):$(VERSION) -t $(GHCR_IMAGE):latest .
+
+## image-push: build + push the release image (docker login ghcr.io first)
+image-push: image
+	$(ENGINE) push $(GHCR_IMAGE):$(VERSION)
+	$(ENGINE) push $(GHCR_IMAGE):latest
+
+## release-check: validate .goreleaser.yaml
+release-check:
+	go run github.com/goreleaser/goreleaser/v2@latest check
+
+## release-snapshot: build all release archives locally into dist/ (no publish)
+release-snapshot:
+	go run github.com/goreleaser/goreleaser/v2@latest release --snapshot --clean

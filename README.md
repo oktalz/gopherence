@@ -183,7 +183,21 @@ See `gopherence --help` for `--rhttp-sni`, `--rhttp-ca` and
 
 ## Container
 
-The `Dockerfile` builds a sandbox image (Go, Node/TypeScript, Bun and the
+The release image is published to GHCR (`.github/workflows/docker.yml`:
+`:edge` from dev, `:X.Y.Z` / `:X.Y` / `:latest` from `v*` tags). It carries
+the binary, Chromium for PDF/PNG export and git:
+
+```sh
+docker run --rm -p 8080:8080 -v "$PWD/my-deck:/deck" ghcr.io/oktalz/gopherence
+docker run --rm -p 8080:8080 ghcr.io/oktalz/gopherence --git https://github.com/you/deck
+make image                     # build it locally from the root Dockerfile
+```
+
+Binaries for Linux, macOS and Windows (amd64/arm64) are built by GoReleaser
+when a `v*` tag is pushed (`.github/workflows/release.yml`); `make
+release-snapshot` does a local dry run into `dist/`.
+
+`.local/Dockerfile` builds a sandbox image (Go, Node/TypeScript, Bun and the
 binary) for rootless Podman, so terminal elements have toolchains to run:
 
 ```sh
