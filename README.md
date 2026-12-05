@@ -11,13 +11,30 @@ design tool than to markdown-to-slides. Besides text, images and shapes, a
 slide can hold live code, a server-side terminal, charts, Mermaid diagrams,
 KaTeX math and more.
 
+## Install
+
+Pick one:
+
+- **Release binary**: download the archive for your OS from
+  [Releases](https://github.com/oktalz/gopherence/releases/latest)
+  (Linux, macOS and Windows; amd64 and arm64) and unpack `gopherence`.
+- **Go** (1.27+):
+
+  ```sh
+  go install github.com/oktalz/gopherence@latest
+  ```
+
+- **Container**: `docker run --rm -p 8080:8080 -v "$PWD/my-deck:/deck" ghcr.io/oktalz/gopherence`
+  (see [Container](#container)).
+- **From source**: `go build -o gopherence .` in a clone of this repository.
+
+PDF and PNG export need Chrome or Chromium on the machine (the container
+image includes it).
+
 ## Quick start
 
-Requires Go 1.27+.
-
 ```sh
-go build -o gopherence .
-./gopherence --dir ./my-deck
+gopherence --dir ./my-deck
 ```
 
 An empty or missing directory becomes a new deck. On first start the server
