@@ -48,6 +48,7 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /out/gopherence /usr/local/bin/gopherence
+COPY LICENSE THIRD_PARTY_NOTICES /usr/share/doc/gopherence/
 
 # Unprivileged user; the deck volume belongs to it. Running with a different
 # UID (e.g. `--user $(id -u)` to match a bind mount) works too — the server
@@ -67,7 +68,8 @@ VOLUME /deck
 EXPOSE 8080
 
 LABEL org.opencontainers.image.title="Gopherence" \
-      org.opencontainers.image.description="Slide editor, viewer and presenter in one Go binary"
+      org.opencontainers.image.description="Slide editor, viewer and presenter in one Go binary" \
+      org.opencontainers.image.licenses="MIT"
 
 # Arguments replace the default `--dir /deck`, e.g. `--git <url>`.
 ENTRYPOINT ["gopherence"]

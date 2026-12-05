@@ -232,3 +232,9 @@ go vet ./...
 The UI is plain HTML/CSS/JS in `ui/`, embedded into the binary. A rebuild
 picks up changes. Third-party libraries (Mermaid, KaTeX, Prism, xterm.js, …)
 are vendored under `ui/static/`, so the app works offline.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The binary embeds third-party JavaScript
+libraries and fonts under their own licenses (MIT, BSD-3-Clause, ISC and the
+SIL Open Font License); see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
