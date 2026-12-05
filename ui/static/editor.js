@@ -2672,13 +2672,15 @@ function startColResize(ev, el, ci) {
       const nnw = Math.max(20, Math.round(startNextW - dx));
       c.columns[ci + 1].width = nnw;
     }
-    renderCanvasRAF(true, renderInspector);
+    // Inspector rebuilds once on mouseup, not per frame.
+    renderCanvasRAF(true);
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
     commitDirty();
     renderCanvas();
+    renderInspector();
   }
   document.addEventListener('mousemove', move);
   document.addEventListener('mouseup', up);
@@ -2699,13 +2701,15 @@ function startRowResize(ev, el, ri) {
     const dy = (e.clientY - startY) / s;
     const nh = Math.max(20, Math.round(startH + dy));
     c.rows[ri].height = nh;
-    renderCanvasRAF(true, renderInspector);
+    // Inspector rebuilds once on mouseup, not per frame.
+    renderCanvasRAF(true);
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
     commitDirty();
     renderCanvas();
+    renderInspector();
   }
   document.addEventListener('mousemove', move);
   document.addEventListener('mouseup', up);
@@ -4789,16 +4793,16 @@ function startGhostDrag(ev, el, actionIdx, action) {
     a.to.position.x = nx;
     a.to.position.y = ny;
     markDirty();
-    renderCanvasRAF(true, () => {
-      renderInspector();
-      drawGuides(guides);
-    });
+    // The actions panel's numbers catch up on mouseup: a full inspector
+    // rebuild per frame re-wires dozens of handlers.
+    renderCanvasRAF(true, () => drawGuides(guides));
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
     drawGuides([]);
     commitDirty();
+    renderInspector();
   }
   document.addEventListener('mousemove', move);
   document.addEventListener('mouseup', up);
@@ -4863,16 +4867,16 @@ function startGhostResize(ev, el, actionIdx, action, corner) {
       a.to.position = { x: Math.round(nx), y: Math.round(ny) };
     }
     markDirty();
-    renderCanvasRAF(true, () => {
-      renderInspector();
-      drawGuides(guides);
-    });
+    // The actions panel's numbers catch up on mouseup: a full inspector
+    // rebuild per frame re-wires dozens of handlers.
+    renderCanvasRAF(true, () => drawGuides(guides));
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
     drawGuides([]);
     commitDirty();
+    renderInspector();
   }
   document.addEventListener('mousemove', move);
   document.addEventListener('mouseup', up);
@@ -4905,12 +4909,13 @@ function startGhostRotate(ev, el, actionIdx, action) {
     if (e.shiftKey) next = Math.round(next / 15) * 15;
     a.to.transform.rotate = next;
     markDirty();
-    renderCanvasRAF(true, renderInspector);
+    renderCanvasRAF(true);
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
     commitDirty();
+    renderInspector();
   }
   document.addEventListener('mousemove', move);
   document.addEventListener('mouseup', up);
@@ -5413,12 +5418,13 @@ function startRotate(ev, el) {
     let deg = orig + (a - startA) * 180 / Math.PI;
     if (e.shiftKey) deg = Math.round(deg / 15) * 15;
     el.transform.rotate = Math.round(deg);
-    renderCanvasRAF(true, renderInspector);
+    renderCanvasRAF(true, () => syncInspectorGeom(el));
   }
   function up() {
     document.removeEventListener('mousemove', move);
     document.removeEventListener('mouseup', up);
     commitDirty();
+    renderInspector();
   }
   document.addEventListener('mousemove', move);
   document.addEventListener('mouseup', up);
@@ -9224,6 +9230,7 @@ function syncInspectorGeom(el) {
   set('i-y', p.y);
   set('i-w', s.w);
   set('i-h', s.h);
+  set('i-rot', (el.transform && el.transform.rotate) || 0);
 }
 
 function wireElementInspector(el) {
