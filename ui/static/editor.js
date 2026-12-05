@@ -1684,7 +1684,7 @@ async function boot() {
     renderCanvas();
   }
   fitCanvas();
-  window.addEventListener('resize', fitCanvas);
+  window.addEventListener('resize', fitCanvasRAF);
   window.addEventListener('beforeunload', e => {
     if (state.dirty) { e.preventDefault(); e.returnValue = ''; }
   });
@@ -1825,7 +1825,7 @@ function renderRail() {
   // final laid-out width (clientWidth can be 0 on first paint / load), so its
   // scale is skipped or stale. Re-fit every frame once layout has settled.
   requestAnimationFrame(() => {
-    document.querySelectorAll('#rail-list .thumb-frame').forEach(fitThumb);
+    fitThumbs(document.querySelectorAll('#rail-list .thumb-frame'));
   });
   // Chart thumbnails take the deck theme as an out-of-band input, so a theme
   // change must invalidate frames even when the slide HTML is identical.
@@ -2025,23 +2025,48 @@ function decorateThumbFrame(frame) {
 function paintThumbFrame(frame, id) {
   if (!frame) return;
   frame.innerHTML = state.thumbHTML[id] || '';
-  fitThumb(frame);
+  scheduleThumbFit(frame);
   if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(frame);
   if (window.Prism) Prism.highlightAllUnder(frame);
   decorateThumbFrame(frame);
 }
 
 function fitThumb(frame) {
-  const inner = frame.querySelector('.slide-canvas');
-  if (!inner) return;
+  fitThumbs([frame]);
+}
+
+// fitThumbs scales each frame's .slide-canvas to the frame width. All widths
+// are read before any transform is written, so a batch costs one layout
+// instead of one per thumb (read-after-write forces a reflow each time).
+function fitThumbs(frames) {
   const cw = state.deck.canvas.width;
-  const fw = frame.clientWidth;
-  // clientWidth is 0 until the frame is laid out (first paint on load, or
-  // while the rail is mid-animation). Applying a scale from a bogus width
-  // leaves the thumbnail mis-sized; skip and let the deferred re-fit in
-  // renderRail / the rail ResizeObserver catch it once layout settles.
-  if (!fw) return;
-  inner.style.transform = `scale(${fw / cw})`;
+  const todo = [];
+  for (const frame of frames) {
+    const inner = frame.querySelector('.slide-canvas');
+    if (!inner) continue;
+    // clientWidth is 0 until the frame is laid out (first paint on load, or
+    // while the rail is mid-animation). Applying a scale from a bogus width
+    // leaves the thumbnail mis-sized; skip and let the deferred re-fit in
+    // renderRail / the rail ResizeObserver catch it once layout settles.
+    const fw = frame.clientWidth;
+    if (fw) todo.push([inner, fw]);
+  }
+  for (const [inner, fw] of todo) inner.style.transform = `scale(${fw / cw})`;
+}
+
+// scheduleThumbFit defers a frame's fit to a microtask shared by every frame
+// painted in the same task (a rail render paints many): the whole batch is
+// measured in one layout, after all the innerHTML writes, still before paint.
+const _thumbFitQueue = new Set();
+function scheduleThumbFit(frame) {
+  if (!_thumbFitQueue.size) {
+    queueMicrotask(() => {
+      const frames = [..._thumbFitQueue].filter(f => f.isConnected);
+      _thumbFitQueue.clear();
+      fitThumbs(frames);
+    });
+  }
+  _thumbFitQueue.add(frame);
 }
 
 function scrollRailToActive() {
@@ -8163,9 +8188,9 @@ function wirePanelResize() {
         app.style.setProperty(cssVar, w + 'px');
         // The grid's 1fr canvas column resizes automatically, but the slide
         // preview inside is scaled via transform: scale() set by fitCanvas.
-        // Recompute it live so the slide stays centered and uses every pixel
-        // the user just freed up (or gives back the space they took).
-        if (typeof fitCanvas === 'function') fitCanvas();
+        // Recompute it live (once per frame) so the slide stays centered and
+        // uses every pixel the user just freed up (or gives back the space).
+        fitCanvasRAF();
       };
       const onUp = () => {
         document.removeEventListener('mousemove', onMove);
@@ -8199,8 +8224,8 @@ function wirePanelResize() {
     const rail = document.querySelector('.rail');
     if (rail) {
       const ro = new ResizeObserver(() => {
-        if (typeof fitThumb !== 'function') return;
-        document.querySelectorAll('#rail-list .thumb-frame').forEach(fitThumb);
+        if (typeof fitThumbs !== 'function') return;
+        fitThumbs(document.querySelectorAll('#rail-list .thumb-frame'));
       });
       ro.observe(rail);
     }
@@ -11667,7 +11692,7 @@ function initNotesPane() {
         h = Math.max(MIN_H, Math.min(MAX_H, h));
         height = h;
         area.style.setProperty('--notes-h', h + 'px');
-        if (typeof fitCanvas === 'function') fitCanvas();
+        fitCanvasRAF();
       };
       const onUp = () => {
         document.removeEventListener('mousemove', onMove);
@@ -11713,6 +11738,15 @@ function fitCanvas() {
   scaler.style.position = 'absolute';
   scaler.style.left = ((box.clientWidth - cw * s) / 2) + 'px';
   scaler.style.top  = ((box.clientHeight - ch * s) / 2) + 'px';
+}
+
+// fitCanvasRAF coalesces fitCanvas onto the next frame for continuous inputs
+// (window resize, splitter and notes-pane drags): fitCanvas reads the stage
+// size, which forces a layout right after the drag's own style write.
+let _fitRAF = 0;
+function fitCanvasRAF() {
+  if (_fitRAF) return;
+  _fitRAF = requestAnimationFrame(() => { _fitRAF = 0; fitCanvas(); });
 }
 
 // ---------- Keys ----------
