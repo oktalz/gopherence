@@ -2039,6 +2039,7 @@ function fitThumb(frame) {
 // are read before any transform is written, so a batch costs one layout
 // instead of one per thumb (read-after-write forces a reflow each time).
 function fitThumbs(frames) {
+  if (!state.deck) return; // the rail's ResizeObserver fires before boot
   const cw = state.deck.canvas.width;
   const todo = [];
   for (const frame of frames) {
