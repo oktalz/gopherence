@@ -431,8 +431,9 @@ function parseHashIndex() {
 
 function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
 
-// fetchVisibleSlideIDs filters out hidden slides for the viewer/print path.
-// Hidden slides remain in deck.slides for the editor; viewer skips them.
+// fetchVisibleSlideIDs filters out slides hidden from viewing (`hidden` or
+// `hideInView`; print-only slides). Slides with `hideInPrint` stay — they
+// are view-only. All of them remain in deck.slides for the editor.
 // Also records, on `d`, whether any visible slide has autoplay media — the
 // banner code reads `d.__hasAutoplay` to decide whether to prompt.
 async function fetchVisibleSlideIDs(d) {
@@ -444,7 +445,7 @@ async function fetchVisibleSlideIDs(d) {
     const autoplay = new Set();
     for (const s of list) {
       if (!s) continue;
-      if (s.hidden) hidden.add(s.id);
+      if (s.hidden || s.hideInView) hidden.add(s.id);
       if (s.hasAutoplay) autoplay.add(s.id);
     }
     const visible = ids.filter(id => !hidden.has(id));

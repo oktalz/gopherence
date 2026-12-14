@@ -432,6 +432,7 @@ html, body {
   transform-origin: top left;
   pointer-events: none;
 }
+.thumb-hidden-badge.partial { background: rgba(190, 130, 30, 0.9); }
 
 .thumb.dragging { opacity: 0.4; }
 .thumb.drop-above { border-top: 2px solid var(--accent); }
@@ -439,6 +440,7 @@ html, body {
 
 .thumb.hidden-slide .thumb-frame { opacity: 0.45; filter: grayscale(0.6); }
 .thumb.hidden-slide .thumb-num { background: rgba(0,0,0,0.4); }
+.thumb.partial-slide .thumb-frame { opacity: 0.75; }
 .thumb-hidden-badge {
   position: absolute;
   bottom: 2px;

@@ -3,7 +3,7 @@ const state = {
   deck: null,
   slideIDs: [],
   slideTitles: {},
-  slideHidden: {},      // id -> true when slide is hidden from viewer/print
+  slideVis: {},         // id -> 'hidden' | 'printOnly' | 'viewOnly'; absent = shown everywhere
   slideTemplates: {},   // id -> true when slide is marked "template for new"
   thumbHTML: {},        // id -> server-rendered html (for thumbs)
   currentID: null,
@@ -43,19 +43,18 @@ const state = {
 window.editorCurrentVisibleIndex = function () {
   const id = state.currentID;
   if (!id || !Array.isArray(state.slideIDs)) return 0;
-  const hidden = state.slideHidden || {};
   let n = 0;            // visible slides counted so far
   let lastVisible = 0;  // most recent visible index we passed
   let seenCurrent = false;
   for (const sid of state.slideIDs) {
     if (sid === id) {
-      if (!hidden[sid]) { n++; return n; }
+      if (!slideHiddenInView(sid)) { n++; return n; }
       // Current slide is hidden — prefer the previous visible slide.
       if (lastVisible > 0) return lastVisible;
       seenCurrent = true; // fall through to pick the next visible one
       continue;
     }
-    if (hidden[sid]) continue;
+    if (slideHiddenInView(sid)) continue;
     n++;
     lastVisible = n;
     if (seenCurrent) return n; // first visible slide after a hidden current
@@ -982,7 +981,7 @@ async function exportSlideJSONClipboard(id) {
 function visibleIndexOf(id) {
   let n = 0;
   for (const sid of state.slideIDs) {
-    if (state.slideHidden[sid]) continue;
+    if (slideHiddenInPrint(sid)) continue;
     n++;
     if (sid === id) return n;
   }
@@ -1057,7 +1056,7 @@ async function importSlideJSONClipboard(afterId) {
 function currentVisibleIndex() {
   let n = 0;
   for (const id of state.slideIDs) {
-    if (state.slideHidden[id]) continue;
+    if (slideHiddenInPrint(id)) continue;
     n++;
     if (id === state.currentID) return n;
   }
@@ -1800,11 +1799,12 @@ async function refreshThumbs(ids) {
   }
   const list = await fetch('/api/slides').then(r => r.json());
   state.slideTitles = {};
-  state.slideHidden = {};
+  state.slideVis = {};
   state.slideTemplates = {};
   for (const s of list) {
     state.slideTitles[s.id] = s.title || '';
-    if (s.hidden) state.slideHidden[s.id] = true;
+    const vis = slideVisOf(s);
+    if (vis) state.slideVis[s.id] = vis;
     if (s.template) state.slideTemplates[s.id] = true;
   }
   renderRail();
@@ -1862,15 +1862,17 @@ function renderRail() {
 // highlight are patched in place; the frame is repainted only when the
 // thumbnail HTML or theme changed.
 function updateThumb(t, id, i, themeKey) {
-  const hidden = !!state.slideHidden[id];
+  const vis = state.slideVis[id] || '';
+  const hidden = vis === 'hidden';
+  const badge = SLIDE_VIS_BADGE[vis];
   const isTpl = !!(state.slideTemplates && state.slideTemplates[id]);
   const title = (state.slideTitles && state.slideTitles[id]) || '';
-  t.className = 'thumb' + (id === state.currentID ? ' active' : '') + (hidden ? ' hidden-slide' : '');
-  const sig = hidden + '|' + isTpl + '|' + title;
+  t.className = 'thumb' + (id === state.currentID ? ' active' : '') + (hidden ? ' hidden-slide' : '') + (vis && !hidden ? ' partial-slide' : '');
+  const sig = vis + '|' + isTpl + '|' + title;
   if (t._railSig !== sig) {
     t._railSig = sig;
-    const hideTitle = hidden ? 'Show in viewer' : 'Hide from viewer';
-    const hideIcon = hidden ? '👁' : '⦸';
+    const hideTitle = vis ? 'Show everywhere (viewer and print)' : 'Hide from viewer and print';
+    const hideIcon = vis ? '👁' : '⦸';
     t.innerHTML = `
       <div class="thumb-num">${i + 1}</div>
       <div class="thumb-actions">
@@ -1879,7 +1881,7 @@ function updateThumb(t, id, i, themeKey) {
         <button title="Duplicate" data-act="dup">⧉</button>
         <button title="Delete" data-act="del">×</button>
       </div>
-      ${hidden ? '<div class="thumb-hidden-badge" title="Hidden from viewer/print">hidden</div>' : ''}
+      ${badge ? `<div class="thumb-hidden-badge${hidden ? '' : ' partial'}" title="${badge.title}">${badge.label}</div>` : ''}
       ${isTpl ? '<div class="thumb-template-badge" title="Template for new slides">template</div>' : ''}
       <div class="thumb-frame"></div>
       <div class="thumb-label" title="${escAttr(title)}">${title ? escHTML(title) : ''}</div>
@@ -1911,7 +1913,7 @@ function ensureRailDelegates(rail) {
       e.stopPropagation();
       switch (btn.dataset.act) {
         case 'add':  addSlideAfter(id, btn); break;
-        case 'hide': toggleSlideHidden(id); break;
+        case 'hide': setSlideVisibility(id, state.slideVis[id] ? '' : 'hidden'); break;
         case 'dup':  duplicate(id); break;
         case 'del':  deleteSlide(id); break;
       }
@@ -1971,18 +1973,45 @@ function ensureRailDelegates(rail) {
   });
 }
 
-async function toggleSlideHidden(id) {
+// Slide visibility. Three flags on the slide (hidden, hideInView,
+// hideInPrint) collapse into one mode for the editor:
+//   ''          shown in the viewer/presenter and in print/PDF/PNG
+//   'hidden'    shown nowhere (editor only)
+//   'viewOnly'  viewer/presenter only — left out of print (hideInPrint)
+//   'printOnly' print/PDF/PNG only — left out of the viewer (hideInView)
+const SLIDE_VIS_BADGE = {
+  hidden:    { label: 'hidden',     title: 'Hidden from viewer and print' },
+  viewOnly:  { label: 'view only',  title: 'Shown in the viewer, left out of print/PDF/PNG' },
+  printOnly: { label: 'print only', title: 'Printed/exported, left out of the viewer' },
+};
+
+function slideVisOf(s) {
+  if (!s) return '';
+  if (s.hidden || (s.hideInView && s.hideInPrint)) return 'hidden';
+  if (s.hideInPrint) return 'viewOnly';
+  if (s.hideInView) return 'printOnly';
+  return '';
+}
+function slideHiddenInView(id) { const v = state.slideVis[id]; return v === 'hidden' || v === 'printOnly'; }
+function slideHiddenInPrint(id) { const v = state.slideVis[id]; return v === 'hidden' || v === 'viewOnly'; }
+
+async function setSlideVisibility(id, mode) {
   let sl;
   if (state.currentID === id && state.currentSlide) {
     sl = state.currentSlide;
   } else {
     try { sl = await api.slide(id); }
-    catch (e) { console.warn('toggleSlideHidden read', id, e); return; }
+    catch (e) { console.warn('setSlideVisibility read', id, e); return; }
   }
-  sl.hidden = !sl.hidden;
+  if (slideVisOf(sl) === mode) return;
+  // Each mode sets exactly one flag (old decks may carry combinations).
+  delete sl.hidden; delete sl.hideInView; delete sl.hideInPrint;
+  if (mode === 'hidden') sl.hidden = true;
+  else if (mode === 'viewOnly') sl.hideInPrint = true;
+  else if (mode === 'printOnly') sl.hideInView = true;
   try { await api.putSlide(sl); }
-  catch (e) { console.warn('toggleSlideHidden write', id, e); return; }
-  if (sl.hidden) state.slideHidden[id] = true; else delete state.slideHidden[id];
+  catch (e) { console.warn('setSlideVisibility write', id, e); return; }
+  if (mode) state.slideVis[id] = mode; else delete state.slideVis[id];
   if (state.currentID === id) state.currentSlide = sl;
   renderRail();
 }
@@ -10543,7 +10572,8 @@ function emptyCanvasContextItems() {
 
 function slideThumbContextItems(id) {
   const isTpl = !!(state.slideTemplates && state.slideTemplates[id]);
-  const isHidden = !!state.slideHidden[id];
+  const vis = state.slideVis[id] || '';
+  const visItem = (mode, label) => ({ label: (vis === mode ? '✓ ' : '\u2003') + label, action: () => setSlideVisibility(id, mode) });
   return [
     { label: 'Add slide after', action: () => addSlideAfter(id, null) },
     { label: 'Duplicate slide', action: () => duplicate(id) },
@@ -10562,7 +10592,12 @@ function slideThumbContextItems(id) {
     ] },
     { sep: true },
     { label: isTpl ? 'Unmark template' : 'Mark as template', action: () => toggleSlideTemplate(id) },
-    { label: isHidden ? 'Show in viewer' : 'Hide from viewer', action: () => toggleSlideHidden(id) },
+    { label: 'Visibility', submenu: [
+      visItem('', 'Viewer and print'),
+      visItem('viewOnly', 'Viewer only (not printed)'),
+      visItem('printOnly', 'Print only (not in viewer)'),
+      visItem('hidden', 'Hidden (editor only)'),
+    ] },
     { sep: true },
     { label: 'Delete slide', danger: true, action: () => deleteSlide(id) },
   ];

@@ -35,6 +35,8 @@ func (d *deps) exportHTML(w http.ResponseWriter, r *http.Request) {
 		ID          string `json:"id"`
 		Title       string `json:"title,omitempty"`
 		Hidden      bool   `json:"hidden,omitempty"`
+		HideInPrint bool   `json:"hideInPrint,omitempty"`
+		HideInView  bool   `json:"hideInView,omitempty"`
 		HasAutoplay bool   `json:"hasAutoplay,omitempty"`
 	}
 	summaries := make([]summary, 0, len(deck.Slides))
@@ -55,7 +57,7 @@ func (d *deps) exportHTML(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		summaries = append(summaries, summary{
-			ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden, HasAutoplay: slideHasAutoplay(sl),
+			ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden, HideInPrint: sl.HideInPrint, HideInView: sl.HideInView, HasAutoplay: slideHasAutoplay(sl),
 		})
 		data, err := json.Marshal(sl)
 		if err != nil {

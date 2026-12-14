@@ -116,6 +116,8 @@ func mergeSlideValues(incoming, current, base model.Slide, haveBase bool) (model
 	out.Title = mergeStringField("title", incoming.Title, current.Title, base.Title, haveBase, &report.Fields)
 	out.Notes = mergeStringField("notes", incoming.Notes, current.Notes, base.Notes, haveBase, &report.Fields)
 	out.Hidden = mergeBoolField("hidden", incoming.Hidden, current.Hidden, base.Hidden, haveBase, &report.Fields)
+	out.HideInPrint = mergeBoolField("hideInPrint", incoming.HideInPrint, current.HideInPrint, base.HideInPrint, haveBase, &report.Fields)
+	out.HideInView = mergeBoolField("hideInView", incoming.HideInView, current.HideInView, base.HideInView, haveBase, &report.Fields)
 	out.Background = mergeBackgroundField(incoming.Background, current.Background, base.Background, haveBase, &report.Fields)
 	out.Transition = mergeTransitionField(incoming.Transition, current.Transition, base.Transition, haveBase, &report.Fields)
 

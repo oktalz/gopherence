@@ -1316,7 +1316,7 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 			log.Printf("print: skip slide %s: %v", id, err)
 			continue
 		}
-		if sl.Hidden {
+		if sl.HiddenInPrint() {
 			continue
 		}
 		visibleIDs = append(visibleIDs, id)
@@ -1584,6 +1584,9 @@ func (d *deps) listSlides(w http.ResponseWriter, r *http.Request) {
 		ID     string `json:"id"`
 		Title  string `json:"title,omitempty"`
 		Hidden bool   `json:"hidden,omitempty"`
+		// HideInPrint / HideInView: partial visibility (see model.Slide).
+		HideInPrint bool `json:"hideInPrint,omitempty"`
+		HideInView  bool `json:"hideInView,omitempty"`
 		// Template: slide is offered as a starting point in the add-slide picker.
 		Template bool `json:"template,omitempty"`
 		// HasAutoplay is true when the slide contains at least one audio or
@@ -1606,7 +1609,7 @@ func (d *deps) listSlides(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		fmt.Fprintf(h, "|%s:%d", sl.ID, sl.Version)
-		out = append(out, summary{ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden, Template: sl.Template, HasAutoplay: slideHasAutoplay(sl)})
+		out = append(out, summary{ID: sl.ID, Title: sl.Title, Hidden: sl.Hidden, HideInPrint: sl.HideInPrint, HideInView: sl.HideInView, Template: sl.Template, HasAutoplay: slideHasAutoplay(sl)})
 	}
 	if writeETagIfMatch(w, r, fmt.Sprintf("l-%016x", h.Sum64())) {
 		return

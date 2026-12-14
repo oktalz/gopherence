@@ -135,6 +135,65 @@ func TestServePrint_RangeAndHidden(t *testing.T) {
 	}
 }
 
+// TestSlideVisibilityModes checks the partial-visibility flags: a hideInPrint
+// (view-only) slide is left out of /print but listed as such for the viewer,
+// and a hideInView (print-only) slide is printed and listed for the viewer to
+// skip.
+func TestSlideVisibilityModes(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	slides := []model.Slide{
+		{ID: "sa"},
+		{ID: "sv", HideInPrint: true},
+		{ID: "sp", HideInView: true},
+		{ID: "sh", Hidden: true},
+	}
+	for _, sl := range slides {
+		sl.Elements = []model.Element{{
+			ID: "e-" + sl.ID, Type: "text",
+			Content: []byte(`{"markdown":"MARKER_` + sl.ID + `"}`),
+		}}
+		if _, err := st.WriteSlide(sl); err != nil {
+			t.Fatalf("WriteSlide %s: %v", sl.ID, err)
+		}
+	}
+	deck, err := st.ReadDeck()
+	if err != nil {
+		t.Fatalf("ReadDeck: %v", err)
+	}
+	deck.Slides = []string{"sa", "sv", "sp", "sh"}
+	if _, err := st.WriteDeck(deck); err != nil {
+		t.Fatalf("WriteDeck: %v", err)
+	}
+	d := &deps{st: st}
+
+	rec := httptest.NewRecorder()
+	d.servePrint(rec, httptest.NewRequest(http.MethodGet, "/print", nil))
+	body := rec.Body.String()
+	for _, m := range []string{"MARKER_sa", "MARKER_sp"} {
+		if !strings.Contains(body, m) {
+			t.Errorf("/print should render %s", m)
+		}
+	}
+	for _, m := range []string{"MARKER_sv", "MARKER_sh"} {
+		if strings.Contains(body, m) {
+			t.Errorf("/print must not render %s", m)
+		}
+	}
+
+	rec2 := httptest.NewRecorder()
+	d.listSlides(rec2, httptest.NewRequest(http.MethodGet, "/api/slides", nil))
+	list := rec2.Body.String()
+	for _, want := range []string{`"id":"sv","hideInPrint":true`, `"id":"sp","hideInView":true`, `"id":"sh","hidden":true`} {
+		if !strings.Contains(list, want) {
+			t.Errorf("/api/slides missing %s; got %s", want, list)
+		}
+	}
+}
+
 func head(s string) string {
 	if len(s) > 1200 {
 		return s[:1200]

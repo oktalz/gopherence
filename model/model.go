@@ -315,6 +315,14 @@ type Slide struct {
 	// output but remains visible in the editor. Useful for drafts and
 	// speaker-only material.
 	Hidden bool `json:"hidden,omitempty"`
+	// HideInPrint: the slide shows in the viewer/presenter but is left out of
+	// print and every print-derived export (PDF, PNG). For live-only
+	// material: demos, "questions?" slides, interactive bits.
+	HideInPrint bool `json:"hideInPrint,omitempty"`
+	// HideInView: the slide is left out of the viewer/presenter (and the
+	// offline HTML bundle) but is printed. For handout-only material:
+	// references, appendices, dense detail you don't present.
+	HideInView bool `json:"hideInView,omitempty"`
 
 	// Template: when true, this slide is offered as a starting point in the
 	// editor's "add slide" picker (the new slide is a copy of it). Editor-only
@@ -508,6 +516,13 @@ type AudioContent struct {
 	// but still honored when loading older decks.
 	Hidden bool `json:"hidden,omitempty"`
 }
+
+// HiddenInView reports whether the slide is skipped by the viewer/presenter.
+func (s *Slide) HiddenInView() bool { return s.Hidden || s.HideInView }
+
+// HiddenInPrint reports whether the slide is skipped by print and the
+// print-derived exports (PDF, PNG).
+func (s *Slide) HiddenInPrint() bool { return s.Hidden || s.HideInPrint }
 
 // TTSContent speaks Text via the browser's Web Speech API (SpeechSynthesis).
 // Shape mirrors AudioContent: same Display modes, Autoplay/AutoplayDelay/Loop

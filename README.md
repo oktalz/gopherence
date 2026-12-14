@@ -127,7 +127,7 @@ The server writes a `.gitignore` that excludes the credential files.
 `url` · `embed` · `iframe`
 
 Slides also support transitions, an animation timeline (on load, on click,
-after/with previous), hidden and template slides, speaker notes and deck-wide
+after/with previous), hidden, view-only and print-only slides, template slides, speaker notes and deck-wide
 themes.
 
 ## Presenting
