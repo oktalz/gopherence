@@ -750,6 +750,7 @@ var adminHTML = []byte(`<!doctype html>
   const FIXED_COLS = [
     { key: 'username', label: 'User' },
     { key: 'role',     label: 'Role' },
+    { key: 'page',     label: 'Page' },
     { key: 'device',   label: 'Device' },
     { key: 'os',       label: 'OS' },
     { key: 'browser',  label: 'Browser' },
@@ -826,6 +827,7 @@ var adminHTML = []byte(`<!doctype html>
     switch (key) {
       case 'username': return (c.displayName || c.username || '').toLowerCase();
       case 'role':     return (c.role || '').toLowerCase();
+      case 'page':     return (c.page || '').toLowerCase();
       case 'device':   return (ua.device || '').toLowerCase();
       case 'os':       return (ua.os || '').toLowerCase();
       case 'browser':  return (ua.browser || '').toLowerCase();
@@ -886,6 +888,7 @@ var adminHTML = []byte(`<!doctype html>
       const roleTd = make(null, '<span class="badge">' + (c.role || '?') + '</span>');
       roleTd.classList.add('role-cell');
       tr.appendChild(roleTd);
+      tr.appendChild(make(c.page || '—'));
       tr.appendChild(make(ua.device || '?'));
       tr.appendChild(make(ua.os || '?'));
       tr.appendChild(make(ua.browser || '?'));
@@ -952,7 +955,7 @@ var adminHTML = []byte(`<!doctype html>
     return s;
   }
   function buildCSV(snap) {
-    const fixedCols = ['username','name','role','device','os','browser','slideId','lastSeen','lastSeenISO','userAgent','sessionId'];
+    const fixedCols = ['username','name','role','page','device','os','browser','slideId','lastSeen','lastSeenISO','userAgent','sessionId'];
     const extraCols = currentFields.map(f => f.name);
     const lines = [fixedCols.concat(extraCols).join(',')];
     (snap && snap.connections || []).forEach(c => {
@@ -962,6 +965,7 @@ var adminHTML = []byte(`<!doctype html>
         csvCell(c.username),
         csvCell(c.displayName),
         csvCell(c.role),
+        csvCell(c.page),
         csvCell(ua.device),
         csvCell(ua.os),
         csvCell(ua.browser),

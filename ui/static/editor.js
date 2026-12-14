@@ -1302,6 +1302,14 @@ async function ensurePresence() {
     try { ev = JSON.parse(e.data); } catch { return; }
     if (!ev || !ev.state || !ev.state.sessionId) return;
     if (ev.state.sessionId === presence.me.sessionId) return; // ignore our own echo
+    // Viewer-page sessions (audience tabs, including editor-role users just
+    // watching) aren't editing, so they get no avatar here; /admin still
+    // lists them. Skip the repaint when nothing was removed — a big
+    // audience heartbeats every 60s each.
+    if (ev.state.page === 'viewer') {
+      if (presence.users.delete(ev.state.sessionId)) renderPresence();
+      return;
+    }
     if (ev.kind === 'leave') {
       presence.users.delete(ev.state.sessionId);
     } else {
@@ -1351,6 +1359,7 @@ function sendPresenceHeartbeat() {
     color: presence.me.color,
     slideId: state.currentID || '',
     selection: state.selectedIDs ? Array.from(state.selectedIDs) : [],
+    page: 'editor',
   };
   af('/api/presence/heartbeat', {
     method: 'POST',

@@ -48,6 +48,11 @@ type PresenceState struct {
 	// the session token's role so a heartbeat can't claim a role it doesn't
 	// hold. Drives the admin connections list.
 	Role string `json:"role,omitempty"`
+	// Page is which UI the heartbeat came from: "editor" | "viewer" (empty
+	// for older clients and scripts). Client-declared, unlike Role, so it's
+	// informational only and whitelisted — an editor-role session watching
+	// the public viewer shows as role "editor", page "viewer".
+	Page string `json:"page,omitempty"`
 	// UA is the best-effort parsed User-Agent (device / OS / browser). Set
 	// server-side from the request header so clients can't spoof it.
 	UA UAInfo `json:"ua,omitempty"`
@@ -133,6 +138,7 @@ func (d *deps) presenceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		Color     string   `json:"color"`
 		SlideID   string   `json:"slideId"`
 		Selection []string `json:"selection"`
+		Page      string   `json:"page"`
 	}
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
@@ -152,6 +158,7 @@ func (d *deps) presenceHeartbeat(w http.ResponseWriter, r *http.Request) {
 		Selection:   req.Selection,
 		LastSeen:    time.Now().UnixMilli(),
 		Role:        role,
+		Page:        presencePage(req.Page),
 		UA:          ParseUA(r.Header.Get("User-Agent")),
 		Fields:      d.fieldsFromRequest(r),
 	}
@@ -160,6 +167,16 @@ func (d *deps) presenceHeartbeat(w http.ResponseWriter, r *http.Request) {
 	d.presMu.Unlock()
 	d.broadcastPresence(PresenceEvent{Kind: "update", State: st})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// presencePage normalises the client-declared page type to a known value;
+// anything else is dropped rather than echoed to every subscriber.
+func presencePage(p string) string {
+	switch p {
+	case "editor", "viewer":
+		return p
+	}
+	return ""
 }
 
 // presenceLeave removes a session immediately (rather than waiting for the
