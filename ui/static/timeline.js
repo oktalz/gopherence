@@ -120,6 +120,7 @@
 
   function actionLabel(a) {
     if (a.type === 'wait') return 'Pause';
+    if (a.type === 'move-start') return 'Move to start';
     if (a.to) {
       const parts = [];
       if (a.to.position) parts.push('Move');
@@ -387,7 +388,7 @@
     const groupsOf = [
       ['Appear', ['fade-in', 'fly-in', 'zoom-in', 'wipe']],
       ['Disappear', ['fade-out']],
-      ['Change', ['move', 'resize', 'rotate', 'opacity', 'color', 'bg']],
+      ['Change', ['move', 'move-start', 'resize', 'rotate', 'opacity', 'color', 'bg']],
       ['Other', ['spin', 'wait']],
     ];
     const addItems = groupsOf.map(([title, keys]) => {
@@ -438,7 +439,7 @@
             ${['ease', 'linear', 'ease-in', 'ease-out', 'ease-in-out'].map(e => `<option ${(a.easing || 'ease') === e ? 'selected' : ''}>${e}</option>`).join('')}
           </select>` : ''}
           ${effectFieldsHTML(a)}
-          ${a.to && (a.to.position || a.to.size || a.to.transform) && a.trigger !== 'init' ? '<span class="tl-tip">or drag it on the slide</span>' : ''}
+          ${a.to && a.type !== 'move-start' && (a.to.position || a.to.size || a.to.transform) && a.trigger !== 'init' ? '<span class="tl-tip">or drag it on the slide</span>' : ''}
           <button type="button" class="tl-btn danger" id="tl-del" title="Delete this action (Del)">Delete</button>
           ${it && it.kind === 'orphan' ? '<span class="tl-warn">never plays — set Load or Click</span>' : ''}
         </span>`;
@@ -461,7 +462,7 @@
       out.push(`<label class="tl-check"><input type="checkbox" id="tl-loop" ${a.loop ? 'checked' : ''}> Loop</label>`);
     }
     const to = a.to || {};
-    if (to.position) {
+    if (to.position && a.type !== 'move-start') {
       out.push(numIn('tl-px', 'X', to.position.x, 'End position X (px)'));
       out.push(numIn('tl-py', 'Y', to.position.y, 'End position Y (px)'));
     }
@@ -787,9 +788,9 @@
     const ph = TL.playhead;
     let a = null;
     const s0 = TL.sel;
-    if (s0 && s0.target === el.id && s0.trigger !== 'init' && s0.type !== 'wait' && (s0.to || !s0.type) && acts.includes(s0)) a = s0;
+    if (s0 && s0.target === el.id && s0.trigger !== 'init' && s0.type !== 'wait' && s0.type !== 'move-start' && (s0.to || !s0.type) && acts.includes(s0)) a = s0;
     if (!a && ph.g < S.groups.length) {
-      const hits = S.groups[ph.g].items.filter(it => it.a.target === el.id && it.a.to && it.start <= ph.t + 1 && it.end >= ph.t - 1);
+      const hits = S.groups[ph.g].items.filter(it => it.a.target === el.id && it.a.to && it.a.type !== 'move-start' && it.start <= ph.t + 1 && it.end >= ph.t - 1);
       const h = hits.filter(it => hasKey(it.a, key)).pop() || hits.pop();
       if (h) a = h.a;
     }
@@ -1271,7 +1272,7 @@
     const groupsOf = isWait ? [['', ['wait']]] : [
       ['Appear', ['fade-in', 'fly-in', 'zoom-in', 'wipe']],
       ['Disappear', ['fade-out']],
-      ['Change', ['move', 'resize', 'rotate', 'opacity', 'color', 'bg']],
+      ['Change', ['move', 'move-start', 'resize', 'rotate', 'opacity', 'color', 'bg']],
       ['Other', ['spin', 'wait']],
     ];
     const items = groupsOf.map(([title, keys]) =>

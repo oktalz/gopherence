@@ -17,6 +17,13 @@
 // them into the elements' base state before emitting HTML, so the runtime
 // only ever sees auto / click / after-previous / with-previous entries.
 //
+// `data-actions-loop` on the same canvas turns on loop mode: the auto
+// timeline (every auto chain) restarts from the base state each time it
+// finishes. The first click step is a synthetic "stop loop" step, so an
+// advance (local or a presenter's remote goto) stops the loop: the pass in
+// flight plays to its end and stays there. Leaving the slide (destroy, or the
+// canvas leaving the DOM) stops it too.
+//
 // after-previous / with-previous look back to the immediately preceding
 // action in slide.Actions order — NOT to the previous action for the same
 // target. This is the slide-level semantics.
@@ -166,6 +173,16 @@
     const stepQueue = [];        // cluster[] in click-step order; cluster = { actionIdx }[]
     const state = { stepIndex: 0 };
 
+    // Loop mode (see header). gen is bumped by resetToBase so animations still
+    // in flight from before a reset neither write their end state nor chain
+    // into their next action. loopToken is bumped to stop the loop.
+    let loopMode = false;
+    let canvasEl = null;
+    let gen = 0;
+    let loopToken = 0;
+    let loopRunning = false;
+    const baseSnap = new Map(); // node -> { style, fillVar } as rendered
+
     function find(targetID) {
       if (!targetID) return null;
       return scaler.querySelector(`[data-el-id="${CSS.escape(targetID)}"]`);
@@ -218,7 +235,11 @@
       actions = readSlideActions();
       stepQueue.length = 0;
       state.stepIndex = 0;
+      canvasEl = scaler.matches('[data-slide-actions]') ? scaler : scaler.querySelector('[data-slide-actions]');
+      loopMode = !!(canvasEl && canvasEl.dataset.actionsLoop) && autoChains().length > 0;
+      snapshotBase();
       seedTargets();
+      if (loopMode) stepQueue.push([{ stopLoop: true }]);
 
       // Cluster the click triggers. A click cluster starts at every action
       // with trigger=="click"; subsequent actions with after-previous /
@@ -296,9 +317,10 @@
       const dur   = action.duration ?? 500;
       const delay = action.delay    || 0;
       const ease  = action.easing   || 'ease';
+      const g = gen;
       if (dur === 0) {
         if (delay > 0) {
-          return new Promise(resolve => setTimeout(() => { writeProps(node, toProps, changedKeys); resolve(); }, delay));
+          return new Promise(resolve => setTimeout(() => { if (g === gen) writeProps(node, toProps, changedKeys); resolve(); }, delay));
         }
         writeProps(node, toProps, changedKeys);
         return Promise.resolve();
@@ -315,7 +337,7 @@
         const finish = () => {
           if (done) return;
           done = true;
-          writeProps(node, toProps, changedKeys);
+          if (g === gen) writeProps(node, toProps, changedKeys);
           try { anim.cancel(); } catch {}
           resolve();
         };
@@ -359,25 +381,27 @@
       // Within a cluster: with-previous siblings run in parallel with the
       // immediately preceding cluster member; after-previous runs once the
       // current parallel batch completes.
+      const g = gen;
       let parallel = [];
       for (const item of cluster) {
+        if (item.stopLoop) { stopLoop(); continue; }
         const a = actions[item.actionIdx];
         if (!a) continue;
+        if (g !== gen) return; // reset to base mid-cluster (loop restart)
         if (a.trigger === 'with-previous' && parallel.length) {
           parallel.push(playAction(a, opts));
         } else {
           if (parallel.length) await Promise.all(parallel);
+          if (g !== gen) return;
           parallel = [playAction(a, opts)];
         }
       }
       if (parallel.length) await Promise.all(parallel);
     }
 
-    function playAutoActions() {
-      // Build auto chains in slide-order: each auto trigger seeds a chain;
-      // subsequent after-previous/with-previous join it. Multiple auto chains
-      // play in parallel (this matches today's element-keyed behavior, which
-      // started one chain per element simultaneously).
+    // Auto chains in slide order: each auto trigger seeds a chain; subsequent
+    // after-previous/with-previous join it. Chains play in parallel.
+    function autoChains() {
       const chains = [];
       let i = 0;
       while (i < actions.length) {
@@ -400,7 +424,89 @@
           i++;
         }
       }
-      for (const chain of chains) playCluster(chain);
+      return chains;
+    }
+
+    function playAutoActions() {
+      if (loopMode) {
+        // Past the stop-loop step the autos were already applied (instantly)
+        // by applyStepsInstant; only the resting slide loops.
+        if (state.stepIndex === 0 && !loopRunning) startLoop();
+        return;
+      }
+      for (const chain of autoChains()) playCluster(chain);
+    }
+
+    // Remember every action target's inline style as rendered, so a loop pass
+    // can restart from the true base state (the DOM is mutated as it plays).
+    function snapshotBase() {
+      baseSnap.clear();
+      for (const a of actions) {
+        const node = a && find(a.target);
+        if (node && !baseSnap.has(node)) {
+          baseSnap.set(node, { style: node.getAttribute('style'), fillVar: node.classList.contains('shape-fill-var') });
+        }
+      }
+    }
+
+    function resetToBase() {
+      gen++;
+      for (const [node, snap] of baseSnap) {
+        for (const an of node.getAnimations()) { try { an.cancel(); } catch {} }
+        node.classList.remove(...[...node.classList].filter(c => c.startsWith('anim-')));
+        node.classList.toggle('shape-fill-var', snap.fillVar);
+        if (snap.style === null) node.removeAttribute('style');
+        else node.setAttribute('style', snap.style);
+      }
+      seedTargets();
+    }
+
+    function alive() { return !!(canvasEl && canvasEl.isConnected); }
+
+    function startLoop() {
+      const tok = ++loopToken;
+      loopRunning = true;
+      const chains = autoChains();
+      (async () => {
+        while (tok === loopToken && alive()) {
+          const t0 = performance.now();
+          await Promise.all(chains.map(c => playCluster(c)));
+          // Floor on a pass so an all-instant timeline can't spin the CPU.
+          const left = 300 - (performance.now() - t0);
+          if (left > 0) await new Promise(r => setTimeout(r, left));
+          if (tok !== loopToken || !alive()) break;
+          resetToBase();
+          // Let the base state paint before the next pass starts.
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        }
+        if (tok === loopToken) loopRunning = false;
+      })();
+    }
+
+    // Stop looping. The pass in flight runs to its end and stays there.
+    function stopLoop() {
+      loopToken++;
+      loopRunning = false;
+    }
+
+    // Apply one action's end state without animating.
+    function applyInstant(a) {
+      // wait has no visible effect when applied instantly.
+      if (!a || a.type === 'wait') return;
+      const node = find(a.target);
+      if (!node) return;
+      const st = tgtState.get(a.target) || { props: readBaseProps(node) };
+      tgtState.set(a.target, st);
+      if (a.to) {
+        const toProps = applyTo(st.props, a.to);
+        adjustRotateForDirection(st.props, toProps, a);
+        writeProps(node, toProps);
+        st.props = toProps;
+        return;
+      }
+      // Canned entrance/exit — collapse to "shown" / "hidden" final state.
+      node.style.visibility = '';
+      if (a.type === 'fade-out' || a.type === 'zoom-out') node.style.opacity = '0';
     }
 
     // Reset every target known to us back to its DOM-base state, then replay
@@ -410,47 +516,32 @@
     function applyStepsInstant(targetStep) {
       const limit = targetStep === 'all' ? stepQueue.length : targetStep;
 
-      // Reset DOM to the base state for every target we know about.
-      for (const target of tgtState.keys()) {
-        const node = find(target);
-        if (!node) continue;
-        node.classList.remove(...[...node.classList].filter(c => c.startsWith('anim-')));
+      if (loopMode) {
+        stopLoop();
+        resetToBase();
+        state.stepIndex = 0;
+        if (limit === 0) { startLoop(); return; }
+      } else {
+        // Reset DOM to the base state for every target we know about.
+        for (const target of tgtState.keys()) {
+          const node = find(target);
+          if (!node) continue;
+          node.classList.remove(...[...node.classList].filter(c => c.startsWith('anim-')));
+        }
+        // Re-seed: this resets tgtState back to the DOM base + reapplies the
+        // initial-hide rule for click-canned-entrance targets.
+        seedTargets();
       }
-
-      // Re-seed: this resets tgtState back to the DOM base + reapplies the
-      // initial-hide rule for click-canned-entrance targets.
-      seedTargets();
 
       // Walk from start up to limit and apply each step's actions instantly.
       for (let s = 0; s < limit && s < stepQueue.length; s++) {
-        const cluster = stepQueue[s];
-        for (const item of cluster) {
-          const a = actions[item.actionIdx];
-          if (!a) continue;
-          // wait has no visible effect when applied instantly — the timeline
-          // catches up regardless.
-          if (a.type === 'wait') continue;
-          const node = find(a.target);
-          if (!node) continue;
-          const st = tgtState.get(a.target) || { props: readBaseProps(node) };
-          tgtState.set(a.target, st);
-          if (a.to) {
-            const toProps = applyTo(st.props, a.to);
-            adjustRotateForDirection(st.props, toProps, a);
-            writeProps(node, toProps);
-            st.props = toProps;
-          } else {
-            // Canned entrance/exit — collapse to "shown" / "hidden" final state.
-            switch (a.type) {
-              case 'fade-out':
-              case 'zoom-out':
-                node.style.visibility = '';
-                node.style.opacity = '0';
-                break;
-              default:
-                node.style.visibility = '';
-            }
+        for (const item of stepQueue[s]) {
+          if (item.stopLoop) {
+            // Loop stopped: the auto timeline rests at its end state.
+            for (const chain of autoChains()) for (const it of chain) applyInstant(actions[it.actionIdx]);
+            continue;
           }
+          applyInstant(actions[item.actionIdx]);
         }
       }
       state.stepIndex = Math.min(limit, stepQueue.length);
@@ -458,6 +549,8 @@
 
     return {
       build,
+      // Stop the loop for good (slide torn down / runtime replaced).
+      destroy() { stopLoop(); gen++; },
       playCluster,
       playAutoActions,
       applyStepsInstant,

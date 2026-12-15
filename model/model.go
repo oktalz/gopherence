@@ -308,9 +308,15 @@ type Slide struct {
 	// Actions is the slide-level animation timeline. Each entry targets one
 	// element by ID via SlideAction.Target. Trigger="init" entries are applied
 	// instantly to the target's base state before the playable timeline runs.
-	Actions    []SlideAction `json:"actions,omitempty"`
-	Notes      string        `json:"notes,omitempty"`
-	Transition *Transition   `json:"transition,omitempty"`
+	Actions []SlideAction `json:"actions,omitempty"`
+	// LoopActions: in the viewer/presenter the slide's on-load timeline (auto
+	// actions and the after/with-previous chains hanging off them) restarts
+	// from the base state each time it finishes. The first advance stops the
+	// loop (it counts as one click step, so presenter and audience stay in
+	// sync); leaving the slide stops it too. Print ignores it.
+	LoopActions bool        `json:"loopActions,omitempty"`
+	Notes       string      `json:"notes,omitempty"`
+	Transition  *Transition `json:"transition,omitempty"`
 	// Hidden: when true, the slide is excluded from the viewer and print
 	// output but remains visible in the editor. Useful for drafts and
 	// speaker-only material.

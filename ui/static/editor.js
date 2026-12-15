@@ -2194,6 +2194,7 @@ function renderCanvas(skipFit) {
   // A full rebuild also covers any queued single-element patch.
   if (_reRAF) { cancelAnimationFrame(_reRAF); _reRAF = 0; }
   _rePending.clear();
+  syncMoveStart(state.currentSlide);
   const scaler = $('canvas-scaler');
   const empty = $('canvas-empty');
   // Keep the bottom speaker-notes pane in step with the slide we're showing.
@@ -4811,7 +4812,10 @@ function buildActionGhosts(el) {
 
     // The ghost passes the slide-level action index (i) so drag/resize/rotate
     // edits the right entry directly in sl.actions.
-    ghosts.push(buildGhostNode(el, i, a, cur, next, stepIdx));
+    const g = buildGhostNode(el, i, a, cur, next, stepIdx);
+    // move-start's destination is fixed (the start position): show, don't edit.
+    if (a.type === 'move-start') { g.style.pointerEvents = 'none'; g.style.cursor = 'default'; }
+    ghosts.push(g);
     ghosts.push(buildConnector(cur, next));
     cur = next;
   }
@@ -6249,6 +6253,11 @@ function slideInspectorHTML(sl) {
         </div>
       </div>
     </div>
+    <h3 style="margin-top:16px">Animations</h3>
+    <div class="row"><div style="flex:1">
+      <label style="cursor:pointer"><input type="checkbox" id="i-loop-actions" ${sl.loopActions ? 'checked' : ''}> Loop on-load animations</label>
+      <div class="empty-msg" style="margin-top:2px">In the viewer, the on-load timeline (auto actions and what runs after/with them) starts over each time it finishes. The first click stops the loop; leaving the slide stops it too. Add a pause at the end to hold the final state for a moment.</div>
+    </div></div>
     <h3 style="margin-top:16px">Elements (${sl.elements.length})</h3>
     <div class="empty-msg">Click an element to edit it. Use + Element on the canvas toolbar to add.</div>
 
@@ -6471,6 +6480,11 @@ function wireSlideInspector(sl) {
     if (state.slideTitles) state.slideTitles[sl.id] = sl.title;
     const label = document.querySelector('#rail-list .thumb[data-id="' + (window.CSS && CSS.escape ? CSS.escape(sl.id) : sl.id) + '"] .thumb-label');
     if (label) { label.textContent = sl.title; label.title = sl.title; }
+    markDirty();
+  };
+  const loopCb = $('i-loop-actions');
+  if (loopCb) loopCb.onchange = () => {
+    if (loopCb.checked) sl.loopActions = true; else delete sl.loopActions;
     markDirty();
   };
   const tplCb = $('i-template');
@@ -6843,6 +6857,7 @@ const ACTION_TYPE_OPTIONS = [
   { value: 'spin',    label: 'Spin',     kind: 'canned' },
   { value: 'wait',    label: 'Wait (pause)', kind: 'wait' },
   { value: 'move',    label: 'Move to',     kind: 'to' },
+  { value: 'move-start', label: 'Move to start', kind: 'to' },
   { value: 'resize',  label: 'Resize to',   kind: 'to' },
   { value: 'rotate',  label: 'Rotate to',   kind: 'to' },
   { value: 'opacity', label: 'Opacity to',  kind: 'to' },
@@ -6854,6 +6869,7 @@ const ACTION_TYPE_OPTIONS = [
 // Type dropdown. Property-delta actions are tagged by which `to` key they
 // set; multi-key `to`s are not produced by the editor (only by hand-edits).
 function actionTypeKey(a) {
+  if (a.type === 'move-start') return 'move-start';
   if (a.to) {
     if (a.to.position)  return 'move';
     if (a.to.size)      return 'resize';
@@ -7745,6 +7761,12 @@ function defaultSlideActionFor(sl, target, typeKey) {
       // and is immediately grabbable (drag-to-set). A zero-delta default would
       // hide the ghost under the element, forcing the author to type numbers.
       return { ...base, to: { position: { x: Math.max(0, vp.x + 160), y: Math.max(0, vp.y + 120) } } };
+    }
+    case 'move-start': {
+      // Destination is pinned to the element's start position; syncMoveStart
+      // (and the server's model.ResolveMoveStart) keep it there.
+      const vp = el ? visiblePos(el) : { x: 0, y: 0 };
+      return { ...base, type: 'move-start', to: { position: { x: vp.x, y: vp.y } } };
     }
     case 'resize': {
       const vs = el ? visibleSize(el) : { w: 0, h: 0 };
@@ -10051,7 +10073,27 @@ function makeTableContent(rows, cols) {
 
 // ---------- Save / dirty ----------
 
+// syncMoveStart pins every "move-start" action's destination to its target's
+// start position (base position after init actions), so moving the element in
+// the editor moves the destination with it. The server resolves it again at
+// render time (model.ResolveMoveStart); this keeps previews, ghosts and the
+// timeline honest in between.
+function syncMoveStart(sl) {
+  if (!sl || !Array.isArray(sl.actions)) return;
+  let els = null;
+  for (const a of sl.actions) {
+    if (!a || a.type !== 'move-start') continue;
+    els = els || targetableElements(sl);
+    const el = els.find(e => e.id === a.target);
+    if (!el) continue;
+    const vp = visiblePos(el);
+    a.to = a.to || {};
+    if (!a.to.position || a.to.position.x !== vp.x || a.to.position.y !== vp.y) a.to.position = { x: vp.x, y: vp.y };
+  }
+}
+
 function markDirty() {
+  syncMoveStart(state.currentSlide);
   state.dirty = true;
   $('dirty').textContent = '● unsaved';
   $('dirty').classList.remove('clean');

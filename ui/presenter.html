@@ -595,6 +595,7 @@ let presenterRuntime = null;
 
 const _origRenderCurrent = renderCurrent;
 renderCurrent = async function() {
+  if (presenterRuntime) presenterRuntime.destroy();
   await _origRenderCurrent();
   if (slideIDs.length === 0) {
     presenterRuntime = null;

@@ -457,3 +457,40 @@ func TestValidateSlide(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveMoveStart(t *testing.T) {
+	sl := Slide{
+		Elements: []Element{
+			{ID: "a", Position: Position{X: 10, Y: 20}},
+			{ID: "b", Position: Position{X: 30, Y: 40}},
+		},
+		Actions: []SlideAction{
+			{Target: "b", Trigger: "init", To: &ActionTo{Position: &Position{X: 5, Y: 6}}},
+			{Target: "a", Trigger: "auto", To: &ActionTo{Position: &Position{X: 500, Y: 500}}},
+			// Stale stored destination: resolved to the element's start.
+			{Target: "a", Trigger: "after-previous", Type: ActionMoveStart, To: &ActionTo{Position: &Position{X: 1, Y: 1}}},
+			// Hand-written, no To: start follows the init action.
+			{Target: "b", Trigger: "click", Type: ActionMoveStart},
+		},
+	}
+	got := ResolveMoveStart(sl)
+	if p := got.Actions[2].To.Position; *p != (Position{X: 10, Y: 20}) {
+		t.Errorf("a move-start = %+v, want {10 20}", *p)
+	}
+	if p := got.Actions[3].To.Position; *p != (Position{X: 5, Y: 6}) {
+		t.Errorf("b move-start = %+v, want {5 6} (post-init)", *p)
+	}
+	if sl.Actions[2].To.Position.X != 1 || sl.Actions[3].To != nil {
+		t.Error("input slide mutated")
+	}
+	// Print collapse ends where it started.
+	pr := CollapseSlideForPrint(got)
+	if pr.Elements[0].Position != (Position{X: 10, Y: 20}) {
+		t.Errorf("print position = %+v", pr.Elements[0].Position)
+	}
+	// No move-start: same slide back.
+	plain := Slide{Actions: []SlideAction{{Target: "a", Trigger: "auto", Type: "fade-in"}}, ActionsRaw: []byte("x")}
+	if r := ResolveMoveStart(plain); string(r.ActionsRaw) != "x" {
+		t.Error("slide without move-start was rewritten")
+	}
+}

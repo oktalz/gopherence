@@ -1576,6 +1576,7 @@ function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
 // active scaler on every slide load (showCurrent → buildActionsRuntime).
 
 function buildActionsRuntime(sc) {
+  if (runtime) runtime.destroy(); // stops a looping timeline on the outgoing slide
   runtime = window.Slides.actions.create(sc);
   runtime.build();
 }

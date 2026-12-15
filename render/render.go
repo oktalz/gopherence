@@ -186,6 +186,7 @@ func slideHTML(w io.Writer, d model.Deck, sl model.Slide, forPrint bool) {
 	// Print collapses all actions to final state; viewer pre-applies inits
 	// and hands remaining actions to the runtime via data-slide-actions.
 	var actionsAttr string
+	sl = model.ResolveMoveStart(sl)
 	if forPrint {
 		sl = model.CollapseSlideForPrint(sl)
 	} else {
@@ -200,6 +201,9 @@ func slideHTML(w io.Writer, d model.Deck, sl model.Slide, forPrint bool) {
 			}
 			if len(raw) > 0 {
 				actionsAttr = ` data-slide-actions="` + html.EscapeString(string(raw)) + `"`
+				if sl.LoopActions {
+					actionsAttr += ` data-actions-loop="1"`
+				}
 			}
 		}
 	}

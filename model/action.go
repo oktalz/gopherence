@@ -41,7 +41,13 @@ type SlideAction struct {
 	Easing   string `json:"easing,omitempty"` // CSS easing; default "ease"
 
 	// (a) Canned entrance/exit. Mutually exclusive with To.
-	Type string `json:"type,omitempty"` // fade-in | fly-in | zoom-in | wipe | spin | fade-out | zoom-out | wait
+	//
+	// "move-start" is the exception: it carries a To (To.Position), but that
+	// position is always the target's start position (its base Position after
+	// init actions). ResolveMoveStart rewrites it before rendering, so the
+	// runtime and print treat it as an ordinary move and an element moved in
+	// the editor never leaves a stale destination behind.
+	Type string `json:"type,omitempty"` // fade-in | fly-in | zoom-in | wipe | spin | fade-out | zoom-out | wait | move-start
 	// Direction is overloaded:
 	//   - For canned fly-in / wipe: "left" | "right" | "up" | "down".
 	//   - For a rotate property-delta action (To.Transform.Rotate set):
@@ -151,6 +157,60 @@ func cloneMutable(el Element) Element {
 		copy(c, el.Content)
 		out.Content = c
 	}
+	return out
+}
+
+// ActionMoveStart is the SlideAction.Type of a move back to the target's
+// start position (see SlideAction.Type).
+const ActionMoveStart = "move-start"
+
+// ResolveMoveStart returns sl with every "move-start" action's To.Position
+// set to its target's start position: the element's Position after the
+// slide's init actions (declaration order, last wins). Only top-level
+// elements are resolved, like ApplySlideInits; for others the stored
+// To.Position (kept in sync by the editor) is left as is. Returns sl
+// unchanged, without copying, when it has no move-start action.
+func ResolveMoveStart(sl Slide) Slide {
+	has := false
+	for _, a := range sl.Actions {
+		if a.Type == ActionMoveStart {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return sl
+	}
+	start := make(map[string]Position, len(sl.Elements))
+	for _, el := range sl.Elements {
+		start[el.ID] = el.Position
+	}
+	for _, a := range sl.Actions {
+		if a.Trigger == "init" && a.To != nil && a.To.Position != nil {
+			if _, ok := start[a.Target]; ok {
+				start[a.Target] = *a.To.Position
+			}
+		}
+	}
+	out := sl
+	out.Actions = make([]SlideAction, len(sl.Actions))
+	copy(out.Actions, sl.Actions)
+	for i, a := range out.Actions {
+		if a.Type != ActionMoveStart {
+			continue
+		}
+		p, ok := start[a.Target]
+		if !ok {
+			continue
+		}
+		to := ActionTo{}
+		if a.To != nil {
+			to = *a.To
+		}
+		to.Position = &p
+		out.Actions[i].To = &to
+	}
+	out.ActionsRaw = nil // stale: re-marshal from the resolved actions
 	return out
 }
 
