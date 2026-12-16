@@ -6354,120 +6354,157 @@ function wireSelectArrows(selectId, prevBtnId, nextBtnId) {
 // transition controls used to live at the bottom of the slide inspector;
 // they're factored out so the panel can show them without needing a slide
 // to be selected.
+//
+// The fields are split over tabs. Every tab's fields stay in the DOM (hidden
+// sections), so wireDeckSettings wires them all the same way.
+const DECK_TABS = [
+  ['general',  'General'],
+  ['theme',    'Theme'],
+  ['code',     'Code & terminal'],
+  ['diagrams', 'Diagrams'],
+];
+const DECK_TAB_KEY = 'slides:editor:deckTab';
+function currentDeckTab() {
+  let t = '';
+  try { t = localStorage.getItem(DECK_TAB_KEY) || ''; } catch {}
+  return DECK_TABS.some(([k]) => k === t) ? t : DECK_TABS[0][0];
+}
+function wireDeckTabs(root) {
+  root.querySelectorAll('[data-deck-tab]').forEach(btn => {
+    btn.onclick = () => {
+      const k = btn.dataset.deckTab;
+      try { localStorage.setItem(DECK_TAB_KEY, k); } catch {}
+      root.querySelectorAll('[data-deck-tab]').forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+      root.querySelectorAll('[data-deck-sec]').forEach(sec => { sec.hidden = sec.dataset.deckSec !== k; });
+    };
+  });
+}
 function deckSettingsHTML(d) {
+  const tab = currentDeckTab();
   return `
-    <div class="row"><div style="flex:1">
-      <label>Author</label>
-      <input type="text" id="d-author" value="${escAttr(d.author || '')}">
-    </div></div>
-    <div class="grid-2">
-      <div><label>Theme bg</label>${colorPickerHTML('d-theme-bg', d.theme?.background || '#ffffff')}</div>
-      <div><label>Theme color</label>${colorPickerHTML('d-theme-col', d.theme?.color || '#222222')}</div>
+    <div class="deck-tabs" role="tablist">
+      ${DECK_TABS.map(([k, label]) => `<button type="button" class="deck-tab" role="tab" data-deck-tab="${k}" aria-selected="${tab === k}">${label}</button>`).join('')}
     </div>
-    <div class="row" style="margin-top:6px"><div style="flex:1">
-      <label>Outside (letterbox) color</label>
-      ${colorPickerHTML('d-theme-outside', d.theme?.outsideColor || '', 'Default (#111 viewer / #555 print)')}
-      <div class="empty-msg">Painted around the slide when the viewer or print page is a different aspect ratio than the canvas.</div>
-    </div></div>
-    <div class="row" style="margin-top:6px"><div style="flex:1">
-      <label>Outside custom CSS</label>
-      <textarea id="d-theme-outside-customcss" rows="3" placeholder="background-image: radial-gradient(circle at top, #222, #000);">${escHTML(d.theme?.outsideCustomCSS || '')}</textarea>
-      <div class="empty-msg">Declarations only. Applied to the letterbox area on viewer and print, after Outside color — so this wins.</div>
-    </div></div>
-    <div class="grid-2" style="margin-top:6px">
-      <div>
-        <label>Theme font family</label>
-        ${fontFamilyPickerHTML('d-theme-ff', d.theme?.fontFamily)}
-      </div>
-      <div>
-        <label>Default font size</label>
-        ${fontSizeInputHTML('d-theme-fs', d.theme?.fontSize, '64px')}
-      </div>
-    </div>
-    <div class="grid-2" style="margin-top:6px">
-      <div>
-        <label>Terminal font family</label>
-        ${fontFamilyPickerHTML('d-theme-tff', d.theme?.terminalFontFamily, FONT_PICKER_DEFAULT_MONO)}
-      </div>
-      <div>
-        <label>Terminal font size</label>
-        ${fontSizeInputHTML('d-theme-tfs', d.theme?.terminalFontSize, '64px')}
-      </div>
-    </div>
-    <div class="row"><div style="flex:1">
-      <div class="empty-msg">Deck-wide defaults for <code>terminal</code> elements that don't set their own. "Default" is the embedded Liberation Mono (export-safe on any OS). A per-terminal font/size still overrides this.</div>
-    </div></div>
-    <div class="row" style="margin-top:6px"><div style="flex:1">
-      <label>Theme custom CSS (all slides)</label>
-      <textarea id="d-theme-customcss" rows="3" placeholder="background-image: radial-gradient(circle at bottom center, #0c2244 20%, #000000 100%);">${escHTML(d.theme?.customCSS || '')}</textarea>
-      <div class="empty-msg">Declarations only. Applied to every slide's canvas root. A per-slide custom CSS is appended afterwards and overrides this.</div>
-    </div></div>
-    <div class="row" style="margin-top:6px"><div style="flex:1">
-      <label>Code Theme (Syntax)</label>
-      <div class="theme-picker-row">
-        <button type="button" id="d-theme-code-prev" class="theme-arrow" title="Previous theme">‹</button>
-        <select id="d-theme-code">
-          ${codeThemeOptionsHTML(d.theme?.codeTheme, false)}
+    <section class="deck-tab-sec" data-deck-sec="general" ${tab === 'general' ? '' : 'hidden'}>
+      <div class="row"><div style="flex:1">
+        <label>Author</label>
+        <input type="text" id="d-author" value="${escAttr(d.author || '')}">
+      </div></div>
+      <div class="row" style="margin-top:6px"><div style="flex:1">
+        <label>Canvas Format</label>
+        <select id="d-canvas-size">
+          ${canvasSizeOptionsHTML(d.canvas)}
         </select>
-        <button type="button" id="d-theme-code-next" class="theme-arrow" title="Next theme">›</button>
-      </div>
-    </div></div>
-    <div class="row" style="margin-top:6px">
-      <div style="flex:1"><label>Mermaid theme</label>
-        <select id="d-mermaid-theme">${mermaidOptionsHTML(MERMAID_THEMES.filter(t => t !== 'default'), d.theme?.mermaidTheme, 'default')}</select></div>
-      <div style="flex:1"><label>Mermaid look</label>
-        <select id="d-mermaid-look">${mermaidOptionsHTML(MERMAID_LOOKS.filter(o => o.value !== 'classic'), d.theme?.mermaidLook, 'Classic')}</select></div>
-      <div style="flex:1"><label>Mermaid layout</label>
-        <select id="d-mermaid-layout">${mermaidOptionsHTML(MERMAID_LAYOUTS, d.theme?.mermaidLayout, 'Auto')}</select></div>
-    </div>
-    <div class="row"><div style="flex:1">
-      <div class="empty-msg">Deck-wide defaults for <code>mermaid</code> elements left on "Deck default". Auto layout keeps dagre for flowchart/class/state/ER and each other diagram type's own layout.</div>
-    </div></div>
-    <div class="row" style="margin-top:6px"><div style="flex:1">
-      <label>Canvas Format</label>
-      <select id="d-canvas-size">
-        ${canvasSizeOptionsHTML(d.canvas)}
-      </select>
-      <div class="empty-msg">Changing this rescales every slide's coordinates and px-valued sizes to fit the new canvas.</div>
-    </div></div>
-    <div class="row" style="margin-top:6px"><div style="flex:1">
-      <label><input type="checkbox" id="d-show-num" ${d.showSlideNumbers ? 'checked' : ''}> Show slide numbers</label>
-    </div></div>
-    <div class="row" style="margin-top:6px"><div style="flex:1">
-      <label><input type="checkbox" id="d-tc-persist" ${(d.tempContext == null || d.tempContext.persistent) ? 'checked' : ''}> Reuse the same <code>slides-&lt;id&gt;</code> tmp folder across restarts</label>
-      <div class="empty-msg">Affects terminal runs that use <em>useTmp</em> with a named shared context. When on, the deck remembers the folder id in <code>deck.json</code> so context files survive a server stop/start. When off, every boot picks a fresh throwaway folder.</div>
-      <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
-        <button type="button" id="d-tc-reset">Reset tmp context</button>
-        <span id="d-tc-status" class="empty-msg" style="margin:0">${d.tempContext && d.tempContext.id ? 'current id: ' + escHTML(d.tempContext.id) : 'no folder allocated yet'}</span>
-      </div>
-    </div></div>
-    <h4 style="margin-top:12px">Default transition</h4>
-    <div class="empty-msg">Used for slides set to "Default (deck)". A per-slide transition still overrides this.</div>
-    <div class="row"><div style="flex:1">
-      <label>Type</label>
-      <select id="d-tr-type">
-        <option value="" ${!d.transition?.type || d.transition.type === 'none' ? 'selected' : ''}>None</option>
-        <option value="fade" ${d.transition?.type === 'fade' ? 'selected' : ''}>Fade</option>
-        <option value="slide-left" ${d.transition?.type === 'slide-left' ? 'selected' : ''}>Slide left</option>
-        <option value="slide-right" ${d.transition?.type === 'slide-right' ? 'selected' : ''}>Slide right</option>
-        <option value="zoom-in" ${d.transition?.type === 'zoom-in' ? 'selected' : ''}>Zoom in</option>
-        <option value="zoom-out" ${d.transition?.type === 'zoom-out' ? 'selected' : ''}>Zoom out</option>
-      </select>
-    </div></div>
-    <div id="d-tr-extra" style="display:${d.transition?.type && d.transition.type !== 'none' ? 'block' : 'none'}">
-      <div class="grid-2" style="margin-top:6px">
-        <div><label>Duration (ms)</label><input type="number" id="d-tr-dur" min="50" max="2000" step="50" value="${d.transition?.duration || 400}"></div>
-        <div><label>Easing</label>
-          <select id="d-tr-ease">
-            <option value="ease" ${(d.transition?.easing || 'ease') === 'ease' ? 'selected' : ''}>ease</option>
-            <option value="linear" ${d.transition?.easing === 'linear' ? 'selected' : ''}>linear</option>
-            <option value="ease-in" ${d.transition?.easing === 'ease-in' ? 'selected' : ''}>ease-in</option>
-            <option value="ease-out" ${d.transition?.easing === 'ease-out' ? 'selected' : ''}>ease-out</option>
-            <option value="ease-in-out" ${d.transition?.easing === 'ease-in-out' ? 'selected' : ''}>ease-in-out</option>
-          </select>
+        <div class="empty-msg">Changing this rescales every slide's coordinates and px-valued sizes to fit the new canvas.</div>
+      </div></div>
+      <div class="row" style="margin-top:6px"><div style="flex:1">
+        <label><input type="checkbox" id="d-show-num" ${d.showSlideNumbers ? 'checked' : ''}> Show slide numbers</label>
+      </div></div>
+      <h4 style="margin-top:14px">Default transition</h4>
+      <div class="empty-msg">Used for slides set to "Default (deck)". A per-slide transition still overrides this.</div>
+      <div class="row"><div style="flex:1">
+        <label>Type</label>
+        <select id="d-tr-type">
+          <option value="" ${!d.transition?.type || d.transition.type === 'none' ? 'selected' : ''}>None</option>
+          <option value="fade" ${d.transition?.type === 'fade' ? 'selected' : ''}>Fade</option>
+          <option value="slide-left" ${d.transition?.type === 'slide-left' ? 'selected' : ''}>Slide left</option>
+          <option value="slide-right" ${d.transition?.type === 'slide-right' ? 'selected' : ''}>Slide right</option>
+          <option value="zoom-in" ${d.transition?.type === 'zoom-in' ? 'selected' : ''}>Zoom in</option>
+          <option value="zoom-out" ${d.transition?.type === 'zoom-out' ? 'selected' : ''}>Zoom out</option>
+        </select>
+      </div></div>
+      <div id="d-tr-extra" style="display:${d.transition?.type && d.transition.type !== 'none' ? 'block' : 'none'}">
+        <div class="grid-2" style="margin-top:6px">
+          <div><label>Duration (ms)</label><input type="number" id="d-tr-dur" min="50" max="2000" step="50" value="${d.transition?.duration || 400}"></div>
+          <div><label>Easing</label>
+            <select id="d-tr-ease">
+              <option value="ease" ${(d.transition?.easing || 'ease') === 'ease' ? 'selected' : ''}>ease</option>
+              <option value="linear" ${d.transition?.easing === 'linear' ? 'selected' : ''}>linear</option>
+              <option value="ease-in" ${d.transition?.easing === 'ease-in' ? 'selected' : ''}>ease-in</option>
+              <option value="ease-out" ${d.transition?.easing === 'ease-out' ? 'selected' : ''}>ease-out</option>
+              <option value="ease-in-out" ${d.transition?.easing === 'ease-in-out' ? 'selected' : ''}>ease-in-out</option>
+            </select>
+          </div>
         </div>
       </div>
-    </div>
+    </section>
+    <section class="deck-tab-sec" data-deck-sec="theme" ${tab === 'theme' ? '' : 'hidden'}>
+      <div class="grid-2">
+        <div><label>Theme bg</label>${colorPickerHTML('d-theme-bg', d.theme?.background || '#ffffff')}</div>
+        <div><label>Theme color</label>${colorPickerHTML('d-theme-col', d.theme?.color || '#222222')}</div>
+      </div>
+      <div class="row" style="margin-top:6px"><div style="flex:1">
+        <label>Outside (letterbox) color</label>
+        ${colorPickerHTML('d-theme-outside', d.theme?.outsideColor || '', 'Default (#111 viewer / #555 print)')}
+        <div class="empty-msg">Painted around the slide when the viewer or print page is a different aspect ratio than the canvas.</div>
+      </div></div>
+      <div class="row" style="margin-top:6px"><div style="flex:1">
+        <label>Outside custom CSS</label>
+        <textarea id="d-theme-outside-customcss" rows="3" placeholder="background-image: radial-gradient(circle at top, #222, #000);">${escHTML(d.theme?.outsideCustomCSS || '')}</textarea>
+        <div class="empty-msg">Declarations only. Applied to the letterbox area on viewer and print, after Outside color — so this wins.</div>
+      </div></div>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Theme font family</label>
+          ${fontFamilyPickerHTML('d-theme-ff', d.theme?.fontFamily)}
+        </div>
+        <div>
+          <label>Default font size</label>
+          ${fontSizeInputHTML('d-theme-fs', d.theme?.fontSize, '64px')}
+        </div>
+      </div>
+      <div class="row" style="margin-top:6px"><div style="flex:1">
+        <label>Theme custom CSS (all slides)</label>
+        <textarea id="d-theme-customcss" rows="3" placeholder="background-image: radial-gradient(circle at bottom center, #0c2244 20%, #000000 100%);">${escHTML(d.theme?.customCSS || '')}</textarea>
+        <div class="empty-msg">Declarations only. Applied to every slide's canvas root. A per-slide custom CSS is appended afterwards and overrides this.</div>
+      </div></div>
+    </section>
+    <section class="deck-tab-sec" data-deck-sec="code" ${tab === 'code' ? '' : 'hidden'}>
+      <div class="row" style="margin-top:6px"><div style="flex:1">
+        <label>Code Theme (Syntax)</label>
+        <div class="theme-picker-row">
+          <button type="button" id="d-theme-code-prev" class="theme-arrow" title="Previous theme">‹</button>
+          <select id="d-theme-code">
+            ${codeThemeOptionsHTML(d.theme?.codeTheme, false)}
+          </select>
+          <button type="button" id="d-theme-code-next" class="theme-arrow" title="Next theme">›</button>
+        </div>
+      </div></div>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Terminal font family</label>
+          ${fontFamilyPickerHTML('d-theme-tff', d.theme?.terminalFontFamily, FONT_PICKER_DEFAULT_MONO)}
+        </div>
+        <div>
+          <label>Terminal font size</label>
+          ${fontSizeInputHTML('d-theme-tfs', d.theme?.terminalFontSize, '64px')}
+        </div>
+      </div>
+      <div class="row"><div style="flex:1">
+        <div class="empty-msg">Deck-wide defaults for <code>terminal</code> elements that don't set their own. "Default" is the embedded Liberation Mono (export-safe on any OS). A per-terminal font/size still overrides this.</div>
+      </div></div>
+      <div class="row" style="margin-top:6px"><div style="flex:1">
+        <label><input type="checkbox" id="d-tc-persist" ${(d.tempContext == null || d.tempContext.persistent) ? 'checked' : ''}> Reuse the same <code>slides-&lt;id&gt;</code> tmp folder across restarts</label>
+        <div class="empty-msg">Affects terminal runs that use <em>useTmp</em> with a named shared context. When on, the deck remembers the folder id in <code>deck.json</code> so context files survive a server stop/start. When off, every boot picks a fresh throwaway folder.</div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
+          <button type="button" id="d-tc-reset">Reset tmp context</button>
+          <span id="d-tc-status" class="empty-msg" style="margin:0">${d.tempContext && d.tempContext.id ? 'current id: ' + escHTML(d.tempContext.id) : 'no folder allocated yet'}</span>
+        </div>
+      </div></div>
+    </section>
+    <section class="deck-tab-sec" data-deck-sec="diagrams" ${tab === 'diagrams' ? '' : 'hidden'}>
+      <div class="row" style="margin-top:6px">
+        <div style="flex:1"><label>Mermaid theme</label>
+          <select id="d-mermaid-theme">${mermaidOptionsHTML(MERMAID_THEMES.filter(t => t !== 'default'), d.theme?.mermaidTheme, 'default')}</select></div>
+        <div style="flex:1"><label>Mermaid look</label>
+          <select id="d-mermaid-look">${mermaidOptionsHTML(MERMAID_LOOKS.filter(o => o.value !== 'classic'), d.theme?.mermaidLook, 'Classic')}</select></div>
+        <div style="flex:1"><label>Mermaid layout</label>
+          <select id="d-mermaid-layout">${mermaidOptionsHTML(MERMAID_LAYOUTS, d.theme?.mermaidLayout, 'Auto')}</select></div>
+      </div>
+      <div class="row"><div style="flex:1">
+        <div class="empty-msg">Deck-wide defaults for <code>mermaid</code> elements left on "Deck default". Auto layout keeps dagre for flowchart/class/state/ER and each other diagram type's own layout.</div>
+      </div></div>
+    </section>
   `;
 }
 
@@ -8417,6 +8454,7 @@ function renderDeckPanel() {
     return;
   }
   body.innerHTML = deckSettingsHTML(state.deck);
+  wireDeckTabs(body);
   wireDeckSettings();
 }
 

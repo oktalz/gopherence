@@ -1988,6 +1988,45 @@ body:not(.light) .inspector .moment-note { color: #eab062; }
   font-style: italic;
 }
 
+/* Deck settings tabs. The tab bar sticks to the top of the scrolling body;
+   sections cap their width so a fullscreen panel stays readable. */
+#deck-panel-body { padding-top: 0; }
+#deck-panel-body .deck-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  gap: 2px;
+  margin: 0 -10px 4px;
+  padding: 8px 10px 0;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+#deck-panel-body .deck-tab {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 17px;
+  font-weight: 600;
+  padding: 6px 14px;
+  margin-bottom: -1px;
+  cursor: pointer;
+}
+#deck-panel-body .deck-tab:hover { background: var(--bg-hover); color: var(--fg); }
+#deck-panel-body .deck-tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent, #4a90e2); }
+#deck-panel-body .deck-tab-sec { max-width: 900px; }
+/* The panel's inputs are full-width; a checkbox sits inline before its text. */
+.actions-panel-body input[type="checkbox"] {
+  width: auto;
+  margin: 0 8px 0 0;
+  vertical-align: middle;
+}
+.actions-panel-body label:has(> input[type="checkbox"]) { color: var(--fg); cursor: pointer; }
+#deck-panel-body .deck-tab-sec[hidden] { display: none; }
+
 .actions-panel-resize {
   position: absolute;
   right: 0;
