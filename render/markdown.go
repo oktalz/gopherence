@@ -210,13 +210,13 @@ func renderMarkdownUncached(s string) string {
 				inUl = true
 			}
 			spaces := len(m[1])
-			padStr := "48px"
+			padStr := "0px"
 			style := "disc"
 			if spaces >= 4 {
-				padStr = "96px"
+				padStr = "48px"
 				style = "square"
 			} else if spaces >= 2 {
-				padStr = "72px"
+				padStr = "24px"
 				style = "circle"
 			}
 			// Outside marker so wrapped lines align with the first line (an

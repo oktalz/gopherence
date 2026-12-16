@@ -147,10 +147,10 @@
       if (m) {
         if (!inUl) { closeBlocks(); htmlOut += '<ul style="margin:0; padding:0;">'; inUl = true; }
         const spaces = m[1].length;
-        let padStr = '48px';
+        let padStr = '0px';
         let style = 'disc';
-        if (spaces >= 4) { padStr = '96px'; style = 'square'; }
-        else if (spaces >= 2) { padStr = '72px'; style = 'circle'; }
+        if (spaces >= 4) { padStr = '48px'; style = 'square'; }
+        else if (spaces >= 2) { padStr = '24px'; style = 'circle'; }
         // Outside marker so wrapped lines align with the first line (an
         // inside marker's width is font-dependent, so a fixed text-indent
         // never matched it). The extra 1.1em of margin keeps the marker
