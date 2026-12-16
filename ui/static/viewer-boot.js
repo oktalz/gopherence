@@ -51,8 +51,12 @@
       // UX choice about which failures should kick the user back to
       // the login page versus stay quiet.
       if (resp.status === 401 && url.indexOf('/api/presence/') === -1) {
+        // Drop authUser too: leaving it behind made startViewerPresence
+        // think we were still logged in after a viewer-auth-off /login
+        // bounce, so it heartbeated with no token → 401 every 60s.
         sessionStorage.removeItem('slides:authToken');
         sessionStorage.removeItem('slides:authCsrf');
+        sessionStorage.removeItem('slides:authUser');
         location.href = '/login?next=' + encodeURIComponent(
           location.pathname + location.search + location.hash);
       }

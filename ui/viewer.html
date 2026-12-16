@@ -2420,8 +2420,12 @@ loadDeck().then(maybeShowAudioConsent).then(startViewerPresence);
 // visitors) were invisible to the operator.
 //
 // Identity precedence:
-//   1. sessionStorage.slides:authUser  — set by /login on a real session
-//   2. localStorage.slides.email        — the no-admin display name
+//   1. sessionStorage.slides:authUser  — set by /login on a real session,
+//      used only while a token is actually present (no token → the server
+//      would 401 every heartbeat)
+//   2. localStorage.slides.email        — the no-admin display name, used
+//      only when the server really is --no-admin (a leftover key from an
+//      earlier no-admin run on this origin must not trigger heartbeats)
 //   3. abort: anonymous viewer with admin auth on, nothing to heartbeat.
 //
 // The server's presence handler reads role + UA from the session token,
@@ -2430,11 +2434,12 @@ loadDeck().then(maybeShowAudioConsent).then(startViewerPresence);
 // gets a usable identity when there's no token.
 function startViewerPresence() {
   let username = '';
-  try { username = sessionStorage.getItem('slides:authUser') || ''; } catch {}
   let noAdmin = false;
-  if (!username) {
+  if (serverNoAdmin) {
     try { username = (localStorage.getItem('slides.email') || '').trim().toLowerCase(); } catch {}
-    if (username) noAdmin = true;
+    noAdmin = !!username;
+  } else if (SlidesAuth.getToken()) {
+    try { username = sessionStorage.getItem('slides:authUser') || ''; } catch {}
   }
   if (!username) return; // truly anonymous — nothing to publish
 
@@ -2467,10 +2472,15 @@ function startViewerPresence() {
     // this file, so Bearer + CSRF ride along when present. We swallow
     // errors — presence is best-effort and a 401/403 here just means
     // the operator hasn't given us standing to appear in the list.
-    fetch('/api/presence/heartbeat', init).catch(() => {});
+    // A 401 means our session is gone (expired, evicted, or never
+    // there); retrying every minute can't fix that, so stop the timer
+    // instead of hammering the server for as long as the tab is open.
+    fetch('/api/presence/heartbeat', init).then(r => {
+      if (r.status === 401) { clearInterval(timer); timer = null; }
+    }).catch(() => {});
   }
+  let timer = setInterval(send, 60000);
   send();
-  setInterval(send, 60000);
 
   // No explicit pagehide → /api/presence/leave: sendBeacon can't carry
   // our sessionStorage bearer, so an authed leave would 401. The server

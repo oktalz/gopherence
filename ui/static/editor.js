@@ -1364,6 +1364,16 @@ function sendPresenceHeartbeat() {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+  }).then(r => {
+    // af already prompted and retried once; a 401 here means the user
+    // dismissed the unlock dialog. Stop the 30s keepalive rather than
+    // 401 (and re-prompt) forever. The next successful heartbeat (from a
+    // selection change after the user unlocks) restarts it.
+    if (r.status === 401) {
+      if (presence.hbInterval) { clearInterval(presence.hbInterval); presence.hbInterval = null; }
+    } else if (r.ok && !presence.hbInterval) {
+      presence.hbInterval = setInterval(sendPresenceHeartbeat, 30000);
+    }
   }).catch(() => { /* best effort */ });
 }
 
