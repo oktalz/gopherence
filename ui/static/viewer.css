@@ -383,3 +383,9 @@ html, body {
   inset: 0;
 }
 .el-take.take-ready > .el-take-poster { visibility: hidden; }
+
+/* Idle cursor: the viewer hides the mouse pointer after a few seconds
+   without movement (see the idle-cursor block in viewer.html). !important
+   beats per-element cursors (links, buttons, terminals). */
+html.cursor-idle,
+html.cursor-idle * { cursor: none !important; }

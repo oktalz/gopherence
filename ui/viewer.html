@@ -2414,6 +2414,24 @@ document.addEventListener('click', e => {
 
 loadDeck().then(maybeShowAudioConsent).then(startViewerPresence);
 
+// Idle cursor: while presenting, the mouse pointer sitting on the slide is
+// a distraction. Hide it after 5s without mouse activity; any movement,
+// click or scroll brings it back immediately. Keyboard navigation doesn't
+// reveal it, so paging through slides keeps it hidden.
+(function idleCursor() {
+  const IDLE_MS = 5000;
+  const root = document.documentElement;
+  let timer = null;
+  const wake = () => {
+    root.classList.remove('cursor-idle');
+    clearTimeout(timer);
+    timer = setTimeout(() => root.classList.add('cursor-idle'), IDLE_MS);
+  };
+  ['mousemove', 'mousedown', 'wheel', 'touchstart'].forEach(ev =>
+    window.addEventListener(ev, wake, { passive: true, capture: true }));
+  wake();
+})();
+
 // startViewerPresence makes the public viewer appear in /admin's
 // connections table. The editor heartbeats from its own loop; the public
 // viewer never did, so authenticated viewers (and named no-admin
