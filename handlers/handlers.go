@@ -3774,6 +3774,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, max int64, out any) bool
 	return true
 }
 
+// etagEpoch is unique per server process; see writeETagIfMatch.
+var etagEpoch = strconv.FormatInt(time.Now().UnixNano(), 36)
+
 // writeETagIfMatch sets w's ETag header and short-circuits with 304 Not
 // Modified when the client's If-None-Match header contains the same
 // tag (or "*"). The caller passes the *unquoted* tag value (e.g.
@@ -3784,12 +3787,19 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, max int64, out any) bool
 // Returns false otherwise — caller proceeds with the full response;
 // the ETag header is set so a subsequent request can hit the 304 path.
 //
+// Every tag carries etagEpoch, so a server restart invalidates them all.
+// Most tags derive from a version number, which only means "unchanged" while
+// one process owns the files: the deck files can be rewritten while the server
+// is stopped without the version moving, and a version-only tag would then
+// have browsers keep serving their pre-restart copy (a reload doesn't help:
+// the page's own fetches still revalidate and get a 304).
+//
 // Caveat for slides with dynamic code elements: the tag is derived
 // from the slide's `Version`, which doesn't change when the referenced
 // on-disk asset is rewritten. A force-reload (Cmd/Ctrl-Shift-R)
 // bypasses If-None-Match and is the documented escape hatch.
 func writeETagIfMatch(w http.ResponseWriter, r *http.Request, tag string) bool {
-	quoted := `"` + tag + `"`
+	quoted := `"` + etagEpoch + "-" + tag + `"`
 	w.Header().Set("ETag", quoted)
 	inm := r.Header.Get("If-None-Match")
 	if inm == "" {

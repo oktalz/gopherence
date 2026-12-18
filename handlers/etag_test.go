@@ -10,21 +10,26 @@ import (
 )
 
 func TestWriteETagIfMatch(t *testing.T) {
+	// Tags are emitted as "<epoch>-<tag>".
+	q := func(tag string) string { return `"` + etagEpoch + "-" + tag + `"` }
 	tests := []struct {
-		name      string
-		tag       string
-		ifNone    string
-		want304   bool
-		wantETag  string
+		name    string
+		tag     string
+		ifNone  string
+		want304 bool
 	}{
-		{"no header sets etag, returns body", "v42", "", false, `"v42"`},
-		{"matching strong tag returns 304", "v42", `"v42"`, true, `"v42"`},
-		{"matching weak echo returns 304", "v42", `W/"v42"`, true, `"v42"`},
-		{"non-matching tag does not 304", "v42", `"v41"`, false, `"v42"`},
-		{"star matches anything", "v42", `*`, true, `"v42"`},
-		{"comma list with match", "v42", `"v40", "v42", "v41"`, true, `"v42"`},
-		{"comma list without match", "v42", `"v40", "v41"`, false, `"v42"`},
-		{"unquoted does not match quoted", "v42", `v42`, false, `"v42"`},
+		{"no header sets etag, returns body", "v42", "", false},
+		{"matching strong tag returns 304", "v42", q("v42"), true},
+		{"matching weak echo returns 304", "v42", "W/" + q("v42"), true},
+		{"non-matching tag does not 304", "v42", q("v41"), false},
+		{"star matches anything", "v42", `*`, true},
+		{"comma list with match", "v42", q("v40") + ", " + q("v42") + ", " + q("v41"), true},
+		{"comma list without match", "v42", q("v40") + ", " + q("v41"), false},
+		{"unquoted does not match quoted", "v42", etagEpoch + "-v42", false},
+		// Same version, earlier server process: the files may have been
+		// rewritten while it was down, so it must not 304.
+		{"previous process's tag does not match", "v42", `"v42"`, false},
+		{"other epoch does not match", "v42", `"0-v42"`, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -37,8 +42,8 @@ func TestWriteETagIfMatch(t *testing.T) {
 			if got304 != tt.want304 {
 				t.Errorf("304=%v, want %v", got304, tt.want304)
 			}
-			if rec.Header().Get("ETag") != tt.wantETag {
-				t.Errorf("ETag header = %q, want %q", rec.Header().Get("ETag"), tt.wantETag)
+			if want := q(tt.tag); rec.Header().Get("ETag") != want {
+				t.Errorf("ETag header = %q, want %q", rec.Header().Get("ETag"), want)
 			}
 			if tt.want304 && rec.Code != http.StatusNotModified {
 				t.Errorf("status = %d, want 304", rec.Code)
