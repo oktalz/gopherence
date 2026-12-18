@@ -133,10 +133,18 @@ themes.
 ## Presenting
 
 - **Keys** (rebindable): next → `→ ↓ Space PageDown`, previous → `← ↑ PageUp`,
-  run terminal → `r`, overview → `m`.
+  run terminal → `r`, overview → `m`, offline-ready mode → `o`.
 - Viewers follow the presenter live. Who is watching shows up as presence
   avatars in the editor and on `/admin`.
 - The presenter window shows the next slide, notes and an elapsed timer.
+- **Offline-ready mode** (`o` in the viewer or presenter — rebindable in the
+  editor's Keys panel — or open `/view?preload`): downloads every slide, its
+  images and media, the last output of every terminal (kept up to date as
+  runs finish), and the renderer libraries, so the talk keeps going if the
+  connection drops. The
+  viewer and presenter windows keep following each other, and the latest
+  position is sent to the server when the connection returns. Off by default.
+  Reloading the page while offline is not supported.
 
 ## Access control
 

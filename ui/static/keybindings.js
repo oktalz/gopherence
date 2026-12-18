@@ -4,12 +4,14 @@
 //   { next: ["ArrowRight", "Space", "PageDown"],
 //     prev: ["ArrowLeft", "PageUp"],
 //     run:  ["r"],
-//     menu: ["m"] }
+//     menu: ["m"],
+//     offline: ["o"] }
 //
 // Each entry is a canonical key name produced by canonKey(event). The viewer
 // uses match() to translate a keydown event into one of "next" | "prev" |
-// "run" | "menu" | null. Editing happens in the floating panel in the
-// editor; the viewer just reads.
+// "run" | "menu" | "offline" | null; the presenter only asks for "offline".
+// Stored bindings that predate an action fall back to its default. Editing
+// happens in the floating panel in the editor; the viewer just reads.
 (function () {
   const STORAGE_KEY = 'slides.keybindings';
 
@@ -20,9 +22,10 @@
     prev: ['ArrowLeft', 'ArrowUp', 'PageUp'],
     run:  ['r'],
     menu: ['m'],
+    offline: ['o'],
   });
 
-  const ACTIONS = Object.freeze(['next', 'prev', 'run', 'menu']);
+  const ACTIONS = Object.freeze(['next', 'prev', 'run', 'menu', 'offline']);
 
   // canonKey turns a KeyboardEvent into a stable, comparable string. Single
   // printable characters use event.key lowercased ("a", "r", " " → "Space").

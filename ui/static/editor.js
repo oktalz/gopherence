@@ -8059,12 +8059,13 @@ function kbPanelIsFullscreen(panel) {
          Math.abs(r.height - window.innerHeight) <= 2;
 }
 
-const KB_LABELS = { next: 'Next slide', prev: 'Previous slide', run: 'Run', menu: 'Open menu' };
+const KB_LABELS = { next: 'Next slide', prev: 'Previous slide', run: 'Run', menu: 'Open menu', offline: 'Offline-ready mode' };
 const KB_HINTS = {
   next: 'Advance to the next slide / next click-step. While the menu is open, moves the selection.',
   prev: 'Go back to the previous slide / undo last click-step. While the menu is open, moves the selection.',
   run:  'Run every terminal on the current slide (in element order) and play any audio/video. While the menu is open, opens the highlighted slide.',
   menu: 'Open a thumbnail menu of all slides; use next/prev to move the selection, run to open it.',
+  offline: 'Toggle offline-ready mode in the viewer and presenter: download the whole deck so the talk survives a dropped connection.',
 };
 
 function renderKbPanel() {
@@ -8091,7 +8092,7 @@ function renderKbPanel() {
   body.innerHTML = `
     <div class="kb-intro">
       Press <b>+ Add key</b>, then press the key you want to bind. Bindings
-      are per-browser and apply to the viewer.
+      are per-browser and apply to the viewer (and the presenter, for offline-ready mode).
     </div>
     ${rows}
     <div class="kb-footer">

@@ -179,5 +179,6 @@ window.SlidesTake = (function () {
     }
   }
 
-  return { wire, capture, playAll, fitHeight };
+  // preload fetches the player ahead of the first recording (offline mode).
+  return { wire, capture, playAll, fitHeight, preload: ensurePlayer };
 })();

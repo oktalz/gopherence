@@ -295,6 +295,9 @@ type DeckEvent struct {
 //     mermaid/KaTeX inject <style> nodes at runtime.
 //   - img-src/media-src allow https: so Gravatar avatars and remote video/
 //     audio assets keep working. data: and blob: cover canvas/image exports.
+//   - media-src/connect-src blob: let offline-ready mode (offline-cache.js)
+//     play cached video/audio and feed cached recordings to the take player;
+//     blob: URLs can only be minted by this origin's own scripts.
 //   - frame-ancestors 'self' replaces X-Frame-Options for clickjacking
 //     defense; X-Frame-Options is still emitted as a fallback for old UAs.
 //   - frame-src https: 'self' lets the new "iframe" element render
@@ -331,8 +334,8 @@ func buildCSPPolicy() string {
 		"style-src 'self' 'unsafe-inline'; " +
 		"img-src 'self' data: blob: https:; " +
 		"font-src 'self' data:; " +
-		"media-src 'self' https:; " +
-		"connect-src 'self'; " +
+		"media-src 'self' blob: https:; " +
+		"connect-src 'self' blob:; " +
 		"frame-src 'self' https:; " +
 		"object-src 'self' https:; " +
 		"base-uri 'self'; " +

@@ -32,6 +32,7 @@
 <script src="/static/keybindings.js"></script>
 <script src="/static/mermaid-render.js"></script>
 <script src="/static/take-render.js"></script>
+<script src="/static/offline-cache.js"></script>
 <!--BUNDLE:JS-END-->
 <style>
   .slide-num {
@@ -353,6 +354,7 @@ async function loadDeck() {
   }
   deck = await fetch('/api/deck').then(r => r.json());
   slideIDs = await fetchVisibleSlideIDs(deck);
+  if (window.SlidesOffline) SlidesOffline.sync(slideIDs);
   // Show the deck title up front; showCurrent() will refine it to the
   // slide title once the first slide loads.
   applyTabTitle();
@@ -547,6 +549,22 @@ async function replayTerminalOutput(box, opts) {
   const slideID = box.closest('.slide-canvas')?.dataset.slideId || '';
   const elID = box.dataset.elId || '';
   if (!slideID || !elID) return;
+  // Offline-ready mode keeps every terminal's last run; use it rather than
+  // the network (which may be down, or stalled). A replay for a run that
+  // just finished (opts.fresh) still asks the server.
+  if (!opts.fresh && window.SlidesOffline && SlidesOffline.active()) {
+    const run = SlidesOffline.terminal(slideID, elID);
+    if (run) {
+      paintTerminalOutput(box, run, opts);
+      termSaveOutput(slideID, elID, run.lines || [], run.exit);
+      return;
+    }
+    if (run === null) {
+      const saved = termLoadOutput(slideID, elID);
+      if (saved) paintTerminalOutput(box, saved, opts);
+      return;
+    }
+  }
   try {
     const resp = await fetch(
       '/api/terminal/output?slide=' + encodeURIComponent(slideID) +
@@ -632,6 +650,7 @@ async function refreshDeckFromRemote() {
     // renders so we re-fetch the current (and future) slides fresh.
     slideCache.clear();
     slideIDs = await fetchVisibleSlideIDs(deck);
+    if (window.SlidesOffline) SlidesOffline.sync(slideIDs);
     applyOutsideColor();
     // Re-render of the current slide below will overwrite the title with
     // the slide's, so this just ensures the tab name updates immediately
@@ -664,18 +683,27 @@ function ensureSlideEvents() {
     if (!payload || typeof payload.index !== 'number') return;
     if (payload.ts && payload.ts <= lastRemoteTs) return;
     lastRemoteTs = payload.ts || 0;
-    document.body.classList.toggle('is-blank', !!payload.blank);
-    const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
-    const targetStep  = payload.step || 0;
-    applyingRemoteGoto = true;
-    if (targetSlide !== cur) {
-      cur = targetSlide;
-      showCurrent({ targetStep }).finally(() => { applyingRemoteGoto = false; });
-    } else {
-      applyRemoteStep(targetStep);
-      applyingRemoteGoto = false;
-    }
+    // Offline-ready mode already applied this move locally (ours, or relayed
+    // by another tab); a late echo must not drag the slide back.
+    if (window.SlidesOffline && SlidesOffline.isEcho(payload)) return;
+    applyGoto(payload);
   });
+}
+
+// applyGoto follows a position produced elsewhere: the server's goto stream,
+// or another tab of this browser in offline-ready mode.
+function applyGoto(payload) {
+  document.body.classList.toggle('is-blank', !!payload.blank);
+  const targetSlide = clamp(payload.index, 0, Math.max(0, slideIDs.length - 1));
+  const targetStep  = payload.step || 0;
+  applyingRemoteGoto = true;
+  if (targetSlide !== cur) {
+    cur = targetSlide;
+    showCurrent({ targetStep }).finally(() => { applyingRemoteGoto = false; });
+  } else {
+    applyRemoteStep(targetStep);
+    applyingRemoteGoto = false;
+  }
 }
 
 async function applyRemoteStep(targetStep) {
@@ -693,6 +721,18 @@ async function applyRemoteStep(targetStep) {
 
 async function broadcastGoto(index, step) {
   if (!canPresent || applyingRemoteGoto) return;
+  // Offline-ready mode: queue it (latest wins, retried until the server
+  // takes it) and relay it to this browser's other tabs right away.
+  if (window.SlidesOffline && SlidesOffline.active()) {
+    SlidesOffline.send({ index, step: step || 0, blank: false }, (s, signal) =>
+      SlidesAuth.authedFetch('/api/slide/goto', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ index: s.index, step: s.step }),
+        signal,
+      }));
+    return;
+  }
   try {
     await SlidesAuth.authedFetch('/api/slide/goto', {
       method: 'POST',
@@ -847,10 +887,15 @@ function ensureTerminalEvents() {
     let payload = null;
     try { payload = JSON.parse(e.data); } catch { return; }
     if (!payload || !payload.slideId || !payload.elId) return;
-    findTerminalBoxes(payload.slideId, payload.elId).forEach(box => {
-      const showExit = box.dataset.showExit === '1';
-      replayTerminalOutput(box, { showExit });
-    });
+    // The server persists (and announces) a run before it sends "done" to the
+    // tab that started it: that tab paints its own ending, so a replay here
+    // would show "[exit N]" twice.
+    if (!localTerminalRuns.has(payload.slideId + ':' + payload.elId)) {
+      findTerminalBoxes(payload.slideId, payload.elId).forEach(box => {
+        const showExit = box.dataset.showExit === '1';
+        replayTerminalOutput(box, { showExit, fresh: true });
+      });
+    }
     refreshFromTerminalCodes(payload.slideId, payload.elId);
     if (payload.context) refreshFromContextCodes(payload.context);
   });
@@ -1381,14 +1426,14 @@ function wireTerminals(root) {
     let running = false;
     let abortCtrl = null;
 
-    const writeStatus = (text, color) => {
+    const writeStatus = (text, color, record = true) => {
       const d = document.createElement('div');
       d.style.color = color || '#bbb';
       d.style.opacity = '.85';
       d.textContent = text;
       out.appendChild(d);
       box.scrollTop = box.scrollHeight;
-      recordLine('status', text, color || '#bbb');
+      if (record) recordLine('status', text, color || '#bbb');
     };
 
     const restore = async (path) => {
@@ -1459,9 +1504,9 @@ function wireTerminals(root) {
         }
       }
 
-      const finish = async (label, color, exitCode) => {
+      const finish = async (label, color, exitCode, record = true) => {
         if (splicePath) await restore(splicePath);
-        if (label) writeStatus(label, color);
+        if (label) writeStatus(label, color, record);
         // Persist the run so it can be replayed on next visit / on print.
         termSaveOutput(slideID, elID, runLines, exitCode);
         running = false;
@@ -1501,7 +1546,8 @@ function wireTerminals(root) {
           recordLine(stream, line);
         },
         onDone: code => {
-          if (showExit) finish(`[exit ${code}]`, code === 0 ? '#88ff88' : '#ff8888', code);
+          // Not recorded: replays rebuild "[exit N]" from the saved exit code.
+          if (showExit) finish(`[exit ${code}]`, code === 0 ? '#88ff88' : '#ff8888', code, false);
           else finish('', null, code);
         },
         onError: err => { finish('[error] ' + err, '#ff8888', -1); },
@@ -1668,6 +1714,9 @@ let slideCache = new Map();        // id -> Promise<{slideData, html}>
 const SLIDE_CACHE_MAX = 12;
 
 function fetchSlideBundle(id) {
+  // Offline-ready mode (O): the whole deck, assets included, is held by
+  // SlidesOffline — see /static/offline-cache.js.
+  if (window.SlidesOffline && SlidesOffline.active()) return SlidesOffline.getSlide(id);
   const hit = slideCache.get(id);
   if (hit) return hit;
   const p = Promise.all([
@@ -2103,10 +2152,18 @@ async function openMenu() {
   menuSel = clamp(cur, 0, slideIDs.length - 1);
   // Build summary lookup so we can show titles in each tile.
   let titlesByID = {};
-  try {
-    const list = await fetch('/api/slides').then(r => r.json());
-    for (const s of list) if (s && s.id) titlesByID[s.id] = s.title || '';
-  } catch {}
+  if (window.SlidesOffline && SlidesOffline.active()) {
+    // Offline-ready: titles and thumbnails come from the cache, so the
+    // picker works (and doesn't hang) without the server.
+    await Promise.all(slideIDs.map(id => SlidesOffline.getSlide(id).then(b => {
+      titlesByID[id] = (b.slideData && b.slideData.title) || '';
+    }, () => {})));
+  } else {
+    try {
+      const list = await fetch('/api/slides').then(r => r.json());
+      for (const s of list) if (s && s.id) titlesByID[s.id] = s.title || '';
+    } catch {}
+  }
   await buildMenuGrid(titlesByID);
   applyMenuFit();
   highlightMenu();
@@ -2143,9 +2200,11 @@ async function buildMenuGrid(titlesByID) {
   // renders by slide-id+mtime so it's cheap on repeat opens.
   const cw = (deck && deck.canvas && deck.canvas.width)  || 1920;
   const ch = (deck && deck.canvas && deck.canvas.height) || 1080;
+  const offline = window.SlidesOffline && SlidesOffline.active();
   const htmls = await Promise.all(slideIDs.map(id =>
-    fetch('/api/slide/render?id=' + encodeURIComponent(id))
-      .then(r => r.text())
+    (offline
+      ? SlidesOffline.getSlide(id).then(b => b.thumb)
+      : fetch('/api/slide/render?id=' + encodeURIComponent(id)).then(r => r.text()))
       .catch(() => '')
   ));
   const frag = document.createDocumentFragment();
@@ -2264,6 +2323,11 @@ window.addEventListener('keydown', e => {
   if ((e.key === 'p' || e.key === 'P') && !menuOpen) { openPresenter(); return; }
   const action = window.SlidesKeybindings && SlidesKeybindings.match(e);
   if (!action) return;
+  if (action === 'offline') {
+    e.preventDefault();
+    if (window.SlidesOffline) SlidesOffline.toggle();
+    return;
+  }
   if (menuOpen) {
     e.preventDefault();
     if (action === 'next') moveMenuSel(1);
@@ -2411,6 +2475,23 @@ document.addEventListener('click', e => {
   hideAudioConsent();
   retryAutoplay();
 }, true);
+
+// Offline-ready mode (O / ?preload): opt-in whole-deck download so the talk
+// survives a dropped connection. Inert until switched on.
+if (window.SlidesOffline) {
+  SlidesOffline.init({
+    loadLib: name => ({
+      mermaid: ensureMermaid,
+      katex: ensureKatex,
+      qrcode: ensureQRCode,
+      chart: ensureChart,
+      take: () => window.SlidesTake && SlidesTake.preload(),
+    }[name] || (() => {}))(),
+    // Another tab of this browser moved (typically the presenter window
+    // while the server is unreachable): follow it like a server goto.
+    onGoto: state => applyGoto(state),
+  });
+}
 
 loadDeck().then(maybeShowAudioConsent).then(startViewerPresence);
 
