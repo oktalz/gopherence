@@ -147,7 +147,12 @@ func Start(cfg config.Config) error {
 	// from the configured port (not cfg.Addr, which may be 0.0.0.0 or a public
 	// interface) so export works regardless of the bind address.
 	localAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Port))
-	shutdown := handlers.Register(mux, st, handlers.Options{NoAdmin: cfg.NoAdmin, LocalAddr: localAddr})
+	shutdown := handlers.Register(mux, st, handlers.Options{
+		NoAdmin:   cfg.NoAdmin,
+		LocalAddr: localAddr,
+		// Comma-separated request headers slides may use via {{header.<Name>}}.
+		ExposedHeaders: strings.Split(environment.Getenv("EXPOSED_HEADERS"), ","),
+	})
 	// Gzip is outermost so it wraps the ResponseWriter before SecurityHeaders and
 	// the mux write through it. It compresses dynamic responses; static files and
 	// the JS/CSS bundles carry their own (cached / precomputed) gzip.

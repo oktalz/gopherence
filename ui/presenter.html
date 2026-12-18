@@ -20,6 +20,7 @@
 <script src="/static/markdown.js"></script>
 <script src="/static/shared-sse.js"></script>
 <script src="/static/action-runtime.js"></script>
+<script src="/static/placeholders.js"></script>
 <script src="/static/keybindings.js"></script>
 <script src="/static/offline-cache.js"></script>
 </head>
@@ -132,6 +133,7 @@ const btnBlank       = $('btn-blank');
 
 // ─── Bootstrap ─────────────────────────────────────────────────────────────
 async function init() {
+  SlidesVars.load(); // {{user.*}} / {{header.*}} values; awaited per render
   startClock();
   loadElapsed();
   bindElapsedControls();
@@ -382,12 +384,14 @@ async function renderCurrent() {
       fetch('/api/slide/render?id=' + encodeURIComponent(id) + '&live=1').then(r => r.text()),
     ]);
   }
+  await SlidesVars.load(); // placeholder values, started in init()
   // A newer navigation started while this one fetched: let it win.
   if (token !== renderSeq) return false;
 
   document.title = (slideData && slideData.title) || (deck && deck.title) || 'Gopherence — presenter';
 
   scaler.innerHTML = html;
+  SlidesVars.fill(scaler); // before Prism
   if (window.Prism) Prism.highlightAllUnder(scaler);
   if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(scaler);
   wireRenderers(scaler);
@@ -434,6 +438,7 @@ async function renderNextThumb() {
       : await fetch('/api/slide/render?id=' + encodeURIComponent(id)).then(r => r.text());
     if (slideIDs[cur + 1] !== id) return; // moved on while fetching
     nextThumbInner.innerHTML = html;
+    SlidesVars.fill(nextThumbInner); // before Prism
     if (window.Prism) Prism.highlightAllUnder(nextThumbInner);
     if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(nextThumbInner);
     wireRenderers(nextThumbInner);

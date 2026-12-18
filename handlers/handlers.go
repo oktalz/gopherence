@@ -47,6 +47,11 @@ type Options struct {
 	// falls back to the request's own Host — but setting it makes export work
 	// correctly when the deck is also served through a reverse-http tunnel.
 	LocalAddr string
+
+	// ExposedHeaders lists request headers whose values slides may show or
+	// splice into admin runs via {{header.<Name>}} (see placeholders.go).
+	// Credential headers are dropped even if listed.
+	ExposedHeaders []string
 }
 
 type deps struct {
@@ -59,6 +64,14 @@ type deps struct {
 
 	// noAdmin mirrors Options.NoAdmin; checked by the auth middleware.
 	noAdmin bool
+
+	// exposedHeaders is the canonicalised Options.ExposedHeaders allowlist.
+	exposedHeaders []string
+
+	// workspaces holds the per-identity unique-session workspaces, keyed by
+	// workspaceKey (see workspaces.go). Live until the process exits.
+	wsMu       sync.Mutex
+	workspaces map[string]*workspace
 
 	// snapshots holds the original file contents (keyed by absolute path) the
 	// first time a splice modifies them, so /api/code/restore can put them back.
@@ -387,6 +400,8 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		shutdownCtx:    ctx,
 		shutdownCancel: cancel,
 		noAdmin:        opts.NoAdmin,
+		exposedHeaders: normalizeExposedHeaders(opts.ExposedHeaders),
+		workspaces:     map[string]*workspace{},
 		snapshots:      map[string][]byte{},
 		tokens:         map[string]authToken{},
 		runs:           map[string]TerminalRun{},
@@ -995,7 +1010,18 @@ func (d *deps) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	display, image := d.adminIdentity(name)
-	writeJSON(w, map[string]string{"username": name, "displayName": display, "image": image})
+	_, role, _ := d.identityFromRequest(r)
+	// Per-session values: never let a cache (browser, proxy, offline mode)
+	// hand one person's identity to another.
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, map[string]any{
+		"username":    name,
+		"displayName": display,
+		"image":       image,
+		"role":        role,
+		// vars feeds {{user.*}} / {{header.*}} slide placeholders.
+		"vars": d.placeholderVars(r),
+	})
 }
 
 // adminIdentity returns the configured display name and avatar URL for a named
@@ -2174,6 +2200,12 @@ func pathInRoot(root *os.Root, p string) (string, bool) {
 // style messages instead of halting the run.
 func rootOpenHandler(root *os.Root) interp.OpenHandlerFunc {
 	return func(ctx context.Context, path string, flag int, perm os.FileMode) (io.ReadWriteCloser, error) {
+		// /dev/null is the one path outside the root a script may open: it
+		// can't leak or change anything, and `>/dev/null` / `</dev/null` are
+		// everywhere (a refused open fails the whole command silently).
+		if path == os.DevNull {
+			return os.OpenFile(os.DevNull, flag, 0)
+		}
 		hc := interp.HandlerCtx(ctx)
 		full := path
 		if full != "" && !filepath.IsAbs(full) {
@@ -2314,9 +2346,23 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 		Content   string `json:"content"`
 		StartLine int    `json:"startLine"`
 		Lines     int    `json:"lines"`
+		// Placeholders: the code element opted into session placeholders.
+		Placeholders bool `json:"placeholders"`
 	}
 	if !decodeJSON(w, r, maxBodyLarge, &req) {
 		return
+	}
+	// Unique sessions never write the shared assets: runs carry their code
+	// (runTerminal's Splice). Only a tab with a stale deck gets here.
+	if _, on := d.uniqueSession(); on {
+		http.Error(w, "unique sessions are enabled for this deck: reload the page", http.StatusConflict)
+		return
+	}
+	// Spliced code is about to run: for an opted-in code element, fill
+	// {{user.*}} / {{header.*}} from the caller's session. The stashed
+	// original keeps the raw tokens.
+	if req.Placeholders {
+		req.Content, _ = expandPlaceholders(req.Content, d.placeholderVars(r))
 	}
 	rel, err := resolveAssetPath(req.Path)
 	if err != nil {
@@ -2345,29 +2391,7 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 	}
 	d.snapMu.Unlock()
 
-	var newContent []byte
-	if req.StartLine > 0 && req.Lines > 0 && readErr == nil {
-		lines := strings.Split(string(original), "\n")
-		start := req.StartLine - 1
-		if start < 0 {
-			start = 0
-		}
-		if start > len(lines) {
-			start = len(lines)
-		}
-		end := start + req.Lines
-		if end > len(lines) {
-			end = len(lines)
-		}
-		replacement := strings.Split(req.Content, "\n")
-		out := make([]string, 0, len(lines)-(end-start)+len(replacement))
-		out = append(out, lines[:start]...)
-		out = append(out, replacement...)
-		out = append(out, lines[end:]...)
-		newContent = []byte(strings.Join(out, "\n"))
-	} else {
-		newContent = []byte(req.Content)
-	}
+	newContent := splicedBytes(original, readErr == nil, req.Content, req.StartLine, req.Lines)
 
 	if dir := filepath.Dir(rel); dir != "" && dir != "." {
 		if err := root.MkdirAll(dir, 0755); err != nil {
@@ -2380,6 +2404,24 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "bytes": len(newContent)})
+}
+
+// splicedBytes returns the file content after splicing content into it:
+// with a line window (startLine 1-based, lines > 0) on an existing file only
+// that range is replaced, otherwise content becomes the whole file.
+func splicedBytes(original []byte, exists bool, content string, startLine, lines int) []byte {
+	if startLine <= 0 || lines <= 0 || !exists {
+		return []byte(content)
+	}
+	ls := strings.Split(string(original), "\n")
+	start := min(max(startLine-1, 0), len(ls))
+	end := min(start+lines, len(ls))
+	replacement := strings.Split(content, "\n")
+	out := make([]string, 0, len(ls)-(end-start)+len(replacement))
+	out = append(out, ls[:start]...)
+	out = append(out, replacement...)
+	out = append(out, ls[end:]...)
+	return []byte(strings.Join(out, "\n"))
 }
 
 // restoreCode writes the stashed original bytes back to a path and drops the
@@ -2643,9 +2685,58 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		ElID    string `json:"elId"`
 		UseTmp  bool   `json:"useTmp"`
 		Context string `json:"context"`
+		// Private marks a run as personal to the caller (the client sets it
+		// when it spliced placeholder-bearing code first): its output is
+		// neither broadcast to other tabs nor persisted.
+		Private bool `json:"private"`
+		// Placeholders: the terminal element opted into session
+		// placeholders, so tokens in command/prepare/cleanup are expanded.
+		Placeholders bool `json:"placeholders"`
+		// Splice, when set, runs isolated: the assets folder holding Cwd and
+		// Splice.Path is copied to a throwaway dir, the code is written into
+		// the copy, and the run happens there. The shared assets file is never
+		// touched, so concurrent runs (different admins, different values)
+		// cannot see each other's code. Always private. Not with UseTmp.
+		Splice *isolatedSplice `json:"splice"`
 	}
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
+	}
+	// Expand {{user.*}} / {{header.*}} from the caller's own session, only
+	// for opted-in terminals (literal braces stay literal otherwise). Any
+	// token makes the run private: its output is specific to this admin.
+	if req.Placeholders {
+		vars := d.placeholderVars(r)
+		var f1, f2, f3 bool
+		req.Command, f1 = expandPlaceholders(req.Command, vars)
+		req.Prepare, f2 = expandPlaceholders(req.Prepare, vars)
+		req.Cleanup, f3 = expandPlaceholders(req.Cleanup, vars)
+		req.Private = req.Private || f1 || f2 || f3
+	}
+	// Unique sessions: every run happens in the caller's own workspace and
+	// is private. ws is nil when the deck doesn't enable them.
+	ws, err := d.workspaceFor(r, true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	if ws != nil {
+		req.Private = true
+		_ = ws.sync(d.st.AssetsRoot().FS()) // pull in author edits to assets/
+	}
+	if req.Splice != nil {
+		if req.UseTmp && ws == nil {
+			http.Error(w, "splice: not supported with useTmp", http.StatusBadRequest)
+			return
+		}
+		req.Private = true
+		if req.Splice.Placeholders {
+			req.Splice.Content, _ = expandPlaceholders(req.Splice.Content, d.placeholderVars(r))
+		}
+	}
+	persistRun := d.persistRun
+	if req.Private {
+		persistRun = func(string, string, string, []TerminalLine, int) {}
 	}
 	if strings.TrimSpace(req.Command) == "" {
 		http.Error(w, "empty command", http.StatusBadRequest)
@@ -2675,8 +2766,10 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 				sseWrite(w, flusher, "error", "invalid context name (allowed: letters, digits, dot, dash, underscore; max 64 chars)")
 				return
 			}
-			rootDir, err := d.ensureTmpRoot()
-			if err != nil {
+			rootDir := ""
+			if ws != nil {
+				rootDir = ws.ctx // this identity's own named contexts
+			} else if rootDir, err = d.ensureTmpRoot(); err != nil {
 				sseWrite(w, flusher, "error", "tmp dir: "+err.Error())
 				return
 			}
@@ -2704,14 +2797,41 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		if req.Context == "" {
 			d.tmpDirs = append(d.tmpDirs, tmpPath)
 		}
-		if req.SlideID != "" && req.ElID != "" {
+		if req.SlideID != "" && req.ElID != "" && ws == nil {
 			d.tmpCurrent[req.SlideID+":"+req.ElID] = tmpPath
 		}
 		d.tmpMu.Unlock()
+		if ws != nil && req.SlideID != "" && req.ElID != "" {
+			ws.setCurrent(req.SlideID+":"+req.ElID, tmpPath)
+		}
 		log.Printf("slides: useTmp run slide=%s el=%s ctx=%q cwd=%s -> %s", req.SlideID, req.ElID, req.Context, req.Cwd, tmpPath)
 		root = r2
+	} else if ws != nil {
+		root = ws.assets // the identity's own copy of assets/
+	} else if req.Splice != nil {
+		r2, cwd, err := d.isolatedRunDir(req.Cwd, req.Splice)
+		if err != nil {
+			sseWrite(w, flusher, "error", "isolated run: "+err.Error())
+			return
+		}
+		defer func() {
+			name := r2.Name()
+			r2.Close()
+			_ = os.RemoveAll(name)
+		}()
+		root, req.Cwd = r2, cwd
 	} else {
 		root = d.st.AssetsRoot()
+	}
+	// Unique session: spliced code goes into the workspace's assets copy
+	// (where the shared flow would have written assets/) for this run only.
+	if ws != nil && req.Splice != nil {
+		restore, err := ws.spliceInto(req.Splice)
+		if err != nil {
+			sseWrite(w, flusher, "error", "splice: "+err.Error())
+			return
+		}
+		defer restore()
 	}
 	workDir := root.Name()
 	if req.Cwd != "" {
@@ -2734,7 +2854,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	// in-progress output, not just the final reconciliation.
 	var capMu sync.Mutex
 	captured := make([]TerminalLine, 0, 64)
-	live := req.SlideID != "" && req.ElID != ""
+	live := req.SlideID != "" && req.ElID != "" && !req.Private
 	// Lines for other tabs are batched: capture queues them and
 	// flushLive broadcasts whatever is queued as one "lines" event. A
 	// 10k-line burst becomes a few hundred frames per subscriber instead of
@@ -2772,7 +2892,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		sseWriteJSON(w, flusher, "stderr", map[string]string{"line": "parse error: " + err.Error()})
 		capture("stderr", "parse error: "+err.Error())
-		d.persistRun(req.SlideID, req.ElID, req.Context, captured, 2)
+		persistRun(req.SlideID, req.ElID, req.Context, captured, 2)
 		sseWriteJSON(w, flusher, "done", map[string]int{"code": 2})
 		return
 	}
@@ -2845,7 +2965,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		sseWriteJSON(w, flusher, "stderr", map[string]string{"line": "init error: " + err.Error()})
 		capture("stderr", "init error: "+err.Error())
-		d.persistRun(req.SlideID, req.ElID, req.Context, captured, 2)
+		persistRun(req.SlideID, req.ElID, req.Context, captured, 2)
 		sseWriteJSON(w, flusher, "done", map[string]int{"code": 2})
 		return
 	}
@@ -2905,7 +3025,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	if live {
 		flushLive()
 	}
-	d.persistRun(req.SlideID, req.ElID, req.Context, captured, exitCode)
+	persistRun(req.SlideID, req.ElID, req.Context, captured, exitCode)
 
 	// 3) Teardown — same shell session, output discarded. Runs even if the
 	// command failed or the client already disconnected (runCtx is cancelled on
@@ -3008,7 +3128,13 @@ func (d *deps) getContextFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing context or path", http.StatusBadRequest)
 		return
 	}
-	b, err := d.readContextFile(context, path)
+	var b []byte
+	var err error
+	if ws, on := d.readWorkspace(r); on {
+		b, err = d.readUnder(ws.contextDir(context), path)
+	} else {
+		b, err = d.readContextFile(context, path)
+	}
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -3030,7 +3156,13 @@ func (d *deps) getTerminalFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing slideId, terminalElId, or path", http.StatusBadRequest)
 		return
 	}
-	b, err := d.readTerminalFile(slideID, terminalElID, path)
+	var b []byte
+	var err error
+	if ws, on := d.readWorkspace(r); on {
+		b, err = d.readUnder(ws.terminalDir(slideID, terminalElID), path)
+	} else {
+		b, err = d.readTerminalFile(slideID, terminalElID, path)
+	}
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
@@ -3134,9 +3266,14 @@ func (d *deps) listTerminalFiles(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing slideId or terminalElId", http.StatusBadRequest)
 		return
 	}
-	d.tmpMu.Lock()
-	tmpPath := d.tmpCurrent[slideID+":"+terminalElID]
-	d.tmpMu.Unlock()
+	var tmpPath string
+	if ws, on := d.readWorkspace(r); on {
+		tmpPath = ws.terminalDir(slideID, terminalElID)
+	} else {
+		d.tmpMu.Lock()
+		tmpPath = d.tmpCurrent[slideID+":"+terminalElID]
+		d.tmpMu.Unlock()
+	}
 	if tmpPath == "" {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, []dynamicFile{})
@@ -3160,6 +3297,12 @@ func (d *deps) listContextFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	root := d.contextRootForList()
+	if ws, on := d.readWorkspace(r); on {
+		root = ""
+		if ws != nil {
+			root = ws.ctx
+		}
+	}
 	if root == "" {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, []dynamicFile{})
@@ -3299,6 +3442,12 @@ func (d *deps) getTerminalOutput(w http.ResponseWriter, r *http.Request) {
 	elID := r.URL.Query().Get("el")
 	if slideID == "" || elID == "" {
 		http.Error(w, "slide and el required", http.StatusBadRequest)
+		return
+	}
+	// Unique sessions: runs are private, so there is no shared replay; an
+	// old shared run from before the setting was enabled must not leak in.
+	if _, on := d.uniqueSession(); on {
+		writeJSON(w, nil)
 		return
 	}
 	d.runMu.RLock()

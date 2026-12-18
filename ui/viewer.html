@@ -29,6 +29,7 @@
 <script src="/static/viewer-boot.js"></script>
 <script src="/static/shared-sse.js"></script>
 <script src="/static/action-runtime.js"></script>
+<script src="/static/placeholders.js"></script>
 <script src="/static/keybindings.js"></script>
 <script src="/static/mermaid-render.js"></script>
 <script src="/static/take-render.js"></script>
@@ -352,8 +353,12 @@ async function loadDeck() {
   } catch {
     canPresent = !!SlidesAuth.getToken();
   }
+  // Session values for {{user.*}} / {{header.*}} placeholders; fetched in
+  // parallel with the deck, awaited before the first slide paints.
+  const varsReady = SlidesVars.load();
   deck = await fetch('/api/deck').then(r => r.json());
   slideIDs = await fetchVisibleSlideIDs(deck);
+  await varsReady;
   if (window.SlidesOffline) SlidesOffline.sync(slideIDs);
   // Show the deck title up front; showCurrent() will refine it to the
   // slide title once the first slide loads.
@@ -802,7 +807,7 @@ function refreshFromContextCodes(context) {
     if (!codeEl) return;
     const url = '/api/code/context-file?context=' + encodeURIComponent(context)
       + '&path=' + encodeURIComponent(file);
-    (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)(url).then(r => {
+    (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)(url, { headers: SlidesVars.identityHeaders() }).then(r => {
       if (!r.ok) return null;
       return r.text();
     }).then(text => {
@@ -816,6 +821,7 @@ function refreshFromContextCodes(context) {
         if (linesN > 0 && start + linesN < end) end = start + linesN;
         newText = lines.slice(start, end).join('\n');
       }
+      if (node.dataset.placeholders === '1' && SlidesVars.has(newText)) { newText = SlidesVars.expand(newText); node.dataset.personal = '1'; }
       if (codeEl.textContent !== newText) {
         codeEl.textContent = newText;
         if (window.Prism) Prism.highlightElement(codeEl);
@@ -839,7 +845,7 @@ function refreshFromTerminalCodes(slideID, terminalElID) {
     const url = '/api/code/terminal-file?slideId=' + encodeURIComponent(slideID)
       + '&terminalElId=' + encodeURIComponent(terminalElID)
       + '&path=' + encodeURIComponent(file);
-    (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)(url).then(r => {
+    (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)(url, { headers: SlidesVars.identityHeaders() }).then(r => {
       if (!r.ok) return null;
       return r.text();
     }).then(text => {
@@ -853,6 +859,7 @@ function refreshFromTerminalCodes(slideID, terminalElID) {
         if (linesN > 0 && start + linesN < end) end = start + linesN;
         newText = lines.slice(start, end).join('\n');
       }
+      if (node.dataset.placeholders === '1' && SlidesVars.has(newText)) { newText = SlidesVars.expand(newText); node.dataset.personal = '1'; }
       if (codeEl.textContent !== newText) {
         codeEl.textContent = newText;
         if (window.Prism) Prism.highlightElement(codeEl);
@@ -1465,9 +1472,23 @@ function wireTerminals(root) {
       runLines = [];
       localTerminalRuns.add(slideID + ':' + elID);
 
+      // privateRun: output is specific to this session (placeholders), so
+      // it is neither broadcast nor saved. The server also forces this when
+      // it expands a token in the command itself.
+      // Tokens count only when the terminal opted in (data-placeholders).
+      const termOpted = elWrap.dataset.placeholders === '1';
+      // Deck-wide unique sessions: every run happens in this identity's own
+      // workspace on the server and is private to this tab.
+      const unique = !!(deck && deck.uniqueSession && deck.uniqueSession.enabled);
+      let privateRun = unique || (termOpted && (SlidesVars.has(cmd) || SlidesVars.has(prepare) || SlidesVars.has(cleanup)));
+
       // Optional pre-step: splice the current source of a referenced code
       // element into a file. Determine target path + line range.
       let splicePath = '';
+      // isolatedSplice: personal runs ship the code with the run request; the
+      // server runs it in a throwaway copy of the folder, so concurrent runs
+      // with different session values never share the assets file.
+      let isolatedSplice = null;
       if (useCodeID) {
         const code = findCodeByID(useCodeID);
         if (!code) {
@@ -1477,6 +1498,8 @@ function wireTerminals(root) {
           return;
         }
         splicePath = targetFileOverride || (code.dynamic ? code.file : '');
+        // Code showing session placeholders makes this run personal.
+        if (code.node.dataset.personal === '1') privateRun = true;
         if (!splicePath) {
           writeStatus('[splice] no target file (set "Target file" or use a dynamic code element)', '#ff8888');
           running = false;
@@ -1488,11 +1511,16 @@ function wireTerminals(root) {
           content: code.source,
           startLine: code.dynamic ? (code.startLine || 0) : 0,
           lines:     code.dynamic ? (code.lines || 0) : 0,
+          placeholders: code.node.dataset.placeholders === '1',
         };
-        try {
+        if (unique || ((body.placeholders || termOpted) && !useTmp)) {
+          isolatedSplice = body;
+          privateRun = true;
+          splicePath = ''; // nothing written to assets → nothing to restore
+        } else try {
           const r = await SlidesAuth.authedFetch('/api/code/splice', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...SlidesVars.identityHeaders() },
             body: JSON.stringify(body),
           });
           if (!r.ok) throw new Error(await r.text());
@@ -1508,7 +1536,14 @@ function wireTerminals(root) {
         if (splicePath) await restore(splicePath);
         if (label) writeStatus(label, color, record);
         // Persist the run so it can be replayed on next visit / on print.
-        termSaveOutput(slideID, elID, runLines, exitCode);
+        // Personal runs stay in this tab only.
+        if (!privateRun) termSaveOutput(slideID, elID, runLines, exitCode);
+        else {
+          // No broadcast for private runs, so refresh code elements bound to
+          // this terminal / context here (the SSE "run" event won't come).
+          refreshFromTerminalCodes(slideID, elID);
+          if (tmpContext) refreshFromContextCodes(tmpContext);
+        }
         running = false;
         btn.textContent = '▶ Run';
         localTerminalRuns.delete(slideID + ':' + elID);
@@ -1528,12 +1563,13 @@ function wireTerminals(root) {
           return;
         }
         runCmd = code.source || '';
+        if (code.node.dataset.personal === '1') privateRun = true;
       }
 
       // Lines arrive in bursts (the server flushes per tick): scroll once per
       // frame, not per line — reading scrollHeight forces a layout each time.
       let scrollQueued = false;
-      abortCtrl = streamRun(runCmd, cwd, { slideID, elID, useTmp, tmpContext, prepare, cleanup }, {
+      abortCtrl = streamRun(runCmd, cwd, { slideID, elID, useTmp, tmpContext, prepare, cleanup, privateRun, placeholders: termOpted, splice: isolatedSplice }, {
         onLine: (line, stream) => {
           const d = document.createElement('div');
           if (stream === 'stderr') d.style.color = '#ff8888';
@@ -1570,7 +1606,7 @@ function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
   const ctrl = new AbortController();
   SlidesAuth.authedFetch('/api/terminal/run', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...SlidesVars.identityHeaders() },
     body: JSON.stringify({
       command, cwd: cwd || '',
       prepare: (ids && ids.prepare) || '',
@@ -1579,6 +1615,9 @@ function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
       elId:    (ids && ids.elID) || '',
       useTmp:  !!(ids && ids.useTmp),
       context: (ids && ids.tmpContext) || '',
+      private: !!(ids && ids.privateRun),
+      placeholders: !!(ids && ids.placeholders),
+      splice: (ids && ids.splice) || undefined,
     }),
     signal: ctrl.signal,
   }).then(async resp => {
@@ -1823,6 +1862,7 @@ async function renderCurrent(opts = {}) {
   // hasn't granted the gesture yet — the consent click re-runs it against
   // activeScaler. Native-autoplay media is handled by the browser as usual.
   scheduleDelayedAutoplay(wrap);
+  SlidesVars.fill(inactiveScaler); // before Prism: tokens may span tokens
   if (window.Prism) Prism.highlightAllUnder(inactiveScaler);
   if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(inactiveScaler);
   wireEditableCodes(inactiveScaler);

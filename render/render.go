@@ -543,8 +543,17 @@ func vJustify(align string) string {
 	}
 }
 
+// writePlaceholdersAttr marks an element that opted into session
+// placeholders; ui/static/placeholders.js fills only marked elements.
+func writePlaceholdersAttr(b io.Writer, on bool) {
+	if on {
+		_, _ = io.WriteString(b, ` data-placeholders="1"`)
+	}
+}
+
 func renderText(b io.Writer, d model.Deck, el model.Element, c model.TextContent) {
 	_, _ = io.WriteString(b, `<div class="el el-text"`)
+	writePlaceholdersAttr(b, c.Placeholders)
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` style="`)
 	writeElementStyle(b, el)
@@ -1058,6 +1067,7 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 		_, _ = io.WriteString(b, sanitizeThemeName(c.Theme))
 	}
 	_, _ = io.WriteString(b, `"`)
+	writePlaceholdersAttr(b, c.Placeholders)
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` data-file="`)
 	writeEsc(b, c.File)
@@ -1654,6 +1664,7 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	}
 
 	_, _ = io.WriteString(b, `<div class="el el-terminal"`)
+	writePlaceholdersAttr(b, c.Placeholders)
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` style="`)
 	writeElementStyle(b, el)

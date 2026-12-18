@@ -41,6 +41,12 @@ type Deck struct {
 	// ephemeral root (pre-feature behavior).
 	TempContext *TempContext `json:"tempContext,omitempty"`
 
+	// UniqueSession, when Enabled, gives every identity its own private
+	// workspace: a copy of assets/ plus its own named tmp contexts. All
+	// terminal runs then happen in the caller's workspace and stay private
+	// (no broadcast, no replay). Nil / disabled keeps the shared behaviour.
+	UniqueSession *UniqueSession `json:"uniqueSession,omitempty"`
+
 	// Root is the local filesystem path to the deck directory. It is populated
 	// at runtime and never persisted to JSON.
 	Root string `json:"-"`
@@ -90,6 +96,10 @@ func (d Deck) Clone() Deck {
 	if d.TempContext != nil {
 		tc := *d.TempContext
 		out.TempContext = &tc
+	}
+	if d.UniqueSession != nil {
+		us := *d.UniqueSession
+		out.UniqueSession = &us
 	}
 	return out
 }
@@ -177,6 +187,24 @@ func (d Deck) ViewerAuthMode() string {
 // the server on first use under persistent mode and written back into deck.json
 // so subsequent boots find the same dir. Empty when no persistent root has
 // been allocated yet.
+// UniqueSession configures per-identity workspaces (see Deck.UniqueSession).
+//
+//   - Header empty: one workspace per user — the logged-in username, or in
+//     --no-admin mode the email the browser sends.
+//   - Header set (e.g. "X-Remote-User"): one workspace per distinct value of
+//     that request header, for decks behind an authenticating proxy.
+//
+// Workspaces live until the server process exits.
+type UniqueSession struct {
+	Enabled bool   `json:"enabled"`
+	Header  string `json:"header,omitempty"`
+}
+
+// UniqueSessionEnabled reports whether per-identity workspaces are on.
+func (d Deck) UniqueSessionEnabled() bool {
+	return d.UniqueSession != nil && d.UniqueSession.Enabled
+}
+
 type TempContext struct {
 	Persistent bool   `json:"persistent"`
 	ID         string `json:"id,omitempty"`
@@ -449,6 +477,11 @@ type TextContent struct {
 	Bold        bool   `json:"bold,omitempty"`
 	Italic      bool   `json:"italic,omitempty"`
 	IsPlaintext bool   `json:"isPlaintext,omitempty"`
+	// Placeholders opts this element into session placeholders
+	// ({{user.name}}, {{header.X-Foo}}, ...; see handlers/placeholders.go).
+	// Off by default so literal braces (Go templates, Helm, Mustache) are
+	// shown as written.
+	Placeholders bool `json:"placeholders,omitempty"`
 }
 
 type ImageContent struct {
@@ -631,6 +664,12 @@ type CodeContent struct {
 	// element display them. Takes precedence over FromTerminalID. Requires
 	// Dynamic=true.
 	FromContext string `json:"fromContext,omitempty"`
+	// Placeholders opts this code element into session placeholders
+	// ({{user.name}}, {{header.X-Foo}}, ...; see handlers/placeholders.go).
+	// When set, a run that splices this code fills them from the admin's
+	// session (and is private). Off by default so literal braces (Go templates, Helm, Mustache) are
+	// shown as written.
+	Placeholders bool `json:"placeholders,omitempty"`
 }
 
 type EmbedContent struct {
@@ -1129,6 +1168,13 @@ type TerminalContent struct {
 	Background    string `json:"background,omitempty"`
 	Color         string `json:"color,omitempty"`
 	UseCodeID     string `json:"useCodeId,omitempty"`         // id of code element to splice before run
+	// Placeholders opts this terminal into session placeholders
+	// ({{user.name}}, {{header.X-Foo}}, ...; see handlers/placeholders.go).
+	// Expands them in command/prepare/cleanup from the admin's session at
+	// run time (and keeps that run private). Off by default so literal braces (Go templates, Helm, Mustache) are
+	// shown as written.
+	Placeholders bool `json:"placeholders,omitempty"`
+
 	TargetFile    string `json:"targetFile,omitempty"`        // override file path (relative to deck); falls back to code's file when dynamic
 	// CommandFromCodeID, when set, makes the terminal read its command at run
 	// time from the current source of the referenced code element (looked up on

@@ -196,7 +196,11 @@
 -->
 <!--SLIDES-->
 
+<script src="/static/placeholders.js"></script>
 <script>
+// Exports are not tied to a viewer: {{user.*}} / {{header.*}} placeholders
+// render their fallbacks. Runs before Prism's DOMContentLoaded highlight.
+if (window.SlidesVars) { SlidesVars.load({ anonymous: true }); SlidesVars.fill(document.body); }
 // Per-element code themes — load any scoped Prism stylesheets referenced by
 // the rendered slides before letting Prism highlight (the global theme is
 // already loaded; scoped ones override it only on elements that opted in).

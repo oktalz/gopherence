@@ -1613,12 +1613,12 @@ async function applyRemoteDeckChange() {
 // Stream a server-side command via SSE. Calls onLine(text, stream) for every
 // stdout/stderr line, onDone(exitCode) at end, onError(message) on transport
 // failure. Returns an AbortController so callers can cancel.
-function runTerminalCommand(command, cwd, { onLine, onDone, onError, useTmp, context, prepare, cleanup } = {}) {
+function runTerminalCommand(command, cwd, { onLine, onDone, onError, useTmp, context, prepare, cleanup, placeholders } = {}) {
   const ctrl = new AbortController();
   (window.SlidesAuth ? SlidesAuth.authedFetch : fetch)('/api/terminal/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command, cwd: cwd || '', useTmp: !!useTmp, context: context || '', prepare: prepare || '', cleanup: cleanup || '' }),
+    body: JSON.stringify({ command, cwd: cwd || '', useTmp: !!useTmp, context: context || '', prepare: prepare || '', cleanup: cleanup || '', placeholders: !!placeholders }),
     signal: ctrl.signal,
   }).then(async resp => {
     if (!resp.ok) {
@@ -6501,6 +6501,12 @@ function deckSettingsHTML(d) {
           <span id="d-tc-status" class="empty-msg" style="margin:0">${d.tempContext && d.tempContext.id ? 'current id: ' + escHTML(d.tempContext.id) : 'no folder allocated yet'}</span>
         </div>
       </div></div>
+      <div class="row" style="margin-top:10px"><div style="flex:1">
+        <label><input type="checkbox" id="d-us-on" ${d.uniqueSession && d.uniqueSession.enabled ? 'checked' : ''}> Unique session per user</label>
+        <div class="empty-msg">Each user gets a private copy of <code>assets/</code> and their own named tmp contexts, kept until the server stops. Every terminal run happens there and is visible only to the person who ran it (no broadcast, no replay), so admins never clash.</div>
+        <label style="margin-top:6px">Identify users by header (optional)</label>
+        <input id="d-us-header" placeholder="empty: logged-in user · e.g. X-Remote-User" value="${escHTML((d.uniqueSession && d.uniqueSession.header) || '')}">
+      </div></div>
     </section>
     <section class="deck-tab-sec" data-deck-sec="diagrams" ${tab === 'diagrams' ? '' : 'hidden'}>
       <div class="row" style="margin-top:6px">
@@ -6675,6 +6681,15 @@ function wireDeckSettings() {
   }
   $('d-canvas-size').onchange = () => rescaleCanvasFromPicker(d);
   $('d-show-num').onchange = () => { d.showSlideNumbers = $('d-show-num').checked; markDirty(); };
+  const syncUniqueSession = () => {
+    const on = $('d-us-on').checked;
+    const header = $('d-us-header').value.trim();
+    if (!on && !header) delete d.uniqueSession;
+    else d.uniqueSession = header ? { enabled: on, header } : { enabled: on };
+    markDirty();
+  };
+  $('d-us-on').onchange = syncUniqueSession;
+  $('d-us-header').oninput = syncUniqueSession;
   $('d-tc-persist').onchange = () => {
     // Preserve the existing id when toggling so flipping back on still
     // points at the same folder. Strip the wrapper entirely when the user
@@ -7007,6 +7022,7 @@ function contentEditorHTML(el) {
           Plaintext
         </label>
       </label>
+      <div style="margin-top:4px"><label title="Fill {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code></label></div>
       <textarea id="c-md" style="margin-top:4px;overflow:hidden;resize:none;">${escHTML(c.markdown || '')}</textarea>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, 'e.g. 64px')}</div>
@@ -7283,6 +7299,7 @@ function contentEditorHTML(el) {
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-copy" ${c.copy ? 'checked' : ''}> Copy button (copy code to clipboard)</label>
       </div>
+      <div style="margin-top:6px"><label title="Fill {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> (a Run that splices this code uses your values)</label></div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-scroll-end" ${c.scrollToEnd ? 'checked' : ''}> Scroll to end on load (show last lines)</label>
       </div>
@@ -7473,6 +7490,7 @@ function contentEditorHTML(el) {
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-usetmp" ${c.useTmp ? 'checked' : ''}> Run in fresh <code>/tmp/slides-&lt;id&gt;</code> (cwd is relative to it)</label>
       </div>
+      <div style="margin-top:6px"><label title="Fill {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> in command (output stays private)</label></div>
       <div style="margin-top:6px">
         <label>Shared context (optional, with useTmp): terminals with the same name share one dir under the global tmp root</label>
         <input type="text" id="c-tmpctx" value="${escAttr(c.context || '')}" placeholder="e.g. demo  —  letters/digits/._- only">
@@ -8980,6 +8998,7 @@ function wireElementInspector(el) {
       md.oninput = () => { el.content.markdown = md.value; fitMd(); markDirty(); renderElementRAF(el); };
       requestAnimationFrame(fitMd);
       $('c-plain').onchange = () => { el.content.isPlaintext = $('c-plain').checked; markDirty(); renderCanvas(); };
+      if ($('c-ph')) $('c-ph').onchange = () => { el.content.placeholders = $('c-ph').checked; markDirty(); renderCanvas(); };
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
       wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-ff', val => { el.content.fontFamily = val; markDirty(); renderCanvas(); });
@@ -9376,6 +9395,7 @@ function wireElementInspector(el) {
       wireSelectArrows('c-theme', 'c-theme-prev', 'c-theme-next');
       $('c-edit').onchange = () => { el.content.editable = $('c-edit').checked; markDirty(); renderCanvas(); };
       $('c-copy').onchange = () => { el.content.copy = $('c-copy').checked; markDirty(); renderCanvas(); };
+      if ($('c-ph')) $('c-ph').onchange = () => { el.content.placeholders = $('c-ph').checked; markDirty(); renderCanvas(); };
       $('c-scroll-end').onchange = () => { el.content.scrollToEnd = $('c-scroll-end').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-x').onchange = () => { el.content.hideScrollbarX = $('c-hide-scroll-x').checked; markDirty(); renderCanvas(); };
@@ -9501,6 +9521,7 @@ function wireElementInspector(el) {
       $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
       $('c-hide-scroll-x').onchange = () => { el.content.hideScrollbarX = $('c-hide-scroll-x').checked; markDirty(); renderCanvas(); };
       $('c-usetmp').onchange = () => { el.content.useTmp = $('c-usetmp').checked; markDirty(); renderCanvas(); };
+      if ($('c-ph')) $('c-ph').onchange = () => { el.content.placeholders = $('c-ph').checked; markDirty(); renderCanvas(); };
       $('c-tmpctx').oninput = () => { el.content.context = $('c-tmpctx').value.trim(); markDirty(); renderElementRAF(el); };
       $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
         el.content.runButtonH = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
@@ -9526,6 +9547,7 @@ function wireElementInspector(el) {
           context: el.content.context || '',
           prepare: el.content.prepare || '',
           cleanup: el.content.cleanup || '',
+          placeholders: !!el.content.placeholders,
           onLine: (line, stream) => {
             const span = document.createElement('div');
             if (stream === 'stderr') span.style.color = '#ff8888';
