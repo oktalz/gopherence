@@ -38,6 +38,8 @@ import (
 const (
 	workspaceMaxBytes = 512 << 20
 	workspaceMaxFiles = 50000
+	// workspaceMaxRuns caps the terminal runs one workspace keeps for replay.
+	workspaceMaxRuns = 256
 )
 
 type workspace struct {
@@ -49,8 +51,9 @@ type workspace struct {
 	assets *os.Root // dir/assets, kept open for the process lifetime
 
 	mu      sync.Mutex
-	stamps  map[string]wsStamp // per assets-relative file: what was last synced
-	current map[string]string  // "slide:el" → latest useTmp dir (per-workspace tmpCurrent)
+	stamps  map[string]wsStamp     // per assets-relative file: what was last synced
+	current map[string]string      // "slide:el" → latest useTmp dir (per-workspace tmpCurrent)
+	runs    map[string]TerminalRun // "slide:el" → last completed run of this workspace
 
 	// fileLocks serialise splice→run→restore per target file, so the same
 	// identity running one element from two tabs at once can't run the other
@@ -86,9 +89,14 @@ func (d *deps) workspaceKey(r *http.Request, cfg model.UniqueSession) (string, e
 		}
 		return "h:" + v, nil
 	}
-	name, _, ok := d.identityFromRequest(r)
+	name, role, ok := d.identityFromRequest(r)
 	if !ok || name == "" {
 		return "", errors.New("unique session: not logged in")
+	}
+	// Every nameless --no-admin visitor is "anonymous": one shared key would
+	// hand each of them the others' files and runs.
+	if role == "noadmin" && name == anonymousUser {
+		return "", errors.New("unique session: no user name")
 	}
 	return "u:" + strings.ToLower(name), nil
 }
@@ -325,4 +333,43 @@ func (d *deps) readUnder(dir, rel string) ([]byte, error) {
 		return nil, fs.ErrInvalid
 	}
 	return d.tmpRoots.readFile(dir, clean)
+}
+
+// saveRun keeps the last completed run of one terminal for this workspace.
+// Same signature as deps.persistRun; the context is not needed here.
+func (ws *workspace) saveRun(slideID, elID, _ string, lines []TerminalLine, exit int) {
+	if slideID == "" || elID == "" {
+		return
+	}
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if ws.runs == nil {
+		ws.runs = map[string]TerminalRun{}
+	}
+	key := slideID + ":" + elID
+	// The ids come from the request: cap the map, dropping the oldest run.
+	if _, ok := ws.runs[key]; !ok && len(ws.runs) >= workspaceMaxRuns {
+		oldest := ""
+		for k, r := range ws.runs {
+			if oldest == "" || r.Ts < ws.runs[oldest].Ts {
+				oldest = k
+			}
+		}
+		delete(ws.runs, oldest)
+	}
+	ws.runs[key] = TerminalRun{
+		SlideID: slideID,
+		ElID:    elID,
+		Lines:   append([]TerminalLine(nil), lines...),
+		Exit:    exit,
+		Ts:      time.Now().UnixMilli(),
+	}
+}
+
+// loadRun returns the last completed run of one terminal in this workspace.
+func (ws *workspace) loadRun(slideID, elID string) (TerminalRun, bool) {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	run, ok := ws.runs[slideID+":"+elID]
+	return run, ok
 }

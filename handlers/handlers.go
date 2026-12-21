@@ -2777,6 +2777,11 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	if req.Private {
 		persistRun = func(string, string, string, []TerminalLine, int) {}
 	}
+	if ws != nil {
+		// The workspace keeps its own last run per terminal, so the output is
+		// still there when this visitor comes back to the slide.
+		persistRun = ws.saveRun
+	}
 	if strings.TrimSpace(req.Command) == "" {
 		http.Error(w, "empty command", http.StatusBadRequest)
 		return
@@ -3486,6 +3491,13 @@ func (d *deps) getTerminalOutput(w http.ResponseWriter, r *http.Request) {
 	// Unique sessions: runs are private, so there is no shared replay; an
 	// old shared run from before the setting was enabled must not leak in.
 	if _, on := d.uniqueSession(); on {
+		// Only the caller's own workspace is replayed, never another visitor's.
+		if ws, err := d.workspaceFor(r, false); err == nil && ws != nil {
+			if run, ok := ws.loadRun(slideID, elID); ok {
+				writeJSON(w, run)
+				return
+			}
+		}
 		writeJSON(w, nil)
 		return
 	}

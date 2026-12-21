@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -162,9 +163,16 @@ func TestWorkspace_ContextsAndReadEndpoints(t *testing.T) {
 		t.Errorf("anonymous read of a workspace context: %d", code)
 	}
 	// Shared replay is off under unique sessions.
-	d.runs["s1:t1"] = TerminalRun{SlideID: "s1", ElID: "t1"}
-	if _, body := get("tok", "/api/terminal/output?slide=s1&el=t1"); strings.TrimSpace(body) != "null" {
+	d.runs["s9:t9"] = TerminalRun{SlideID: "s9", ElID: "t9"}
+	if _, body := get("tok", "/api/terminal/output?slide=s9&el=t9"); strings.TrimSpace(body) != "null" {
 		t.Errorf("shared replay leaked: %s", body)
+	}
+	// A session gets its own last run back, and nobody else does.
+	if _, body := get("tok", "/api/terminal/output?slide=s1&el=t1"); !strings.Contains(body, `"slideId":"s1"`) {
+		t.Errorf("own run not replayed: %s", body)
+	}
+	if _, body := get("", "/api/terminal/output?slide=s1&el=t1"); strings.TrimSpace(body) != "null" {
+		t.Errorf("run replayed to an anonymous caller: %s", body)
 	}
 }
 
@@ -229,5 +237,37 @@ func TestRunTerminal_DevNullRedirect(t *testing.T) {
 	out := wsRun(t, d, "tok", map[string]any{"command": "echo hidden >/dev/null 2>&1 && echo shown </dev/null; echo x > /etc/slides-test 2>&1 || echo blocked"})
 	if strings.Contains(out, "hidden") || !strings.Contains(out, "shown") || !strings.Contains(out, "blocked") {
 		t.Fatalf("unexpected output:\n%s", out)
+	}
+}
+
+// Nameless --no-admin visitors get no workspace: one shared "anonymous"
+// workspace would hand each of them the others' files and runs.
+func TestWorkspaceKey_NoAnonymousWorkspace(t *testing.T) {
+	d := &deps{noAdmin: true}
+	r := httptest.NewRequest(http.MethodPost, "/api/terminal/run", nil)
+	if key, err := d.workspaceKey(r, model.UniqueSession{}); err == nil {
+		t.Fatalf("anonymous visitor got workspace %q", key)
+	}
+	r.Header.Set("X-Slides-Username", "Bob")
+	if key, err := d.workspaceKey(r, model.UniqueSession{}); err != nil || key != "u:bob" {
+		t.Fatalf("named visitor: key %q, err %v", key, err)
+	}
+}
+
+// A workspace keeps at most workspaceMaxRuns runs, dropping the oldest.
+func TestWorkspace_SaveRunCap(t *testing.T) {
+	ws := &workspace{}
+	for i := range workspaceMaxRuns + 10 {
+		ws.saveRun("s", fmt.Sprintf("t%d", i), "", nil, 0)
+		ws.runs[fmt.Sprintf("s:t%d", i)] = TerminalRun{SlideID: "s", Ts: int64(i)}
+	}
+	if n := len(ws.runs); n != workspaceMaxRuns {
+		t.Fatalf("kept %d runs", n)
+	}
+	if _, ok := ws.loadRun("s", "t0"); ok {
+		t.Error("the oldest run was kept")
+	}
+	if _, ok := ws.loadRun("s", fmt.Sprintf("t%d", workspaceMaxRuns+9)); !ok {
+		t.Error("the newest run was dropped")
 	}
 }
