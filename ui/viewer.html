@@ -265,6 +265,8 @@ let serverNoAdmin = false;
 // Set while applying a remote navigation, so showCurrent doesn't echo it back.
 let applyingRemoteGoto = false;
 let lastRemoteTs = 0;
+// Sent with every position so this tab can recognise its own echo.
+const TAB_ID = Math.random().toString(36).slice(2);
 // True while a slide transition animation is running — blocks new navigations
 // until the transition settles (or times out).
 let transitioning = false;
@@ -688,6 +690,8 @@ function ensureSlideEvents() {
     if (!payload || typeof payload.index !== 'number') return;
     if (payload.ts && payload.ts <= lastRemoteTs) return;
     lastRemoteTs = payload.ts || 0;
+    // Our own move, echoed late: following it would drag a fast reader back.
+    if (payload.from === TAB_ID) return;
     // Offline-ready mode already applied this move locally (ours, or relayed
     // by another tab); a late echo must not drag the slide back.
     if (window.SlidesOffline && SlidesOffline.isEcho(payload)) return;
@@ -733,7 +737,7 @@ async function broadcastGoto(index, step) {
       SlidesAuth.authedFetch('/api/slide/goto', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: s.index, step: s.step }),
+        body: JSON.stringify({ index: s.index, step: s.step, from: TAB_ID }),
         signal,
       }));
     return;
@@ -742,7 +746,7 @@ async function broadcastGoto(index, step) {
     await SlidesAuth.authedFetch('/api/slide/goto', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ index, step: step || 0 }),
+      body: JSON.stringify({ index, step: step || 0, from: TAB_ID }),
     });
   } catch {}
 }

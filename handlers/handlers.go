@@ -118,9 +118,9 @@ type deps struct {
 	// slide in the viewer pushes a SlideEvent that every connected viewer
 	// follows, so a presenter can drive every audience tab from one place.
 	slideSubMu    sync.Mutex
-	slideSubs     map[chan []byte]struct{}
+	slideSubs     map[chan []byte]string // value: the subscriber's slideScope
 	lastSlideEvMu sync.RWMutex
-	lastSlideEv   *SlideEvent // last broadcast event; nil until first goto
+	lastSlideEv   map[string]*SlideEvent // last event per slideScope
 
 	// SSE subscribers for deck-mutation events. Editors and viewers listen so
 	// that any create/update/delete/reorder triggers a refresh in every other
@@ -286,6 +286,8 @@ type SlideEvent struct {
 	Step  int   `json:"step"`
 	Blank bool  `json:"blank,omitempty"` // audience black-out flag, additive
 	Ts    int64 `json:"ts"`
+	// From echoes the sender's tab id, so that tab can skip its own event.
+	From string `json:"from,omitempty"`
 }
 
 // DeckEvent describes a deck-level mutation (slide CRUD or deck-meta change)
@@ -417,7 +419,8 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		tokens:         map[string]authToken{},
 		runs:           map[string]TerminalRun{},
 		subscribers:    map[chan []byte]struct{}{},
-		slideSubs:      map[chan []byte]struct{}{},
+		slideSubs:      map[chan []byte]string{},
+		lastSlideEv:    map[string]*SlideEvent{},
 		deckSubs:       map[chan []byte]struct{}{},
 		verifyRL:       newRateLimiter(),
 		pageGateOK:     map[string]struct{}{},
@@ -3580,12 +3583,16 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 // so a presenter driving one tab moves every audience tab in lockstep.
 func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Index int  `json:"index"`
-		Step  int  `json:"step"`
-		Blank bool `json:"blank"`
+		Index int    `json:"index"`
+		Step  int    `json:"step"`
+		Blank bool   `json:"blank"`
+		From  string `json:"from"`
 	}
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
+	}
+	if len(req.From) > 64 {
+		req.From = ""
 	}
 	if req.Index < 0 {
 		http.Error(w, "negative index", http.StatusBadRequest)
@@ -3594,11 +3601,12 @@ func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
 	if req.Step < 0 {
 		req.Step = 0
 	}
-	ev := SlideEvent{Index: req.Index, Step: req.Step, Blank: req.Blank, Ts: time.Now().UnixMilli()}
+	ev := SlideEvent{Index: req.Index, Step: req.Step, Blank: req.Blank, Ts: time.Now().UnixMilli(), From: req.From}
+	scope := d.slideScope(r)
 	d.lastSlideEvMu.Lock()
-	d.lastSlideEv = &ev
+	d.lastSlideEv[scope] = &ev
 	d.lastSlideEvMu.Unlock()
-	d.broadcastSlide(ev)
+	d.broadcastSlide(scope, ev)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -3606,7 +3614,7 @@ func (d *deps) gotoSlide(w http.ResponseWriter, r *http.Request) {
 // late-joining viewers can catch up without waiting for the next goto event.
 func (d *deps) slideCurrentState(w http.ResponseWriter, r *http.Request) {
 	d.lastSlideEvMu.RLock()
-	ev := d.lastSlideEv
+	ev := d.lastSlideEv[d.slideScope(r)]
 	d.lastSlideEvMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	if ev == nil {
@@ -3621,14 +3629,32 @@ func (d *deps) slideCurrentState(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 
-func (d *deps) broadcastSlide(ev SlideEvent) {
+// slideScope names who shares slide positions with the caller: everybody,
+// or with unique sessions only the caller's own tabs. Visitors of such a
+// deck each work at their own pace and must not move each other.
+func (d *deps) slideScope(r *http.Request) string {
+	cfg, on := d.uniqueSession()
+	if !on {
+		return ""
+	}
+	key, err := d.workspaceKey(r, cfg)
+	if err != nil {
+		return "?"
+	}
+	return key
+}
+
+func (d *deps) broadcastSlide(scope string, ev SlideEvent) {
 	frame := sseFrame("goto", ev)
 	if frame == nil {
 		return
 	}
 	d.slideSubMu.Lock()
 	defer d.slideSubMu.Unlock()
-	for ch := range d.slideSubs {
+	for ch, sub := range d.slideSubs {
+		if sub != scope {
+			continue
+		}
 		select {
 		case ch <- frame:
 		default:
@@ -3655,7 +3681,7 @@ func (d *deps) slideEvents(w http.ResponseWriter, r *http.Request) {
 
 	ch := make(chan []byte, 16)
 	d.slideSubMu.Lock()
-	d.slideSubs[ch] = struct{}{}
+	d.slideSubs[ch] = d.slideScope(r)
 	d.slideSubMu.Unlock()
 	defer func() {
 		d.slideSubMu.Lock()
