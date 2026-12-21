@@ -152,6 +152,8 @@ func Start(cfg config.Config) error {
 		LocalAddr: localAddr,
 		// Comma-separated request headers slides may use via {{header.<Name>}}.
 		ExposedHeaders: strings.Split(environment.Getenv("EXPOSED_HEADERS"), ","),
+		// Header an authenticating proxy sets to the user (with --no-admin).
+		UserHeader: environment.Getenv("USER_HEADER"),
 	})
 	// Gzip is outermost so it wraps the ResponseWriter before SecurityHeaders and
 	// the mux write through it. It compresses dynamic responses; static files and

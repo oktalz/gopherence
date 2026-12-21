@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -52,6 +53,12 @@ type Options struct {
 	// splice into admin runs via {{header.<Name>}} (see placeholders.go).
 	// Credential headers are dropped even if listed.
 	ExposedHeaders []string
+
+	// UserHeader names the request header an authenticating proxy sets to
+	// the signed-in user. Only with NoAdmin: the proxy is then the only gate,
+	// and the username a browser offers (X-Slides-Username, ?username=) is
+	// no longer accepted. The proxy must set or strip it on every request.
+	UserHeader string
 }
 
 type deps struct {
@@ -67,6 +74,9 @@ type deps struct {
 
 	// exposedHeaders is the canonicalised Options.ExposedHeaders allowlist.
 	exposedHeaders []string
+
+	// userHeader mirrors Options.UserHeader (only set with noAdmin).
+	userHeader string
 
 	// workspaces holds the per-identity unique-session workspaces, keyed by
 	// workspaceKey (see workspaces.go). Live until the process exits.
@@ -401,6 +411,7 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		shutdownCancel: cancel,
 		noAdmin:        opts.NoAdmin,
 		exposedHeaders: normalizeExposedHeaders(opts.ExposedHeaders),
+		userHeader:     userHeaderOption(opts),
 		workspaces:     map[string]*workspace{},
 		snapshots:      map[string][]byte{},
 		tokens:         map[string]authToken{},
@@ -945,6 +956,25 @@ func (d *deps) passcodeVerify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"token": tok, "csrf": csrf, "username": username, "role": roleEditor})
 }
 
+// anonymousUser is the --no-admin identity of a caller without a name.
+const anonymousUser = "anonymous"
+
+// userHeaderOption returns the canonical proxy user header, or "" when it
+// is unset or would be ignored (it only applies with NoAdmin).
+func userHeaderOption(opts Options) string {
+	h := strings.TrimSpace(opts.UserHeader)
+	if h == "" {
+		return ""
+	}
+	if !opts.NoAdmin {
+		log.Printf("gopherence: USER_HEADER %q ignored: it only applies with --no-admin", h)
+		return ""
+	}
+	h = textproto.CanonicalMIMEHeaderKey(h)
+	log.Printf("gopherence: trusting the %s header as the user name; only an authenticating proxy may reach this server", h)
+	return h
+}
+
 // tokenFromRequest extracts the bearer token from either the Authorization
 // header or a `token` query parameter. The query-param fallback exists for
 // EventSource and WebSocket handshakes — browsers don't let you set custom
@@ -972,13 +1002,22 @@ func (d *deps) usernameFromRequest(r *http.Request) (string, bool) {
 // which records role so the admin connections list can label them).
 func (d *deps) identityFromRequest(r *http.Request) (string, string, bool) {
 	if d.noAdmin {
+		// Behind an authenticating proxy the user is whoever the proxy says,
+		// and nobody else: a request without the header is anonymous, never
+		// whatever name the browser offers.
+		if d.userHeader != "" {
+			if name := strings.TrimSpace(r.Header.Get(d.userHeader)); name != "" {
+				return name, "noadmin", true
+			}
+			return anonymousUser, "noadmin", true
+		}
 		if name := strings.TrimSpace(r.Header.Get("X-Slides-Username")); name != "" {
 			return name, "noadmin", true
 		}
 		if name := strings.TrimSpace(r.URL.Query().Get("username")); name != "" {
 			return name, "noadmin", true
 		}
-		return "anonymous", "noadmin", true
+		return anonymousUser, "noadmin", true
 	}
 	tok := tokenFromRequest(r)
 	if tok == "" {

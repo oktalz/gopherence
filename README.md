@@ -153,7 +153,11 @@ themes.
 - **Viewers** are open by default. On `/admin` you can require a shared viewer
   passcode or per-viewer accounts, optionally with extra login fields (name,
   email, …) exportable as CSV.
-- `--no-admin` turns off all passcode checks. Only use it on a trusted machine.
+- `--no-admin` turns off all passcode checks. Only use it on a trusted machine,
+  or behind an authenticating proxy: set `GOPHERENCE_USER_HEADER` to the
+  header the proxy fills with the user name (e.g. `X-Forwarded-User`). The
+  proxy must set or remove that header on every request, and must be the only
+  way to reach the server.
 
 > [!WARNING]
 > The `terminal` element runs shell commands **on the server**, as the user
@@ -195,6 +199,7 @@ Every flag has an environment variable `GOPHERENCE_<NAME>` (the older
 | `--version` | | | Print version and exit |
 | | `CHROME` | auto | Chrome/Chromium for PDF/PNG export |
 | | `PPROF_ADDR` | off | Serve Go pprof on this address |
+| | `USER_HEADER` | off | With `--no-admin`: header an authenticating proxy sets to the user name |
 
 `--dir`, `--git` and `--archive` are mutually exclusive.
 

@@ -293,11 +293,11 @@
         const csrf = getCsrf();
         if (csrf) headers.set('X-CSRF-Token', csrf);
       }
-      // credentials: 'omit' — we never want cookies on these requests.
+      // credentials: 'same-origin' - the proxy in front needs its session cookie.
       // Auth is sessionStorage-only, so cookies sneaking in could only cause
       // confusion (e.g. a leftover cookie from a different session causing
       // the server to look up the wrong bearer).
-      return fetch(input, { ...init, headers, credentials: 'omit' });
+      return fetch(input, { ...init, headers, credentials: init.credentials || 'same-origin' });
     };
     let resp = await doFetch();
     if (resp.status !== 401) return resp;

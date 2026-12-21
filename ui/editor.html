@@ -353,7 +353,7 @@
         const csrf = sessionStorage.getItem('slides:authCsrf');
         if (csrf && !headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', csrf);
       }
-      return orig(input, { ...init, headers, credentials: init.credentials || 'omit' });
+      return orig(input, { ...init, headers, credentials: init.credentials || 'same-origin' });
     };
   })();
 

@@ -34,7 +34,7 @@
       const csrf = sessionStorage.getItem('slides:authCsrf');
       if (csrf && !headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', csrf);
     }
-    init = { ...init, headers, credentials: init.credentials || 'omit' };
+    init = { ...init, headers, credentials: init.credentials || 'same-origin' };
     return orig(input, init).then(resp => {
       // 401 handling has two cases we must keep separate:
       //

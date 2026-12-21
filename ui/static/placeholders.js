@@ -49,7 +49,7 @@
       const t = sessionStorage.getItem('slides:authToken');
       if (t && t !== 'no-admin') headers.Authorization = 'Bearer ' + t;
     } catch {}
-    readyP = fetch('/api/me', { headers, credentials: 'omit', cache: 'no-store' })
+    readyP = fetch('/api/me', { headers, credentials: 'same-origin', cache: 'no-store' })
       .then(r => (r.ok ? r.json() : null))
       .then(me => { vars = (me && me.vars && typeof me.vars === 'object') ? me.vars : {}; return vars; })
       .catch(() => vars);
