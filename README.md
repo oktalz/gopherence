@@ -198,6 +198,7 @@ Every flag has an environment variable `GOPHERENCE_<NAME>` (the older
 | `--no-admin` | `NO_ADMIN` | `false` | Disable passcode checks |
 | `--version` | | | Print version and exit |
 | | `CHROME` | auto | Chrome/Chromium for PDF/PNG export |
+| | `EXPOSED_HEADERS` | none | Comma-separated request headers slides may show as `{{header.<Name>}}` (credential headers are never exposed) |
 | | `PPROF_ADDR` | off | Serve Go pprof on this address |
 | | `USER_HEADER` | off | With `--no-admin`: header an authenticating proxy sets to the user name |
 
