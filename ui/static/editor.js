@@ -3718,6 +3718,10 @@ function fillCode(node, el) {
     btn.style.pointerEvents = 'none';
     node.appendChild(btn);
   }
+  for (const t of (state.currentSlide?.elements || [])) {
+    const tc = t.content || {};
+    if (t.type === 'terminal' && tc.runButtonOnCode && tc.commandFromCodeId === el.id) drawRunButton(node, t, el);
+  }
 
   // Scroll the box to its bottom on load when requested, so the tail of a long
   // snippet is visible. Deferred a frame so Prism layout settles first. Mirrors
@@ -4081,9 +4085,17 @@ function fillTerminal(node, el) {
 
   node.appendChild(box);
 
+  if (!(c.runButtonOnCode && c.commandFromCodeId)) drawRunButton(node, el, el);
+}
+
+// drawRunButton previews a terminal's Run button on host, the canvas node of
+// hostEl: the terminal itself, or the code element that holds its command.
+function drawRunButton(node, termEl, hostEl) {
+  const c = termEl.content || {};
+  const el = hostEl;
   const runH = c.runButtonH || 'right';
   const btn = document.createElement('div');
-  btn.textContent = '▶ Run';
+  btn.textContent = state.deck?.theme?.runLabel || '▶ Run';
   // Offset the button by the element's padding so it sits inside the padded
   // content area (i.e. on top of the terminal box), not flush to the outer
   // .el edge. Absolute-position offsets are measured from the padding edge,
@@ -4092,14 +4104,32 @@ function fillTerminal(node, el) {
   const padTop   = pad.top   | 0;
   const padLeft  = pad.left  | 0;
   const padRight = pad.right | 0;
+  const vCss = c.runButtonV === 'bottom' ? `bottom:${8 + (pad.bottom | 0)}px;` : `top:${8 + padTop}px;`;
   let posCss = '';
   if (runH === 'left')        posCss = `left:${8 + padLeft}px;`;
   else if (runH === 'center') posCss = 'left:50%;transform:translateX(-50%);';
   else                        posCss = `right:${8 + padRight}px;`;
-  btn.style.cssText = `position:absolute;top:${8 + padTop}px;z-index:2;pointer-events:none;` + posCss +
+  btn.style.cssText = `position:absolute;z-index:2;pointer-events:none;` + vCss + posCss +
     'background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:4px 10px;border-radius:3px;opacity:.85;';
   if (c.runFontFamily) btn.style.fontFamily = c.runFontFamily;
   if (c.runFontSize)   btn.style.fontSize   = c.runFontSize;
+  // On a code element with a Copy button, share the top-right corner in one
+  // row (Run left of Copy), as the viewer does.
+  const copyBtn = (termEl !== hostEl && c.runButtonV !== 'bottom' && runH === 'right')
+    ? node.querySelector(':scope > .el-code-copy, :scope > .el-btn-dock > .el-code-copy') : null;
+  if (copyBtn) {
+    btn.style.position = 'static';
+    btn.style.top = btn.style.right = btn.style.bottom = btn.style.left = '';
+    // A second terminal on the same code element joins the existing row.
+    if (copyBtn.parentElement.classList.contains('el-btn-dock')) { copyBtn.before(btn); return; }
+    const dock = document.createElement('div');
+    dock.className = 'el-btn-dock';
+    dock.style.cssText = 'position:absolute;top:8px;right:8px;z-index:2;display:flex;gap:6px;align-items:center;pointer-events:none;';
+    copyBtn.style.position = 'static';
+    dock.append(btn, copyBtn);
+    node.appendChild(dock);
+    return;
+  }
   node.appendChild(btn);
 }
 
@@ -6493,6 +6523,16 @@ function deckSettingsHTML(d) {
           ${fontSizeInputHTML('d-theme-tfs', d.theme?.terminalFontSize, '64px')}
         </div>
       </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div>
+          <label>Run button text</label>
+          <input type="text" id="d-theme-runlabel" value="${escAttr(d.theme?.runLabel || '')}" placeholder="▶ Run">
+        </div>
+        <div>
+          <label>Stop button text</label>
+          <input type="text" id="d-theme-stoplabel" value="${escAttr(d.theme?.stopLabel || '')}" placeholder="■ Stop">
+        </div>
+      </div>
       <div class="row"><div style="flex:1">
         <div class="empty-msg">Deck-wide defaults for <code>terminal</code> elements that don't set their own. "Default" is the embedded Liberation Mono (export-safe on any OS). A per-terminal font/size still overrides this.</div>
       </div></div>
@@ -6715,6 +6755,14 @@ function wireDeckSettings() {
     if (v) d.theme.terminalFontSize = v; else delete d.theme.terminalFontSize;
     markDirty(); renderCanvas();
   });
+  for (const [id, key] of [['d-theme-runlabel', 'runLabel'], ['d-theme-stoplabel', 'stopLabel']]) {
+    $(id).oninput = () => {
+      d.theme = d.theme || {};
+      const v = $(id).value.trim();
+      if (v) d.theme[key] = v; else delete d.theme[key];
+      markDirty(); renderCanvas();
+    };
+  }
   $('d-theme-customcss').oninput = () => {
     d.theme = d.theme || {};
     const v = $('d-theme-customcss').value;
@@ -7565,6 +7613,7 @@ function contentEditorHTML(el) {
       <textarea id="c-cmd" style="min-height:80px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" ${c.commandFromCodeId ? 'disabled' : ''}>${escHTML(c.command || '')}</textarea>
       <label style="margin-top:6px">Read command from code element (live; ignores the textarea above when set)</label>
       ${codeElementPickerHTML('c-cmdfrom-id', c.commandFromCodeId || '')}
+      <label style="margin-top:4px;${c.commandFromCodeId ? '' : 'display:none'}"><input type="checkbox" id="c-runoncode" ${c.runButtonOnCode ? 'checked' : ''}> Show the Run button on that code element</label>
       <label style="margin-top:6px">Prepare (runs before the command in the same setup — output is not shown)</label>
       <textarea id="c-prepare" style="min-height:50px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace" placeholder="e.g. git clone … . ; npm ci">${escHTML(c.prepare || '')}</textarea>
       <label style="margin-top:6px">Cleanup (runs after the command in the same setup, even on failure — output is not shown)</label>
@@ -7601,6 +7650,10 @@ function contentEditorHTML(el) {
         <button data-v="left"   ${c.runButtonH === 'left' ? 'class=active' : ''}>Left</button>
         <button data-v="center" ${c.runButtonH === 'center' ? 'class=active' : ''}>Center</button>
         <button data-v="right"  ${(!c.runButtonH || c.runButtonH === 'right') ? 'class=active' : ''}>Right</button>
+      </div>
+      <div class="btn-group" id="c-runv-grp" style="margin-top:4px">
+        <button data-v="top"    ${c.runButtonV !== 'bottom' ? 'class=active' : ''}>Top</button>
+        <button data-v="bottom" ${c.runButtonV === 'bottom' ? 'class=active' : ''}>Bottom</button>
       </div>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Run font size</label>${fontSizeInputHTML('c-runfs', c.runFontSize, '14px (button)')}</div>
@@ -9641,6 +9694,10 @@ function wireElementInspector(el) {
       $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
         el.content.runButtonH = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
       });
+      $('c-runv-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
+        if (b.dataset.v === 'bottom') el.content.runButtonV = 'bottom'; else delete el.content.runButtonV;
+        markDirty(); renderCanvas(); renderInspector();
+      });
       wireFontSizeInput('c-runfs', v => { el.content.runFontSize = v; markDirty(); renderCanvas(); });
       wireFontFamilyPicker('c-runff', val => { el.content.runFontFamily = val; markDirty(); renderCanvas(); });
       wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
@@ -9651,6 +9708,10 @@ function wireElementInspector(el) {
       $('c-cmdfrom-id').onchange = () => {
         el.content.commandFromCodeId = $('c-cmdfrom-id').value;
         markDirty(); renderCanvas(); renderInspector();
+      };
+      $('c-runoncode').onchange = () => {
+        if ($('c-runoncode').checked) el.content.runButtonOnCode = true; else delete el.content.runButtonOnCode;
+        markDirty(); renderCanvas();
       };
       $('c-tgtfile').oninput = () => { el.content.targetFile = $('c-tgtfile').value; markDirty(); renderElementRAF(el); };
       $('c-run').onclick = () => {

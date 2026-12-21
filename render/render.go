@@ -1706,6 +1706,20 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	writeEsc(b, c.Cwd)
 	_, _ = io.WriteString(b, `" data-run-h="`)
 	_, _ = io.WriteString(b, runH)
+	if c.RunButtonV == "bottom" {
+		_, _ = io.WriteString(b, `" data-run-v="bottom`)
+	}
+	if c.RunButtonOnCode && c.CommandFromCodeID != "" {
+		_, _ = io.WriteString(b, `" data-run-on-code="1`)
+	}
+	if d.Theme.RunLabel != "" {
+		_, _ = io.WriteString(b, `" data-run-label="`)
+		writeEsc(b, d.Theme.RunLabel)
+	}
+	if d.Theme.StopLabel != "" {
+		_, _ = io.WriteString(b, `" data-stop-label="`)
+		writeEsc(b, d.Theme.StopLabel)
+	}
 	_, _ = io.WriteString(b, `" data-run-font-family="`)
 	writeEsc(b, c.RunFontFamily)
 	_, _ = io.WriteString(b, `" data-run-font-size="`)

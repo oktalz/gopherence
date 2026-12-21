@@ -243,6 +243,10 @@ type Theme struct {
 	// terminal font are almost never the same.
 	TerminalFontFamily string `json:"terminalFontFamily,omitempty"`
 	TerminalFontSize   string `json:"terminalFontSize,omitempty"`
+	// RunLabel / StopLabel replace the terminal button texts deck-wide
+	// (translation, or a bare symbol). Empty keeps the built-in texts.
+	RunLabel  string `json:"runLabel,omitempty"`
+	StopLabel string `json:"stopLabel,omitempty"`
 	// OutsideColor paints the letterbox area shown by the viewer and print
 	// pages when the viewport doesn't match the canvas aspect ratio. Empty
 	// keeps the built-in defaults (#111 viewer, #555 print).
@@ -1185,6 +1189,10 @@ type TerminalContent struct {
 	AutoRun       bool   `json:"autoRun,omitempty"`
 	HideCommand   bool   `json:"hideCommand,omitempty"`
 	RunButtonH    string `json:"runButtonH,omitempty"` // left | center | right (default: right)
+	RunButtonV    string `json:"runButtonV,omitempty"` // top | bottom (default: top)
+	// RunButtonOnCode draws the button on the CommandFromCodeID element:
+	// the reader presses Run next to the command it runs.
+	RunButtonOnCode bool `json:"runButtonOnCode,omitempty"`
 	RunFontSize   string `json:"runFontSize,omitempty"`
 	RunFontFamily string `json:"runFontFamily,omitempty"`
 	Prompt        string `json:"prompt,omitempty"`

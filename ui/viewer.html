@@ -1365,6 +1365,21 @@ function wireQRCodes(root) {
   });
 }
 
+// dockWithCopy puts a Run button and a code element's Copy button in one row
+// at the Copy button's top-right corner, so neither covers the other.
+function dockWithCopy(host, copyBtn, runBtn) {
+  runBtn.style.position = 'static';
+  runBtn.style.top = runBtn.style.right = runBtn.style.bottom = runBtn.style.left = '';
+  // A second terminal on the same code element joins the existing row.
+  if (copyBtn.parentElement.classList.contains('el-btn-dock')) { copyBtn.before(runBtn); return; }
+  const dock = document.createElement('div');
+  dock.className = 'el-btn-dock';
+  dock.style.cssText = 'position:absolute;top:8px;right:8px;z-index:2;display:flex;gap:6px;align-items:center;';
+  copyBtn.style.position = 'static';
+  dock.append(runBtn, copyBtn);
+  host.appendChild(dock);
+}
+
 function wireTerminals(root) {
   const boxes = root.querySelectorAll('.el-terminal-box');
   // Lazy: only open /api/terminal/events if this slide actually has a
@@ -1423,26 +1438,42 @@ function wireTerminals(root) {
     if (!canRunTerminal) return;
 
     const runH = box.dataset.runH || 'right';
+    // Deck-wide button texts (theme.runLabel / stopLabel); built-in when unset.
+    const runLabel  = box.dataset.runLabel  || '▶ Run';
+    const stopLabel = box.dataset.stopLabel || '■ Stop';
     const btn = document.createElement('button');
-    btn.textContent = '▶ Run';
+    btn.textContent = runLabel;
     // The button is appended to the outer .el wrapper, whose absolute-position
     // offsets are measured from its padding edge. To keep the button inside
     // the element's padding (i.e. over the terminal box), read the wrapper's
     // computed padding and add it to the offsets.
-    const elWrap = box.parentElement || box;
+    let elWrap = box.parentElement || box;
+    // Optionally the button sits on the code element that holds the command.
+    // Scoped to this slide: the outgoing slide may reuse the same element id.
+    if (box.dataset.runOnCode === '1' && commandFromCodeID) {
+      const codeNode = (box.closest('.slide-wrap') || root).querySelector('.el-code[data-el-id="' + CSS.escape(commandFromCodeID) + '"]');
+      if (codeNode) elWrap = codeNode;
+    }
     const cs = (elWrap !== box) ? getComputedStyle(elWrap) : null;
     const padTop   = cs ? (parseFloat(cs.paddingTop)   || 0) : 0;
     const padLeft  = cs ? (parseFloat(cs.paddingLeft)  || 0) : 0;
     const padRight = cs ? (parseFloat(cs.paddingRight) || 0) : 0;
+    const padBottom = cs ? (parseFloat(cs.paddingBottom) || 0) : 0;
+    const vCss = box.dataset.runV === 'bottom' ? `bottom:${8 + padBottom}px;` : `top:${8 + padTop}px;`;
     let posCss = '';
     if (runH === 'left')        posCss = `left:${8 + padLeft}px;`;
     else if (runH === 'center') posCss = 'left:50%;transform:translateX(-50%);';
     else                        posCss = `right:${8 + padRight}px;`;
-    btn.style.cssText = `position:absolute;top:${8 + padTop}px;z-index:2;` + posCss +
+    btn.style.cssText = `position:absolute;z-index:2;` + vCss + posCss +
       'background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:4px 10px;border-radius:3px;cursor:pointer;opacity:.9;';
     if (box.dataset.runFontFamily) btn.style.fontFamily = box.dataset.runFontFamily;
     if (box.dataset.runFontSize)   btn.style.fontSize   = box.dataset.runFontSize;
-    elWrap.appendChild(btn);
+    // On a code element with a Copy button, top-right is taken: the two go
+    // in one row there, Copy where it always is and Run to its left.
+    const copyBtn = (elWrap !== box && box.dataset.runV !== 'bottom' && runH === 'right')
+      ? elWrap.querySelector(':scope > .el-code-copy, :scope > .el-btn-dock > .el-code-copy') : null;
+    if (copyBtn) dockWithCopy(elWrap, copyBtn, btn);
+    else elWrap.appendChild(btn);
 
     let running = false;
     let abortCtrl = null;
@@ -1481,7 +1512,7 @@ function wireTerminals(root) {
         return;
       }
       running = true;
-      btn.textContent = '■ Stop';
+      btn.textContent = stopLabel;
       out.textContent = '';
       runLines = [];
       localTerminalRuns.add(slideID + ':' + elID);
@@ -1508,7 +1539,7 @@ function wireTerminals(root) {
         if (!code) {
           writeStatus(`[splice] code element "${useCodeID}" not found on this slide`, '#ff8888');
           running = false;
-          btn.textContent = '▶ Run';
+          btn.textContent = runLabel;
           return;
         }
         splicePath = targetFileOverride || (code.dynamic ? code.file : '');
@@ -1517,7 +1548,7 @@ function wireTerminals(root) {
         if (!splicePath) {
           writeStatus('[splice] no target file (set "Target file" or use a dynamic code element)', '#ff8888');
           running = false;
-          btn.textContent = '▶ Run';
+          btn.textContent = runLabel;
           return;
         }
         const body = {
@@ -1541,7 +1572,7 @@ function wireTerminals(root) {
         } catch (e) {
           writeStatus('[splice] failed: ' + e.message, '#ff8888');
           running = false;
-          btn.textContent = '▶ Run';
+          btn.textContent = runLabel;
           return;
         }
       }
@@ -1572,7 +1603,7 @@ function wireTerminals(root) {
           if (tmpContext) refreshFromContextCodes(tmpContext);
         }
         running = false;
-        btn.textContent = '▶ Run';
+        btn.textContent = runLabel;
         localTerminalRuns.delete(slideID + ':' + elID);
       };
 
@@ -1586,7 +1617,7 @@ function wireTerminals(root) {
           writeStatus(`[command] code element "${commandFromCodeID}" not found on this slide`, '#ff8888');
           if (splicePath) await restore(splicePath);
           running = false;
-          btn.textContent = '▶ Run';
+          btn.textContent = runLabel;
           return;
         }
         runCmd = code.source || '';
