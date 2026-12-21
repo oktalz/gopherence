@@ -94,8 +94,8 @@ func (d *deps) isolatedRunDir(cwd string, sp *isolatedSplice) (*os.Root, string,
 
 // copyTreeCapped copies regular files and directories from src into dst,
 // skipping symlinks and other special files, failing past maxFiles/maxBytes.
-// onCopy, if set, is called after each file is written.
-func copyTreeCapped(src fs.FS, dst *os.Root, maxFiles int, maxBytes int64, onCopy func(p string, info fs.FileInfo)) error {
+// onCopy, if set, is called after each file is written, with its bytes.
+func copyTreeCapped(src fs.FS, dst *os.Root, maxFiles int, maxBytes int64, onCopy func(p string, info fs.FileInfo, data []byte)) error {
 	var bytes int64
 	files := 0
 	return fs.WalkDir(src, ".", func(p string, de fs.DirEntry, err error) error {
@@ -131,7 +131,7 @@ func copyTreeCapped(src fs.FS, dst *os.Root, maxFiles int, maxBytes int64, onCop
 			return err
 		}
 		if onCopy != nil {
-			onCopy(p, info)
+			onCopy(p, info, data)
 		}
 		return nil
 	})

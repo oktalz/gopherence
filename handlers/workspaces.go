@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -68,6 +69,16 @@ type wsStamp struct {
 	srcMod  time.Time
 	srcSize int64
 	wsMod   time.Time
+	// wsSum catches a session write in the same mtime tick as the copy.
+	wsSum [sha256.Size]byte
+}
+
+// wsFileSum hashes a workspace file; a missing file gives the zero sum.
+func wsFileSum(root *os.Root, p string) (sum [sha256.Size]byte) {
+	if data, err := root.ReadFile(p); err == nil {
+		sum = sha256.Sum256(data)
+	}
+	return sum
 }
 
 // uniqueSession returns the deck's setting and whether it is enabled.
@@ -169,8 +180,8 @@ func (d *deps) initWorkspace(ws *workspace, key string) error {
 	ws.stamps = map[string]wsStamp{}
 	ws.current = map[string]string{}
 	src := d.st.AssetsRoot().FS()
-	err = copyTreeCapped(src, root, workspaceMaxFiles, workspaceMaxBytes, func(p string, info fs.FileInfo) {
-		ws.stamps[p] = wsStamp{srcMod: info.ModTime(), srcSize: info.Size(), wsMod: wsModTime(root, p)}
+	err = copyTreeCapped(src, root, workspaceMaxFiles, workspaceMaxBytes, func(p string, info fs.FileInfo, data []byte) {
+		ws.stamps[p] = wsStamp{srcMod: info.ModTime(), srcSize: info.Size(), wsMod: wsModTime(root, p), wsSum: sha256.Sum256(data)}
 	})
 	if err != nil {
 		root.Close()
@@ -217,7 +228,7 @@ func (ws *workspace) sync(src fs.FS) error {
 		switch {
 		case !known && !cur.IsZero():
 			return nil // a file the session created itself: keep it
-		case known && !cur.Equal(st.wsMod):
+		case known && (!cur.Equal(st.wsMod) || wsFileSum(ws.assets, p) != st.wsSum):
 			return nil // the session changed its copy: session wins
 		}
 		data, err := fs.ReadFile(src, p)
@@ -232,7 +243,7 @@ func (ws *workspace) sync(src fs.FS) error {
 		if err := ws.assets.WriteFile(p, data, info.Mode().Perm()|0o200); err != nil {
 			return nil
 		}
-		ws.stamps[p] = wsStamp{srcMod: info.ModTime(), srcSize: info.Size(), wsMod: wsModTime(ws.assets, p)}
+		ws.stamps[p] = wsStamp{srcMod: info.ModTime(), srcSize: info.Size(), wsMod: wsModTime(ws.assets, p), wsSum: sha256.Sum256(data)}
 		return nil
 	})
 }
