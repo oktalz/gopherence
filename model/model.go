@@ -25,6 +25,8 @@ type Deck struct {
 	Slides           []string `json:"slides"`
 	Theme            Theme    `json:"theme,omitempty"`
 	ShowSlideNumbers bool     `json:"showSlideNumbers,omitempty"`
+	// Vars are deck-wide values for {{deck.<name>}} placeholders (see vars.go).
+	Vars map[string]string `json:"vars,omitempty"`
 	// Transition is the deck-wide default applied to slides that don't define
 	// their own. Per-slide Transition still overrides it.
 	Transition *Transition `json:"transition,omitempty"`

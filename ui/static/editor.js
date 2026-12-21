@@ -2973,10 +2973,12 @@ function fillText(node, el) {
   if (c.bold) inner.style.fontWeight = '700';
   if (c.italic) inner.style.fontStyle = 'italic';
 
+  // Deck variables show their value on the canvas; editing shows the token.
+  const md = c.placeholders ? expandDeckVars(c.markdown) : (c.markdown || '');
   if (c.isPlaintext) {
-    inner.innerHTML = escHTML(c.markdown || '').replace(/\n/g, '<br>');
+    inner.innerHTML = escHTML(md).replace(/\n/g, '<br>');
   } else {
-    inner.innerHTML = inlineMd(c.markdown || '');
+    inner.innerHTML = inlineMd(md);
     // Walk the freshly-set markdown output for inline math spans and
     // hand each to KaTeX. Matches what the viewer and print pages do
     // so the canvas preview renders the same way users will see it.
@@ -6372,6 +6374,7 @@ const DECK_TABS = [
   ['theme',    'Theme'],
   ['code',     'Code & terminal'],
   ['diagrams', 'Diagrams'],
+  ['vars',     'Variables'],
 ];
 const DECK_TAB_KEY = 'slides:editor:deckTab';
 function currentDeckTab() {
@@ -6521,7 +6524,62 @@ function deckSettingsHTML(d) {
         <div class="empty-msg">Deck-wide defaults for <code>mermaid</code> elements left on "Deck default". Auto layout keeps dagre for flowchart/class/state/ER and each other diagram type's own layout.</div>
       </div></div>
     </section>
+    <section class="deck-tab-sec" data-deck-sec="vars" ${tab === 'vars' ? '' : 'hidden'}>
+      <div id="d-vars"></div>
+      <div class="row" style="margin-top:6px"><button type="button" id="d-var-add">+ Add variable</button></div>
+      <div class="row"><div style="flex:1">
+        <div class="empty-msg">Write <code>{{deck.name}}</code> or <code>{{deck.name|fallback}}</code> in a text, code or terminal element that has session placeholders on. Every viewer, print and export gets the same value.</div>
+      </div></div>
+    </section>
   `;
+}
+
+// Deck variables: {{deck.<name>}} tokens. Grammar mirrors model/vars.go.
+const DECK_VAR_RE = /\{\{\s*deck\.([A-Za-z0-9_.-]+)\s*(?:\|([^{}]*))?\}\}/g;
+function expandDeckVars(s) {
+  const vars = (state.deck && state.deck.vars) || {};
+  s = String(s || '');
+  // A value may use other deck variables; the pass limit stops circles.
+  for (let i = 0; i < 5; i++) {
+    if (s.indexOf('{{') === -1) return s;
+    const next = s.replace(DECK_VAR_RE, (_, k, fb) => vars[k] || (fb || '').trim());
+    if (next === s) return s;
+    s = next;
+  }
+  // Leftover circular tokens are dropped, not shown raw.
+  return s.replace(DECK_VAR_RE, '');
+}
+function wireDeckVars(d) {
+  // Rows keep their order and half-typed names; d.vars gets the named ones.
+  const rows = Object.entries(d.vars || {});
+  const sync = () => {
+    const vars = {};
+    rows.forEach(([k, v]) => { if (k) vars[k] = v; });
+    if (Object.keys(vars).length) d.vars = vars; else delete d.vars;
+    markDirty(); renderCanvas();
+  };
+  const draw = () => {
+    $('d-vars').innerHTML = rows.map(([k, v], i) => `
+      <div class="row" style="margin-top:6px;gap:6px;align-items:center">
+        <input type="text" style="flex:1" data-var-name="${i}" placeholder="name" aria-label="Variable name" value="${escAttr(k)}">
+        <input type="text" style="flex:2" data-var-value="${i}" placeholder="value" aria-label="Variable value" value="${escAttr(v)}">
+        <button type="button" data-var-del="${i}" title="Remove variable" aria-label="Remove variable">&times;</button>
+      </div>`).join('');
+    $('d-vars').querySelectorAll('[data-var-name]').forEach(inp => {
+      inp.oninput = () => {
+        inp.value = inp.value.replace(/[^A-Za-z0-9_.-]/g, '');
+        rows[+inp.dataset.varName][0] = inp.value; sync();
+      };
+    });
+    $('d-vars').querySelectorAll('[data-var-value]').forEach(inp => {
+      inp.oninput = () => { rows[+inp.dataset.varValue][1] = inp.value; sync(); };
+    });
+    $('d-vars').querySelectorAll('[data-var-del]').forEach(btn => {
+      btn.onclick = () => { rows.splice(+btn.dataset.varDel, 1); sync(); draw(); };
+    });
+  };
+  $('d-var-add').onclick = () => { rows.push(['', '']); draw(); $('d-vars').querySelector('[data-var-name="' + (rows.length - 1) + '"]').focus(); };
+  draw();
 }
 
 function wireSlideInspector(sl) {
@@ -6621,6 +6679,7 @@ function wireDeckSettings() {
   const d = state.deck;
   if (!d) return;
   $('d-author').oninput = () => { d.author = $('d-author').value; markDirty(); };
+  wireDeckVars(d);
   wireColorPicker('d-theme-bg', val => {
     d.theme = d.theme || {}; d.theme.background = val; markDirty();
   });
@@ -7022,7 +7081,7 @@ function contentEditorHTML(el) {
           Plaintext
         </label>
       </label>
-      <div style="margin-top:4px"><label title="Fill {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code></label></div>
+      <div style="margin-top:4px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code></label></div>
       <textarea id="c-md" style="margin-top:4px;overflow:hidden;resize:none;">${escHTML(c.markdown || '')}</textarea>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, 'e.g. 64px')}</div>
@@ -7299,7 +7358,7 @@ function contentEditorHTML(el) {
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-copy" ${c.copy ? 'checked' : ''}> Copy button (copy code to clipboard)</label>
       </div>
-      <div style="margin-top:6px"><label title="Fill {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> (a Run that splices this code uses your values)</label></div>
+      <div style="margin-top:6px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> (a Run that splices this code uses your values)</label></div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-scroll-end" ${c.scrollToEnd ? 'checked' : ''}> Scroll to end on load (show last lines)</label>
       </div>
@@ -7490,7 +7549,7 @@ function contentEditorHTML(el) {
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-usetmp" ${c.useTmp ? 'checked' : ''}> Run in fresh <code>/tmp/slides-&lt;id&gt;</code> (cwd is relative to it)</label>
       </div>
-      <div style="margin-top:6px"><label title="Fill {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> in command (output stays private)</label></div>
+      <div style="margin-top:6px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> in command (output stays private)</label></div>
       <div style="margin-top:6px">
         <label>Shared context (optional, with useTmp): terminals with the same name share one dir under the global tmp root</label>
         <input type="text" id="c-tmpctx" value="${escAttr(c.context || '')}" placeholder="e.g. demo  —  letters/digits/._- only">
@@ -10212,6 +10271,7 @@ async function saveNowInner() {
     theme: state.deck.theme || {},
     transition: state.deck.transition || null,
     showSlideNumbers: !!state.deck.showSlideNumbers,
+    vars: state.deck.vars || {},
   };
 
   const staleConflicts = [];   // 409 with no merge possible

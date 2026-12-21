@@ -5,6 +5,8 @@ import (
 	"net/textproto"
 	"regexp"
 	"strings"
+
+	"github.com/oktalz/gopherence/model"
 )
 
 // Session placeholders
@@ -96,6 +98,19 @@ func (d *deps) placeholderVars(r *http.Request) map[string]string {
 		}
 	}
 	return vars
+}
+
+// expandDeckVars fills {{deck.*}} in text about to run. The viewer sends
+// rendered (already filled) text; the editor sends the raw element.
+func (d *deps) expandDeckVars(s string) string {
+	if !strings.Contains(s, "{{") {
+		return s
+	}
+	deck, err := d.st.ReadDeck()
+	if err != nil {
+		return s
+	}
+	return model.ExpandDeckVars(s, deck.Vars)
 }
 
 // userHandles derives DNS-1123-safe short names from a username or email:

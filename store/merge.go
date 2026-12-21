@@ -384,6 +384,7 @@ func mergeDeckValues(incoming, current, base model.Deck, haveBase bool) (model.D
 
 	// Opaque structs compared by JSON equality.
 	out.Canvas = mergeJSONField("canvas", incoming.Canvas, current.Canvas, base.Canvas, haveBase, &report.DeckFields)
+	out.Vars = mergeJSONField("vars", incoming.Vars, current.Vars, base.Vars, haveBase, &report.DeckFields)
 	out.Theme = mergeJSONField("theme", incoming.Theme, current.Theme, base.Theme, haveBase, &report.DeckFields)
 	out.Transition = mergeTransitionField(incoming.Transition, current.Transition, base.Transition,
 		haveBase, &report.DeckFields)

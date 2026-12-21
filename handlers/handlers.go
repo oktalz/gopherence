@@ -2401,6 +2401,7 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 	// {{user.*}} / {{header.*}} from the caller's session. The stashed
 	// original keeps the raw tokens.
 	if req.Placeholders {
+		req.Content = d.expandDeckVars(req.Content)
 		req.Content, _ = expandPlaceholders(req.Content, d.placeholderVars(r))
 	}
 	rel, err := resolveAssetPath(req.Path)
@@ -2746,6 +2747,10 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	// token makes the run private: its output is specific to this admin.
 	if req.Placeholders {
 		vars := d.placeholderVars(r)
+		// Deck values are public, so they do not make the run private.
+		req.Command = d.expandDeckVars(req.Command)
+		req.Prepare = d.expandDeckVars(req.Prepare)
+		req.Cleanup = d.expandDeckVars(req.Cleanup)
 		var f1, f2, f3 bool
 		req.Command, f1 = expandPlaceholders(req.Command, vars)
 		req.Prepare, f2 = expandPlaceholders(req.Prepare, vars)
@@ -2770,6 +2775,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Private = true
 		if req.Splice.Placeholders {
+			req.Splice.Content = d.expandDeckVars(req.Splice.Content)
 			req.Splice.Content, _ = expandPlaceholders(req.Splice.Content, d.placeholderVars(r))
 		}
 	}

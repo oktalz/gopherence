@@ -367,6 +367,9 @@ func renderElement(b io.Writer, d model.Deck, de decodedElement) {
 	el := de.el
 	switch v := de.content.(type) {
 	case model.TextContent:
+		if v.Placeholders {
+			v.Markdown = model.ExpandDeckVars(v.Markdown, d.Vars)
+		}
 		renderText(b, d, el, v)
 	case model.ImageContent:
 		renderImage(b, el, v)
@@ -393,6 +396,11 @@ func renderElement(b io.Writer, d model.Deck, de decodedElement) {
 	case model.URLContent:
 		renderURL(b, d, el, v)
 	case model.TerminalContent:
+		if v.Placeholders {
+			v.Command = model.ExpandDeckVars(v.Command, d.Vars)
+			v.Prepare = model.ExpandDeckVars(v.Prepare, d.Vars)
+			v.Cleanup = model.ExpandDeckVars(v.Cleanup, d.Vars)
+		}
 		renderTerminal(b, d, el, v)
 	case model.MermaidContent:
 		renderMermaid(b, d, el, v)
@@ -1024,6 +1032,9 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 				source = fmt.Sprintf("Error reading file %s: %v", c.File, err)
 			}
 		}
+	}
+	if c.Placeholders {
+		source = model.ExpandDeckVars(source, d.Vars)
 	}
 
 	// Local builder: same style fragment is emitted twice when Editable.
