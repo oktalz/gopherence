@@ -10191,7 +10191,18 @@ function scheduleHistorySnapshot() {
   }, 400);
 }
 
+// A refused save must be visible: the label alone looked like a pending save.
 async function saveNow() {
+  try {
+    await saveNowInner();
+  } catch (e) {
+    $('dirty').textContent = '! not saved: ' + (e && e.message || e);
+    $('dirty').classList.remove('clean');
+    throw e;
+  }
+}
+
+async function saveNowInner() {
   if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
   state.deck.title = $('deck-title').value;
   const editorOwned = {
