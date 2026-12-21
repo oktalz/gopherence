@@ -24,6 +24,9 @@ import (
 //   - user.field.<key>: a viewer-login extra field captured for this session.
 //   - header.<Name>: a request header, only if listed in the server's
 //     GOPHERENCE_EXPOSED_HEADERS allowlist (and never a credential header).
+//   - session.<name>: a value the viewer set in their own browser (an "ask"
+//     click action, or a terminal's captured result). The server never
+//     stores it: the browser sends its values with each run request.
 //
 // Display: the browser fetches the values from /api/me and fills tokens in
 // the rendered DOM (ui/static/placeholders.js) — rendered slide HTML stays
@@ -36,13 +39,15 @@ import (
 // Execution: /api/code/splice and /api/terminal/run (admin-only) expand the
 // tokens server-side from the caller's own session, when the request says
 // the element opted in (placeholders: true), so what runs is the
-// admin's values, not whatever the browser claims. A run whose command or
+// admin's values, not whatever the browser claims. session.* is the one
+// exception: those values are the caller's own input by design, and only
+// reach a run that the same caller is allowed to start. A run whose command or
 // spliced code was personalised is private: not broadcast to other tabs and
 // not persisted, because its output belongs to one session.
 //
 // The token grammar is mirrored in placeholders.js — keep the two in sync.
 
-var placeholderRe = regexp.MustCompile(`\{\{\s*((?:user|header)\.[A-Za-z0-9_.-]+)\s*(?:\|([^{}]*))?\}\}`)
+var placeholderRe = regexp.MustCompile(`\{\{\s*((?:user|header|session)\.[A-Za-z0-9_.-]+)\s*(?:\|([^{}]*))?\}\}`)
 
 // deniedHeaders can never be exposed, even when an operator lists them:
 // they carry credentials or CSRF material.
@@ -111,6 +116,35 @@ func (d *deps) expandDeckVars(s string) string {
 		return s
 	}
 	return model.ExpandDeckVars(s, deck.Vars)
+}
+
+// Caps on browser-supplied session values; anything outside is ignored.
+const (
+	sessionVarsMax     = 64
+	sessionVarValueMax = 4096
+)
+
+var sessionVarNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// runVars is placeholderVars plus the session.* values sent with a run.
+func (d *deps) runVars(r *http.Request, session map[string]string) map[string]string {
+	vars := d.placeholderVars(r)
+	if len(session) > sessionVarsMax {
+		return vars
+	}
+	// Names are case-insensitive; the browser already sends them lowercased,
+	// so when two differ only in case the exact lowercase one wins.
+	for k, v := range session {
+		if !sessionVarNameRe.MatchString(k) || len(v) > sessionVarValueMax {
+			continue
+		}
+		lk := strings.ToLower(k)
+		if _, taken := session[lk]; taken && lk != k {
+			continue
+		}
+		vars["session."+lk] = v
+	}
+	return vars
 }
 
 // userHandles derives DNS-1123-safe short names from a username or email:

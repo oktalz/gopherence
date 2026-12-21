@@ -938,6 +938,8 @@ function contrastColor(bg) {
 //   next | prev — same effect as the next/prev keybinding (plays click
 //                  cluster on the current slide first, then advances).
 //   menu        — opens the slide-picker overlay.
+//   ask         - opens a dialog (fields in data-click-ask); the answers
+//                 become {{session.*}} values in this browser.
 //   goto        — jumps directly to a target slide identified by
 //                 data-click-slide-id (preferred) or data-click-slide-index
 //                 (1-based). Invalid targets are ignored.
@@ -964,6 +966,14 @@ function wireClickActions(root) {
         case 'menu':
           if (menuIsOpen()) closeMenu(); else openMenu();
           break;
+        case 'ask': {
+          // Answers become {{session.*}} values in this browser.
+          let fields = [];
+          try { fields = JSON.parse(el.getAttribute('data-click-ask') || '[]'); } catch {}
+          SlidesVars.ask(fields, el.getAttribute('data-click-remember') === '1')
+            .then(saved => { if (saved) SlidesVars.refill(); });
+          break;
+        }
         case 'goto': {
           const id = el.getAttribute('data-click-slide-id') || '';
           let target = -1;
@@ -1521,7 +1531,7 @@ function wireTerminals(root) {
           const r = await SlidesAuth.authedFetch('/api/code/splice', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...SlidesVars.identityHeaders() },
-            body: JSON.stringify(body),
+            body: JSON.stringify({ ...body, vars: SlidesVars.session() }),
           });
           if (!r.ok) throw new Error(await r.text());
         } catch (e) {
@@ -1535,6 +1545,19 @@ function wireTerminals(root) {
       const finish = async (label, color, exitCode, record = true) => {
         if (splicePath) await restore(splicePath);
         if (label) writeStatus(label, color, record);
+        // Save the result of a successful run as {{session.*}} values.
+        if (exitCode === 0 && box.dataset.capture) {
+          let caps = [];
+          try { caps = JSON.parse(box.dataset.capture); } catch {}
+          const stdout = runLines.filter(l => l.stream === 'stdout').map(l => l.text).join('\n');
+          let saved = false;
+          caps.forEach(c => {
+            const v = SlidesVars.pick(stdout, c.path || '');
+            if (v === undefined) writeStatus(`[capture] "${c.path}" not found in the output; ${c.var} not set`, '#ff8888', false);
+            else { SlidesVars.set(c.var, v); saved = true; }
+          });
+          if (saved) SlidesVars.refill();
+        }
         // Persist the run so it can be replayed on next visit / on print.
         // Personal runs stay in this tab only.
         if (!privateRun) termSaveOutput(slideID, elID, runLines, exitCode);
@@ -1618,6 +1641,7 @@ function streamRun(command, cwd, ids, { onLine, onDone, onError } = {}) {
       private: !!(ids && ids.privateRun),
       placeholders: !!(ids && ids.placeholders),
       splice: (ids && ids.splice) || undefined,
+      vars: SlidesVars.session(),
     }),
     signal: ctrl.signal,
   }).then(async resp => {

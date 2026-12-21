@@ -2387,6 +2387,8 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 		Lines     int    `json:"lines"`
 		// Placeholders: the code element opted into session placeholders.
 		Placeholders bool `json:"placeholders"`
+		// Vars: the caller's own session.* values (see placeholders.go).
+		Vars map[string]string `json:"vars"`
 	}
 	if !decodeJSON(w, r, maxBodyLarge, &req) {
 		return
@@ -2402,7 +2404,7 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 	// original keeps the raw tokens.
 	if req.Placeholders {
 		req.Content = d.expandDeckVars(req.Content)
-		req.Content, _ = expandPlaceholders(req.Content, d.placeholderVars(r))
+		req.Content, _ = expandPlaceholders(req.Content, d.runVars(r, req.Vars))
 	}
 	rel, err := resolveAssetPath(req.Path)
 	if err != nil {
@@ -2738,6 +2740,8 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		// touched, so concurrent runs (different admins, different values)
 		// cannot see each other's code. Always private. Not with UseTmp.
 		Splice *isolatedSplice `json:"splice"`
+		// Vars: the caller's own session.* values (see placeholders.go).
+		Vars map[string]string `json:"vars"`
 	}
 	if !decodeJSON(w, r, maxBodySmall, &req) {
 		return
@@ -2746,7 +2750,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	// for opted-in terminals (literal braces stay literal otherwise). Any
 	// token makes the run private: its output is specific to this admin.
 	if req.Placeholders {
-		vars := d.placeholderVars(r)
+		vars := d.runVars(r, req.Vars)
 		// Deck values are public, so they do not make the run private.
 		req.Command = d.expandDeckVars(req.Command)
 		req.Prepare = d.expandDeckVars(req.Prepare)
@@ -2776,7 +2780,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		req.Private = true
 		if req.Splice.Placeholders {
 			req.Splice.Content = d.expandDeckVars(req.Splice.Content)
-			req.Splice.Content, _ = expandPlaceholders(req.Splice.Content, d.placeholderVars(r))
+			req.Splice.Content, _ = expandPlaceholders(req.Splice.Content, d.runVars(r, req.Vars))
 		}
 	}
 	persistRun := d.persistRun

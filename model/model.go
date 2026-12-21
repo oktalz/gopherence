@@ -417,6 +417,8 @@ type Element struct {
 //   - "next":   advance one click-step / one slide (same as the next-slide key)
 //   - "prev":   go back one click-step / one slide
 //   - "menu":   open the slide-picker overlay
+//   - "ask":    open a dialog with Fields and store the answers as
+//     {{session.<name>}} values in the viewer's browser
 //   - "goto":   jump to the slide whose ID is SlideID; falls back to the
 //               1-based index in SlideIndex when SlideID is empty.
 //
@@ -427,6 +429,27 @@ type ClickAction struct {
 	Kind       string `json:"kind"`
 	SlideID    string `json:"slideId,omitempty"`    // for kind="goto"
 	SlideIndex int    `json:"slideIndex,omitempty"` // 1-based fallback for kind="goto" when SlideID is empty
+	// Fields are the inputs of the kind="ask" dialog; each answer becomes
+	// the {{session.<name>}} value in the viewer's own browser.
+	Fields []AskField `json:"fields,omitempty"`
+	// Remember keeps the answers in the browser's local storage (kind="ask").
+	// Off: they last as long as the browser tab.
+	Remember bool `json:"remember,omitempty"`
+}
+
+// AskField is one input of an "ask" dialog.
+type AskField struct {
+	Name     string `json:"name"`
+	Label    string `json:"label,omitempty"`
+	Required bool   `json:"required,omitempty"`
+}
+
+// TerminalCapture saves a successful run's output as {{session.<Var>}} in the
+// viewer's browser: the whole output, or with Path one value of JSON output
+// (dot path, e.g. "status.podIP" or "items.0.metadata.name").
+type TerminalCapture struct {
+	Var  string `json:"var"`
+	Path string `json:"path,omitempty"`
 }
 
 // Padding is the per-side inner padding (in canvas px) applied to an element's
@@ -1176,6 +1199,8 @@ type TerminalContent struct {
 	// run time (and keeps that run private). Off by default so literal braces (Go templates, Helm, Mustache) are
 	// shown as written.
 	Placeholders bool `json:"placeholders,omitempty"`
+	// Capture saves the run's result as session variables (see TerminalCapture).
+	Capture []TerminalCapture `json:"capture,omitempty"`
 
 	TargetFile    string `json:"targetFile,omitempty"`        // override file path (relative to deck); falls back to code's file when dynamic
 	// CommandFromCodeID, when set, makes the terminal read its command at run

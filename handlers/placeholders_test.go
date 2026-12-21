@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -185,5 +186,35 @@ func TestUserHandles(t *testing.T) {
 		if h != tc.handle || s != tc.slug {
 			t.Errorf("userHandles(%q) = %q,%q want %q,%q", tc.in, h, s, tc.handle, tc.slug)
 		}
+	}
+}
+
+// Session values come from the caller's own browser with the run request.
+func TestRunVars_SessionValues(t *testing.T) {
+	d, tok := placeholderDeps(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/terminal/run", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	vars := d.runVars(req, map[string]string{
+		"City":     "Zagreb",
+		"bad name": "x",
+		"big":      strings.Repeat("a", sessionVarValueMax+1),
+	})
+	out, found := expandPlaceholders("{{session.city}} {{session.bad name|a}} {{session.big|b}} {{user.name}}", vars)
+	if !found || out != "Zagreb {{session.bad name|a}} b zlatko" {
+		t.Fatalf("got %q found=%v", out, found)
+	}
+	// Names that differ only in case: the lowercase one wins, every time.
+	for range 20 {
+		v := d.runVars(req, map[string]string{"Pod": "upper", "pod": "lower"})
+		if v["session.pod"] != "lower" {
+			t.Fatalf("case collision: got %q", v["session.pod"])
+		}
+	}
+	many := map[string]string{}
+	for i := range sessionVarsMax + 1 {
+		many[fmt.Sprintf("v%d", i)] = "x"
+	}
+	if _, ok := d.runVars(req, many)["session.v0"]; ok {
+		t.Fatal("an oversized set of session values was accepted")
 	}
 }

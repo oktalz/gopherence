@@ -6822,6 +6822,36 @@ function wireDeckSettings() {
 // The "goto" kind exposes a slide picker; the chosen slide is stored by
 // ID (stable across reordering) and the 1-based index is kept in sync as
 // a fallback for old slide files that may resolve by index.
+// Session variables are written one per line in the inspector.
+//   ask fields:  "name = Label", with "name* = Label" for a required one
+//   captures:    "name" (whole output) or "name = json.path"
+const SESSION_VAR_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+function splitVarLine(line) {
+  const i = line.indexOf('=');
+  return i < 0 ? [line.trim(), ''] : [line.slice(0, i).trim(), line.slice(i + 1).trim()];
+}
+function parseAskFields(text) {
+  return String(text || '').split('\n').map(splitVarLine).map(([k, label]) => {
+    const required = k.endsWith('*');
+    const name = required ? k.slice(0, -1).trim() : k;
+    const f = { name };
+    if (label) f.label = label;
+    if (required) f.required = true;
+    return f;
+  }).filter(f => SESSION_VAR_NAME_RE.test(f.name));
+}
+function formatAskFields(fields) {
+  return (fields || []).map(f => f.name + (f.required ? '*' : '') + (f.label ? ' = ' + f.label : '')).join('\n');
+}
+function parseCaptures(text) {
+  return String(text || '').split('\n').map(splitVarLine)
+    .filter(([k]) => SESSION_VAR_NAME_RE.test(k))
+    .map(([k, path]) => (path ? { var: k, path } : { var: k }));
+}
+function formatCaptures(caps) {
+  return (caps || []).map(c => c.var + (c.path ? ' = ' + c.path : '')).join('\n');
+}
+
 function clickActionEditorHTML(el) {
   const ca = el.clickAction || null;
   const kind = ca && ca.kind ? ca.kind : '';
@@ -6837,6 +6867,7 @@ function clickActionEditorHTML(el) {
     return `<option value="${escAttr(id)}" ${sel}>${escHTML(label)}</option>`;
   }).join('');
   const showGoto = (kind === 'goto') ? '' : 'display:none;';
+  const showAsk = (kind === 'ask') ? '' : 'display:none;';
   return `
     <select id="i-clickact-kind" style="width:100%">
       ${opt('',     '(none)')}
@@ -6844,10 +6875,17 @@ function clickActionEditorHTML(el) {
       ${opt('prev', 'Previous slide')}
       ${opt('menu', 'Open slide menu')}
       ${opt('goto', 'Go to slide…')}
+      ${opt('ask',  'Ask for session variables...')}
     </select>
     <div id="i-clickact-goto-row" style="margin-top:6px;${showGoto}">
       <label style="font-size:11px;color:#888">Target slide</label>
       <select id="i-clickact-target" style="width:100%">${targetOpts || '<option value="">(no slides)</option>'}</select>
+    </div>
+    <div id="i-clickact-ask-row" style="margin-top:6px;${showAsk}">
+      <label for="i-clickact-fields" style="font-size:11px;color:#888">Fields, one per line: <code>name = Label</code> (<code>name*</code> = required)</label>
+      <textarea id="i-clickact-fields" rows="3" style="width:100%" placeholder="username* = Your name">${escHTML(formatAskFields(ca && ca.fields))}</textarea>
+      <label><input type="checkbox" id="i-clickact-remember" ${ca && ca.remember ? 'checked' : ''}> Remember in the viewer's browser</label>
+      <div class="empty-msg">The viewer gets a small dialog. Use the answers as <code>{{session.name|fallback}}</code>.</div>
     </div>
   `;
 }
@@ -7081,7 +7119,7 @@ function contentEditorHTML(el) {
           Plaintext
         </label>
       </label>
-      <div style="margin-top:4px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code></label></div>
+      <div style="margin-top:4px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}}, {{session.x}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code></label></div>
       <textarea id="c-md" style="margin-top:4px;overflow:hidden;resize:none;">${escHTML(c.markdown || '')}</textarea>
       <div class="grid-2" style="margin-top:6px">
         <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, 'e.g. 64px')}</div>
@@ -7358,7 +7396,7 @@ function contentEditorHTML(el) {
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-copy" ${c.copy ? 'checked' : ''}> Copy button (copy code to clipboard)</label>
       </div>
-      <div style="margin-top:6px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> (a Run that splices this code uses your values)</label></div>
+      <div style="margin-top:6px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}}, {{session.x}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> (a Run that splices this code uses your values)</label></div>
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-scroll-end" ${c.scrollToEnd ? 'checked' : ''}> Scroll to end on load (show last lines)</label>
       </div>
@@ -7549,7 +7587,11 @@ function contentEditorHTML(el) {
       <div style="margin-top:6px">
         <label><input type="checkbox" id="c-usetmp" ${c.useTmp ? 'checked' : ''}> Run in fresh <code>/tmp/slides-&lt;id&gt;</code> (cwd is relative to it)</label>
       </div>
-      <div style="margin-top:6px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> in command (output stays private)</label></div>
+      <div style="margin-top:6px"><label title="Fill {{deck.name}} from the deck variables, and {{user.name}}, {{user.field.x}}, {{header.X-Foo}}, {{session.x}} (fallback: {{user.name|guest}}) from the session of whoever views or runs it. Off: braces are shown as written (e.g. Go templates)."><input type="checkbox" id="c-ph" ${c.placeholders ? 'checked' : ''}> Session placeholders <code>{{user.name}}</code> in command (output stays private)</label></div>
+      <div style="margin-top:6px">
+        <label for="c-capture">Save the result as session variables, one per line: <code>name</code> (whole output) or <code>name = json.path</code></label>
+        <textarea id="c-capture" rows="2" style="width:100%" placeholder="pod_ip = status.podIP">${escHTML(formatCaptures(c.capture))}</textarea>
+      </div>
       <div style="margin-top:6px">
         <label>Shared context (optional, with useTmp): terminals with the same name share one dir under the global tmp root</label>
         <input type="text" id="c-tmpctx" value="${escAttr(c.context || '')}" placeholder="e.g. demo  —  letters/digits/._- only">
@@ -9012,6 +9054,9 @@ function wireElementInspector(el) {
     const kindSel   = $('i-clickact-kind');
     const targetSel = $('i-clickact-target');
     const gotoRow   = $('i-clickact-goto-row');
+    const askRow    = $('i-clickact-ask-row');
+    const fieldsTa  = $('i-clickact-fields');
+    const rememberCb = $('i-clickact-remember');
     const writeClickAction = () => {
       const kind = kindSel.value;
       if (!kind) {
@@ -9020,6 +9065,9 @@ function wireElementInspector(el) {
         const slideId = targetSel ? (targetSel.value || '') : '';
         const idx = slideId ? ((state.slideIDs || []).indexOf(slideId) + 1) : 0;
         el.clickAction = { kind: 'goto', slideId, slideIndex: idx > 0 ? idx : 0 };
+      } else if (kind === 'ask') {
+        el.clickAction = { kind: 'ask', fields: parseAskFields(fieldsTa.value) };
+        if (rememberCb.checked) el.clickAction.remember = true;
       } else {
         el.clickAction = { kind };
       }
@@ -9027,9 +9075,12 @@ function wireElementInspector(el) {
     };
     kindSel.onchange = () => {
       if (gotoRow) gotoRow.style.display = (kindSel.value === 'goto') ? '' : 'none';
+      if (askRow) askRow.style.display = (kindSel.value === 'ask') ? '' : 'none';
       writeClickAction();
     };
     if (targetSel) targetSel.onchange = writeClickAction;
+    if (fieldsTa) fieldsTa.oninput = writeClickAction;
+    if (rememberCb) rememberCb.onchange = writeClickAction;
   }
 
   // Animate this element: open the timeline, where the selected element has
@@ -9582,6 +9633,11 @@ function wireElementInspector(el) {
       $('c-usetmp').onchange = () => { el.content.useTmp = $('c-usetmp').checked; markDirty(); renderCanvas(); };
       if ($('c-ph')) $('c-ph').onchange = () => { el.content.placeholders = $('c-ph').checked; markDirty(); renderCanvas(); };
       $('c-tmpctx').oninput = () => { el.content.context = $('c-tmpctx').value.trim(); markDirty(); renderElementRAF(el); };
+      $('c-capture').oninput = () => {
+        const caps = parseCaptures($('c-capture').value);
+        if (caps.length) el.content.capture = caps; else delete el.content.capture;
+        markDirty();
+      };
       $('c-runh-grp').querySelectorAll('button').forEach(b => b.onclick = () => {
         el.content.runButtonH = b.dataset.v; markDirty(); renderCanvas(); renderInspector();
       });

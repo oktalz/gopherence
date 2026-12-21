@@ -452,7 +452,24 @@ func writeAnimAttrs(w io.Writer, el model.Element) {
 			writeInt(w, ca.SlideIndex)
 			_, _ = io.WriteString(w, `"`)
 		}
+		if ca.Kind == "ask" {
+			writeJSONAttr(w, "data-click-ask", ca.Fields)
+			if ca.Remember {
+				_, _ = io.WriteString(w, ` data-click-remember="1"`)
+			}
+		}
 	}
+}
+
+// writeJSONAttr emits name="<json of v>" for the viewer to parse.
+func writeJSONAttr(w io.Writer, name string, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	_, _ = io.WriteString(w, ` `+name+`="`)
+	writeEsc(w, string(raw))
+	_, _ = io.WriteString(w, `"`)
 }
 
 func writeElementStyle(w io.Writer, el model.Element) {
@@ -1704,6 +1721,9 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	_, _ = io.WriteString(b, `" data-cleanup="`)
 	writeEsc(b, c.Cleanup)
 	_, _ = io.WriteString(b, `"`)
+	if len(c.Capture) > 0 {
+		writeJSONAttr(b, "data-capture", c.Capture)
+	}
 	if c.AutoRun {
 		_, _ = io.WriteString(b, ` data-autorun="1"`)
 	}
