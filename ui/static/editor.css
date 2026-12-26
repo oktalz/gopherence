@@ -2027,6 +2027,32 @@ body:not(.light) .inspector .moment-note { color: #eab062; }
 .actions-panel-body label:has(> input[type="checkbox"]) { color: var(--fg); cursor: pointer; }
 #deck-panel-body .deck-tab-sec[hidden] { display: none; }
 
+/* Element inspector tabs: the deck settings look, sized for the narrow panel. */
+.inspector .el-tabs {
+  display: flex;
+  gap: 2px;
+  margin: 8px 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+.inspector .el-tab {
+  flex: 1;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  min-width: 0;
+  padding: 6px 2px;
+  margin-bottom: -1px;
+  cursor: pointer;
+}
+.inspector .el-tab:hover { background: var(--bg-hover); color: var(--fg); }
+.inspector .el-tab[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent, #4a90e2); }
+.inspector .el-tab-sec[hidden] { display: none; }
+
 .actions-panel-resize {
   position: absolute;
   right: 0;

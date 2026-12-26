@@ -5927,6 +5927,7 @@ function renderInspector() {
       : '';
     ins.innerHTML = multi + elementInspectorHTML(sel);
     wireElementInspector(sel);
+    wireElTabs(ins);
   } else {
     ins.innerHTML = slideInspectorHTML(sl);
     wireSlideInspector(sl);
@@ -6938,7 +6939,33 @@ function clickActionEditorHTML(el) {
   `;
 }
 
+// The element fields are split over tabs, like the deck settings. Every tab's
+// fields stay in the DOM (hidden sections), so wireElementInspector is unchanged.
+const EL_TABS = [
+  ['content',   'Content'],
+  ['layout',    'Layout'],
+  ['style',     'Style'],
+  ['behaviour', 'Actions'],
+];
+const EL_TAB_KEY = 'slides:editor:elTab';
+function currentElTab() {
+  let t = '';
+  try { t = localStorage.getItem(EL_TAB_KEY) || ''; } catch {}
+  return EL_TABS.some(([k]) => k === t) ? t : EL_TABS[0][0];
+}
+function wireElTabs(root) {
+  root.querySelectorAll('[data-el-tab]').forEach(btn => {
+    btn.onclick = () => {
+      const k = btn.dataset.elTab;
+      try { localStorage.setItem(EL_TAB_KEY, k); } catch {}
+      root.querySelectorAll('[data-el-tab]').forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+      root.querySelectorAll('[data-el-sec]').forEach(sec => { sec.hidden = sec.dataset.elSec !== k; });
+    };
+  });
+}
 function elementInspectorHTML(el) {
+  const tab = currentElTab();
+  const sec = k => `<section class="el-tab-sec" data-el-sec="${k}" ${tab === k ? '' : 'hidden'}>`;
   const t = el.transform || {};
   const al = el.align || {};
   // Lines are 1-D: their geometry is the endpoints (edited in Content), so the
@@ -6950,10 +6977,14 @@ function elementInspectorHTML(el) {
       <label>Name</label>
       <input type="text" id="i-el-name" value="${escAttr(el.name || '')}" placeholder="${escAttr(cap(el.type) + ' element')}" title="Author-facing label; shown in action lists. Not an identifier.">
     </div></div>
-    <h3 style="margin-top:6px">Content</h3>
+    <div class="el-tabs" role="tablist">
+      ${EL_TABS.map(([k, label]) => `<button type="button" class="el-tab" role="tab" data-el-tab="${k}" aria-selected="${tab === k}">${label}</button>`).join('')}
+    </div>
+    ${sec('content')}
     ${contentEditorHTML(el)}
+    </section>
+    ${sec('layout')}
     ${line ? '' : `
-    <h3 style="margin-top:12px">Layout</h3>
     ${(window.Timeline && Timeline.editingMoment() && elementHasActions(state.currentSlide, el.id))
       ? '<div class="moment-note">Start position. To change where it is at the timeline moment, drag it on the slide.</div>' : ''}
     <div class="grid-2 grid-centered">
@@ -6973,12 +7004,7 @@ function elementInspectorHTML(el) {
       <input type="range" id="i-op" min="0" max="1" step="0.05" value="${el.opacity !== undefined && el.opacity !== null ? el.opacity : 1}" style="width:100%">
     </div>
     ${line ? '' : `
-    <h3 style="margin-top:12px">Transform</h3>
-    <div class="grid-2 grid-centered">
-      <div><label>Scale X</label>${numStepperHTML('i-sx', t.scale?.x || 1, { step: 0.1 })}</div>
-      <div><label>Scale Y</label>${numStepperHTML('i-sy', t.scale?.y || 1, { step: 0.1 })}</div>
-      <div><label>Skew X°</label>${numStepperHTML('i-skx', t.skew?.x || 0)}</div>
-      <div><label>Skew Y°</label>${numStepperHTML('i-sky', t.skew?.y || 0)}</div>
+    <div class="grid-2 grid-centered" style="margin-top:6px">
       <div><label>Rotate°</label>${numStepperHTML('i-rot', t.rotate || 0)}</div>
       <div><label>Z</label>${numStepperHTML('i-z', el.z || 0)}</div>
     </div>
@@ -6994,6 +7020,23 @@ function elementInspectorHTML(el) {
       <button data-v="top" ${al.v === 'top' || !al.v ? 'class=active' : ''}>Top</button>
       <button data-v="middle" ${al.v === 'middle' ? 'class=active' : ''}>Middle</button>
       <button data-v="bottom" ${al.v === 'bottom' ? 'class=active' : ''}>Bottom</button>
+    </div>`}
+    <h3 style="margin-top:12px">Order</h3>
+    <div class="btn-group">
+      <button id="i-front" title="Bring to Front">Front</button>
+      <button id="i-fwd" title="Bring Forward">Forward</button>
+      <button id="i-back" title="Send Backward">Backward</button>
+      <button id="i-bottom" title="Send to Back">Back</button>
+    </div>
+    </section>
+    ${sec('style')}
+    ${line ? '' : `
+    <h3 style="margin-top:6px">Transform</h3>
+    <div class="grid-2 grid-centered">
+      <div><label>Scale X</label>${numStepperHTML('i-sx', t.scale?.x || 1, { step: 0.1 })}</div>
+      <div><label>Scale Y</label>${numStepperHTML('i-sy', t.scale?.y || 1, { step: 0.1 })}</div>
+      <div><label>Skew X°</label>${numStepperHTML('i-skx', t.skew?.x || 0)}</div>
+      <div><label>Skew Y°</label>${numStepperHTML('i-sky', t.skew?.y || 0)}</div>
     </div>
     <h3 style="margin-top:12px">Padding</h3>
     <div class="pad-cross">
@@ -7018,19 +7061,15 @@ function elementInspectorHTML(el) {
     <textarea id="i-css" rows="3" spellcheck="false"
       placeholder="border: 2px solid #f0f; box-shadow: 0 0 12px #000;"
       style="width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,monospace;font-size:12px;resize:vertical;">${escHTML(el.customCSS || '')}</textarea>
+    </section>
+    ${sec('behaviour')}
     <h3 style="margin-top:12px">Animation</h3>
     <button id="i-el-add-action" type="button"
       style="width:100%;padding:6px;border-radius:3px;cursor:pointer"
       title="Open the timeline: this element gets a row there; click in it to add an effect at that moment">✦ Animate in the timeline…</button>
     <h3 style="margin-top:12px">Click action</h3>
     ${clickActionEditorHTML(el)}
-    <h3 style="margin-top:12px">Order</h3>
-    <div class="btn-group">
-      <button id="i-front" title="Bring to Front">Front</button>
-      <button id="i-fwd" title="Bring Forward">Forward</button>
-      <button id="i-back" title="Send Backward">Backward</button>
-      <button id="i-bottom" title="Send to Back">Back</button>
-    </div>
+    </section>
     <div style="margin-top:12px"><button id="i-del" style="width:100%;background:#5a2a2a;border:1px solid #7a3a3a;color:#fff;padding:6px;border-radius:3px;cursor:pointer">Delete element</button></div>
   `;
 }
