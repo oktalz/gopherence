@@ -1429,7 +1429,9 @@ function wireTerminals(root) {
 
     // Queue the replay so the loop below runs them one at a time. The UI is
     // already wired synchronously below; only the network call defers.
-    toReplay.push([box, { showExit }]);
+    // A terminal that runs on open shows its new run only: the replay would
+    // land in the same box and double the output.
+    if (!(canRunTerminal && box.dataset.autorun === '1')) toReplay.push([box, { showExit }]);
 
     // Non-editor viewers see the output box but no Run button. They also
     // skip the autorun side-effect at the end of this block — the server
