@@ -234,30 +234,37 @@ the binary, Chromium for PDF/PNG export and git:
 ```sh
 docker run --rm -p 8080:8080 -v "$PWD/my-deck:/deck" ghcr.io/oktalz/gopherence
 docker run --rm -p 8080:8080 ghcr.io/oktalz/gopherence --git https://github.com/you/deck
-make image                     # build it locally from the root Dockerfile
+task image                     # build it locally from the root Dockerfile
 ```
 
 Binaries for Linux, macOS and Windows (amd64/arm64) are built by GoReleaser
-when a `v*` tag is pushed (`.github/workflows/release.yml`); `make
+when a `v*` tag is pushed (`.github/workflows/release.yml`); `task
 release-snapshot` does a local dry run into `dist/`.
 
 `.local/Dockerfile` builds a sandbox image (Go, Node/TypeScript, Bun and the
 binary) for rootless Podman, so terminal elements have toolchains to run:
 
 ```sh
-make sandbox                   # build + run, serving ./meetup
-make sandbox DECK=./my-deck    # serve another deck
-make up                        # same via podman compose
-make help                      # all targets
+task sandbox                   # build + run, serving ./meetup
+task sandbox DECK=./my-deck    # serve another deck
+task up                        # same via podman compose
+task --list                    # all targets
 ```
 
 Then open <http://localhost:8080/editor>.
 
 ## Development
 
+Tasks are in `taskfile.yml` and run with [Task](https://taskfile.dev/)
+(`go install github.com/go-task/task/v3/cmd/task@latest`). The Go tools they
+use are pinned there and installed on first use:
+
 ```sh
-go test ./...
-go vet ./...
+task ci            # tidy, format, lint, test
+task test
+task lint
+task legal         # govulncheck + dependency licenses
+task tools-check   # pinned tools with a newer version
 ```
 
 The UI is plain HTML/CSS/JS in `ui/`, embedded into the binary. A rebuild

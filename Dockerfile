@@ -9,7 +9,7 @@
 #
 #   docker run --rm -p 8080:8080 ghcr.io/oktalz/gopherence --git https://github.com/you/deck
 #
-# Build locally (any arch):  docker build -t gopherence .   (or `make image`)
+# Build locally (any arch):  docker build -t gopherence .   (or `task image`)
 
 # ---------------------------------------------------------------------------
 # Build: Go cross-compiles natively for each target platform, so multi-arch

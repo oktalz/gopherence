@@ -1,0 +1,266 @@
+#https://taskfile.dev/
+version: "3"
+
+vars:
+  # check-go-tool resolves (and if needed installs) each pinned tool built with
+  # the current Go version, and prints its path. `go run` bootstraps it, so no
+  # separate install step is needed.
+  CHECK_GO_TOOL: go run github.com/oktalz/check-go-tool@latest
+  # pinned tools: {{.TOOLS.<name>}}
+  TOOLS:
+    map:
+      betteralign: github.com/dkorunic/betteralign/cmd/betteralign@v0.16.1
+      staticcheck: honnef.co/go/tools/cmd/staticcheck@v0.8.2
+      govulncheck: golang.org/x/vuln/cmd/govulncheck@v1.10.0
+      gofumpt: mvdan.cc/gofumpt@v0.12.0
+      revive: github.com/mgechev/revive@v1.17.1
+      gotestsum: gotest.tools/gotestsum@v1.13.0
+      go-sbom: github.com/oktalz/go-sbom@v0.3.0
+      goreleaser: github.com/goreleaser/goreleaser/v2@v2.20.7
+
+  # Not aligned by betteralign: field order in model/ is the key order of the
+  # deck JSON, and the store relies on Deck.Version being first.
+  ALIGN_EXCLUDE: model
+
+  # Settings below can be overridden: `task sandbox DECK=./my-deck`, or from
+  # the environment / .env.
+  IMAGE: '{{.IMAGE | default "gopherence-sandbox"}}'
+  # Release image (root Dockerfile), published to GHCR by .github/workflows/docker.yml.
+  GHCR_IMAGE: '{{.GHCR_IMAGE | default "ghcr.io/oktalz/gopherence"}}'
+  PORT: '{{.PORT | default "8080"}}'
+  # Deck served by the sandbox; lives in the meetup/ subfolder by default.
+  DECK: '{{.DECK | default "./meetup"}}'
+
+  # Match the image user to the host user; rootless Podman's --userns=keep-id then
+  # maps host UID -> same UID in the container, so bind-mounted decks stay writable.
+  HOST_UID:
+    sh: id -u
+  HOST_GID:
+    sh: id -g
+  # ":Z" relabels the mount for SELinux (needed on Fedora/RHEL; harmless elsewhere).
+  DECK_MOUNT: '{{if .DECK}}-v "{{if osIsAbs .DECK}}{{.DECK}}{{else}}{{joinPath .ROOT_DIR .DECK}}{{end}}:/deck:Z"{{end}}'
+  PODMAN_RUN: podman run --rm -p {{.PORT}}:8080 --userns=keep-id {{.DECK_MOUNT}}
+  # `env` sets the child's environment without assigning to UID, which is a
+  # read-only variable in most shells. The project name is pinned so container
+  # names don't float with the directory and down/restart always find the stack.
+  COMPOSE: env UID={{.HOST_UID}} GID={{.HOST_GID}} DECK="{{.DECK}}" COMPOSE_PROJECT_NAME=gopherence podman compose
+
+dotenv:
+  - .env
+
+# Tool *_BIN vars resolve the binary path with check-go-tool.
+tasks:
+  default:
+    desc: "list available tasks"
+    silent: true
+    cmds:
+      - task --list
+
+  ci:
+    desc: "do almost all the checks"
+    cmds:
+      - task: tidy
+      - task: format
+      - task: lint
+      - task: test
+
+  test:
+    desc: "run Go tests"
+    vars:
+      GOTESTSUM_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.gotestsum}}"
+    cmds:
+      - "{{.GOTESTSUM_BIN}} --format-icons=hivis --format=testdox --format-hide-empty-pkg -- -count=1 -v ./..."
+
+  tidy:
+    desc: "run Go mod tidy"
+    cmds:
+      - go mod tidy
+
+  lint:
+    desc: "run Go linters"
+    vars:
+      REVIVE_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.revive}}"
+      STATICCHECK_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.staticcheck}}"
+      BETTERALIGN_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.betteralign}}"
+    cmds:
+      - "{{.REVIVE_BIN}} -config revive.toml -formatter friendly -set_exit_status ./..."
+      - "{{.STATICCHECK_BIN}} ./..."
+      - "{{.BETTERALIGN_BIN}} -exclude_dirs {{.ALIGN_EXCLUDE}} ./..."
+
+  format:
+    desc: "formats the code"
+    vars:
+      BETTERALIGN_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.betteralign}}"
+      GOFUMPT_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.gofumpt}}"
+    cmds:
+      - go fix ./...
+      - "{{.BETTERALIGN_BIN}} -exclude_dirs {{.ALIGN_EXCLUDE}} -apply ./... || true"
+      # not `gofumpt .`: that would also rewrite the ignored decks in .local/
+      - git ls-files -co --exclude-standard '*.go' | xargs {{.GOFUMPT_BIN}} -l -w
+
+  licenses:
+    desc: "check licenses"
+    vars:
+      GO_SBOM_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{index .TOOLS \"go-sbom\"}}"
+    cmds:
+      # file and allowed licenses come from .go-sbom.yml
+      - "{{.GO_SBOM_BIN}} --check"
+
+  govulncheck:
+    desc: "scan for known vulnerabilities"
+    vars:
+      GOVULNCHECK_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.govulncheck}}"
+    cmds:
+      - "{{.GOVULNCHECK_BIN}} -show verbose ./..."
+
+  legal:
+    desc: "check legal"
+    cmds:
+      - task: govulncheck
+      - task: licenses
+
+  tools-check:
+    desc: 'report pinned go tools that have a newer version (fails if any)'
+    silent: true
+    cmds:
+      # check every tool before failing, so one outdated tool doesn't hide the rest
+      - |
+        status=0
+        for tool in {{range .TOOLS}}{{.}} {{end}}; do
+          {{.CHECK_GO_TOOL}} --check "$tool" || status=1
+        done
+        exit $status
+
+  tools-install:
+    desc: 'install all go tools'
+    cmds:
+      - for: {var: TOOLS}
+        cmd: "{{.CHECK_GO_TOOL}} '{{.ITEM}}' >/dev/null"
+
+  # --- sandbox (rootless Podman) ----------------------------------------------
+
+  sandbox:
+    desc: "build the sandbox image and run it (DECK=./my-deck serves another deck)"
+    cmds:
+      - task: build
+      - task: run
+
+  build:
+    desc: "build the sandbox image (baked for the current host user)"
+    cmds:
+      - podman build -f .local/Dockerfile --build-arg UID={{.HOST_UID}} --build-arg GID={{.HOST_GID}} -t {{.IMAGE}} .
+
+  run:
+    desc: "run the sandbox rootless, serving on http://localhost:PORT/editor"
+    cmds:
+      - "{{.PODMAN_RUN}} --name {{.IMAGE}} {{.IMAGE}}"
+
+  sh:
+    desc: "open a shell in the sandbox (go, tsc, node all available)"
+    interactive: true
+    cmds:
+      - "{{.PODMAN_RUN}} -it {{.IMAGE}} bash"
+
+  stop:
+    desc: "stop a running sandbox container"
+    cmds:
+      - cmd: podman stop {{.IMAGE}}
+        ignore_error: true
+
+  clean:
+    desc: "remove the sandbox image"
+    cmds:
+      - cmd: podman rmi {{.IMAGE}}
+        ignore_error: true
+
+  # --- podman compose ---------------------------------------------------------
+
+  up:
+    desc: "build + start via podman compose (foreground; Ctrl-C to stop)"
+    cmds:
+      - "{{.COMPOSE}} up --build"
+
+  down:
+    desc: "stop and remove the compose stack"
+    cmds:
+      - "{{.COMPOSE}} down"
+
+  # podman-compose 1.0.6 leaves partial stacks behind and a disk-full build can
+  # corrupt the overlay store, so this project is torn down completely before
+  # rebuilding. --force-recreate replaces the existing container instead of
+  # erroring on the fixed compose name. Other images are not touched, so the base
+  # toolchain layers stay cached; `task purge` wipes all podman storage.
+  restart:
+    desc: "fully clean (container, image, build cache), then rebuild and start"
+    cmds:
+      - cmd: "{{.COMPOSE}} down"
+        ignore_error: true
+      - cmd: podman stop {{.IMAGE}} gopherence_gopherence_1
+        ignore_error: true
+      - cmd: podman rm -f {{.IMAGE}} gopherence_gopherence_1
+        ignore_error: true
+      - cmd: podman image rm -f {{.IMAGE}}
+        ignore_error: true
+      - cmd: podman builder prune -f
+        ignore_error: true
+      - "{{.COMPOSE}} up --build -d --force-recreate"
+
+  # For a corrupted overlay store ("no such file or directory" on a storage
+  # layer). The deck on the host is a bind mount, so it is untouched.
+  purge:
+    desc: "nuke ALL podman storage (images, containers, volumes, build cache)"
+    cmds:
+      - podman system reset -f
+
+  logs:
+    desc: "follow logs of the compose stack"
+    cmds:
+      - "{{.COMPOSE}} logs -f"
+
+  # --- release: GHCR image + GoReleaser ---------------------------------------
+
+  image:
+    desc: "build the release image (GHCR_IMAGE:VERSION) for this machine"
+    vars: &release-vars
+      ENGINE:
+        sh: echo "${ENGINE:-$(command -v docker >/dev/null 2>&1 && echo docker || echo podman)}"
+      VERSION:
+        sh: echo "${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
+      COMMIT_DATE:
+        sh: git log -1 --format=%cI 2>/dev/null || true
+    cmds:
+      - >-
+        {{.ENGINE}} build --build-arg VERSION={{.VERSION}} --build-arg COMMIT_DATE={{.COMMIT_DATE}}
+        -t {{.GHCR_IMAGE}}:{{.VERSION}} -t {{.GHCR_IMAGE}}:latest .
+
+  image-push:
+    desc: "build + push the release image (docker login ghcr.io first)"
+    vars: *release-vars
+    cmds:
+      - task: image
+      - "{{.ENGINE}} push {{.GHCR_IMAGE}}:{{.VERSION}}"
+      - "{{.ENGINE}} push {{.GHCR_IMAGE}}:latest"
+
+  release-check:
+    desc: "validate .goreleaser.yaml"
+    vars:
+      GORELEASER_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.goreleaser}}"
+    cmds:
+      - "{{.GORELEASER_BIN}} check"
+
+  release-snapshot:
+    desc: "build all release archives locally into dist/ (no publish)"
+    vars:
+      GORELEASER_BIN:
+        sh: "{{.CHECK_GO_TOOL}} {{.TOOLS.goreleaser}}"
+    cmds:
+      - "{{.GORELEASER_BIN}} release --snapshot --clean"

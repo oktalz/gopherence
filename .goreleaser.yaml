@@ -2,7 +2,7 @@
 # Run by .github/workflows/release.yml; the container image is built by
 # .github/workflows/docker.yml from the Dockerfile.
 #
-# Local dry run:  make release-snapshot   (output in dist/)
+# Local dry run:  task release-snapshot   (output in dist/)
 version: 2
 
 project_name: gopherence
