@@ -15,6 +15,19 @@ type Config struct {
 	Version bool
 	NoAdmin bool
 
+	// Bwrap selects the terminal sandbox mode: "off" (default), "isolate"
+	// (every terminal command's external binaries run in a bubblewrap
+	// sandbox with no external network) or "net" (sandbox with external
+	// network access). Linux only; requires bwrap installed. Validated at
+	// startup by handlers.CheckBwrap.
+	Bwrap string
+
+	// BwrapRO/BwrapRW are comma-separated extra host paths mounted into the
+	// sandbox (with --bwrap): read-only and read-write respectively. The run
+	// root is always writable; everything else needs opting in.
+	BwrapRO string
+	BwrapRW string
+
 	// Remote/packed sources. When GitURL or Archive is set the deck is
 	// cloned / unpacked into a temp dir at startup and served from there.
 	// Dir, GitURL and Archive are mutually exclusive.
@@ -45,6 +58,9 @@ func Get() Config {
 		Port:            envInt("PORT", 8080),
 		Dir:             envStr("DIR", ""),
 		NoAdmin:         envBool("NO_ADMIN", false),
+		Bwrap:           envStr("BWRAP", "off"),
+		BwrapRO:         envStr("BWRAP_RO", ""),
+		BwrapRW:         envStr("BWRAP_RW", ""),
 		GitURL:          envStr("GIT_URL", ""),
 		GitRef:          envStr("GIT_REF", ""),
 		Archive:         envStr("ARCHIVE", ""),
@@ -68,6 +84,23 @@ func Get() Config {
 	flag.StringVar(&c.DeckPath, "git-path", c.DeckPath, "alias for --deck-path")
 	flag.BoolVar(&c.Version, "version", false, "print version and exit")
 	flag.BoolVar(&c.NoAdmin, "no-admin", c.NoAdmin, "disable passcode auth (allow all edits)")
+	flag.StringVar(&c.Bwrap, "bwrap", c.Bwrap, "sandbox terminal commands in bubblewrap: off, isolate (no external network) or net (allow network) (Linux only; needs bwrap)")
+	// Repeated flags add up; each value is a path, and the combined list is
+	// comma-separated (the env var keeps the comma-separated form).
+	flag.Func("bwrap-ro", "extra host path mounted read-only into the sandbox (with --bwrap); repeat or comma-separate for several", func(s string) error {
+		if c.BwrapRO != "" {
+			c.BwrapRO += ","
+		}
+		c.BwrapRO += s
+		return nil
+	})
+	flag.Func("bwrap-rw", "extra host path mounted read-write into the sandbox (with --bwrap); repeat or comma-separate for several", func(s string) error {
+		if c.BwrapRW != "" {
+			c.BwrapRW += ","
+		}
+		c.BwrapRW += s
+		return nil
+	})
 	flag.StringVar(&c.RhttpAddr, "rhttp-addr", c.RhttpAddr, "reverse-http proxy host:port (enables the tunnel when non-empty)")
 	flag.StringVar(&c.RhttpSNI, "rhttp-sni", c.RhttpSNI, "TLS SNI for the reverse-http proxy (defaults to host of --rhttp-addr)")
 	flag.StringVar(&c.RhttpCert, "rhttp-cert", c.RhttpCert, "PEM client cert for reverse-http mTLS")

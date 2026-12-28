@@ -59,6 +59,18 @@ type Options struct {
 	// and the username a browser offers (X-Slides-Username, ?username=) is
 	// no longer accepted. The proxy must set or strip it on every request.
 	UserHeader string
+
+	// Bwrap selects the terminal sandbox mode (see sandbox_exec.go):
+	// "off" (default), "isolate" (every external command runs in a
+	// bubblewrap sandbox with no external network) or "net" (sandbox with
+	// external network access). Requires bwrap on Linux; validated at
+	// startup by CheckBwrap.
+	Bwrap string
+
+	// BwrapRO/BwrapRW are comma-separated extra host paths mounted into the
+	// sandbox (see sandbox_exec.go): read-only and read-write respectively.
+	BwrapRO string
+	BwrapRW string
 }
 
 type deps struct {
@@ -71,6 +83,15 @@ type deps struct {
 
 	// noAdmin mirrors Options.NoAdmin; checked by the auth middleware.
 	noAdmin bool
+
+	// bwrap mirrors Options.Bwrap: "off", "isolate" or "net". Gates the
+	// sandbox exec middleware on the terminal runner (see sandbox_exec.go).
+	bwrap string
+
+	// bwrapRO/bwrapRW mirror Options.BwrapRO/BwrapRW: comma-separated extra
+	// host paths mounted into the sandbox.
+	bwrapRO string
+	bwrapRW string
 
 	// exposedHeaders is the canonicalised Options.ExposedHeaders allowlist.
 	exposedHeaders []string
@@ -412,6 +433,9 @@ func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 		shutdownCtx:    ctx,
 		shutdownCancel: cancel,
 		noAdmin:        opts.NoAdmin,
+		bwrap:          opts.Bwrap,
+		bwrapRO:        opts.BwrapRO,
+		bwrapRW:        opts.BwrapRW,
 		exposedHeaders: normalizeExposedHeaders(opts.ExposedHeaders),
 		userHeader:     userHeaderOption(opts),
 		workspaces:     map[string]*workspace{},
@@ -2813,8 +2837,9 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	// Confine shell FS to either <deck>/assets or a fresh per-run tmp dir, via
 	// os.Root; kernel rejects escapes. Dir is absolute (sh/v3 requires that)
 	// but all built-in file ops go through root. External binaries (go, git,
-	// sh, …) are spawned as normal OS processes and are unaffected by the
-	// root — they inherit workDir as cwd.
+	// sh, …) are spawned as normal OS processes that inherit workDir as cwd —
+	// unless --bwrap is on, when they run inside a bubblewrap sandbox that
+	// confines them to root as well (see sandbox_exec.go).
 	var root *os.Root
 	if req.UseTmp {
 		var tmpPath string
@@ -3011,14 +3036,27 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	runner, err := interp.New(
+	sandboxed := d.bwrap == "isolate" || d.bwrap == "net"
+	envOpt := interp.Env(nil)
+	if sandboxed {
+		// A sandboxed shell must not inherit the server's environment:
+		// slide scripts could read host tokens through shell builtins.
+		envOpt = interp.Env(bwrapRunnerEnv())
+	}
+	runnerOpts := []interp.RunnerOption{
 		interp.Dir(workDir),
-		interp.Env(nil),
+		envOpt,
 		interp.StdIO(nil, gate(stdoutW), gate(stderrW)),
 		interp.OpenHandler(rootOpenHandler(root)),
 		interp.StatHandler(rootStatHandler(root)),
 		interp.ReadDirHandler2(rootReadDirHandler(root)),
-	)
+	}
+	if sandboxed {
+		// --bwrap=isolate/net: every external command runs sandboxed;
+		// --bwrap=net additionally allows external network access.
+		runnerOpts = append(runnerOpts, interp.ExecHandlers(sandboxExecMiddleware(root.Name(), d.bwrap == "net", splitPaths(d.bwrapRO), splitPaths(d.bwrapRW))))
+	}
+	runner, err := interp.New(runnerOpts...)
 	if err != nil {
 		sseWriteJSON(w, flusher, "stderr", map[string]string{"line": "init error: " + err.Error()})
 		capture("stderr", "init error: "+err.Error())

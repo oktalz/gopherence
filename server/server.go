@@ -122,6 +122,9 @@ func isLoopback(addr string) bool {
 }
 
 func Start(cfg config.Config) error {
+	if err := handlers.CheckBwrap(cfg.Bwrap, cfg.BwrapRO, cfg.BwrapRW); err != nil {
+		return err
+	}
 	dir := cfg.Dir
 	if dir == "" {
 		var err error
@@ -150,6 +153,9 @@ func Start(cfg config.Config) error {
 	shutdown := handlers.Register(mux, st, handlers.Options{
 		NoAdmin:   cfg.NoAdmin,
 		LocalAddr: localAddr,
+		Bwrap:     cfg.Bwrap,
+		BwrapRO:   cfg.BwrapRO,
+		BwrapRW:   cfg.BwrapRW,
 		// Comma-separated request headers slides may use via {{header.<Name>}}.
 		ExposedHeaders: strings.Split(environment.Getenv("EXPOSED_HEADERS"), ","),
 		// Header an authenticating proxy sets to the user (with --no-admin).
@@ -184,6 +190,11 @@ func Start(cfg config.Config) error {
 
 	if cfg.NoAdmin {
 		log.Printf("gopherence: --no-admin set, passcode checks DISABLED — anyone with network access can edit, write files, and run commands")
+	}
+	if cfg.Bwrap == "net" {
+		log.Printf("gopherence: --bwrap=net set, all terminal commands run in a bubblewrap sandbox with network access — the sandbox shares the host network, so slide code can reach 127.0.0.1 services (databases, dev servers, gopherence itself)")
+	} else if cfg.Bwrap == "isolate" {
+		log.Printf("gopherence: --bwrap=isolate set, all terminal commands run in a bubblewrap sandbox with no external network")
 	}
 	if !isLoopback(cfg.Addr) {
 		log.Printf("gopherence: WARNING — bound to %q which is reachable beyond localhost. The terminal endpoint runs arbitrary shell on this host; only do this on a trusted network.", cfg.Addr)

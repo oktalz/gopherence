@@ -196,6 +196,10 @@ Every flag has an environment variable `GOPHERENCE_<NAME>` (the older
 | `--address` | `ADDRESS` | `127.0.0.1` | Bind address |
 | `--port` | `PORT` | `8080` | HTTP port |
 | `--no-admin` | `NO_ADMIN` | `false` | Disable passcode checks |
+| `--bwrap` | `BWRAP` | `off` | Sandbox terminal commands in bubblewrap: `off`, `isolate` (no external network) or `net` (allow network — shares the host network, so slide code can reach 127.0.0.1 services and gopherence itself). Checked at startup: refuses to run on Windows or without a working bwrap (Linux only) |
+| `--bwrap-ro` | `BWRAP_RO` | | Comma-separated extra host paths mounted read-only into the sandbox (e.g. a Go GOROOT or module cache) |
+| `--bwrap-rw` | `BWRAP_RW` | | Comma-separated extra host paths mounted read-write into the sandbox (e.g. a persistent GOCACHE dir) |
+| | `BWRAP_PASS_ENV` | none | Comma-separated extra env vars passed through to sandboxed terminal commands (with `--bwrap`) |
 | `--version` | | | Print version and exit |
 | | `CHROME` | auto | Chrome/Chromium for PDF/PNG export |
 | | `EXPOSED_HEADERS` | none | Comma-separated request headers slides may show as `{{header.<Name>}}` (credential headers are never exposed) |
@@ -203,6 +207,43 @@ Every flag has an environment variable `GOPHERENCE_<NAME>` (the older
 | | `USER_HEADER` | off | With `--no-admin`: header an authenticating proxy sets to the user name |
 
 `--dir`, `--git` and `--archive` are mutually exclusive.
+
+### Sandboxing terminal commands
+
+With `--bwrap=isolate` every external terminal command runs in a bubblewrap
+sandbox confined to the run root, with no external network. `--bwrap=net`
+additionally shares the host network — including 127.0.0.1, so slide code
+can reach local services and gopherence itself.
+
+Of the executed command only the binary itself is mounted, not the directory
+it is in. A tool outside the system directories that needs the files around
+it (a Python virtualenv, for example) must have them listed with
+`--bwrap-ro`. Repeated `--bwrap-ro` / `--bwrap-rw` flags add up.
+
+Go toolchains inside the sandbox need their caches mounted explicitly,
+because the sandbox gets a fresh tmpfs as `$HOME`. Use a cache directory
+only the sandbox writes to — never share your normal Go build cache
+read-write with untrusted slide code: Go trusts what it finds in the
+cache, so a slide could plant code that runs in your next host build.
+
+```sh
+export GOCACHE="$HOME/.cache/gopherence-go-build" GOMODCACHE="$HOME/go/pkg/mod"
+export GOPHERENCE_BWRAP_PASS_ENV=GOCACHE,GOMODCACHE
+mkdir -p "$GOCACHE" "$GOMODCACHE"
+gopherence --bwrap=isolate \
+  --bwrap-rw "$GOCACHE" \
+  --bwrap-ro "$GOMODCACHE"
+```
+
+The module cache is mounted read-only and resolves already-downloaded
+dependencies offline. If Go is installed outside the system directories
+(a version manager, or `/usr/local/go`), mount its GOROOT too:
+`--bwrap-ro "$(go env GOROOT)"`.
+
+Scripts with a `#!` shebang resolve their interpreter inside the sandbox,
+so an interpreter installed by a version manager (nvm, pyenv) is not found
+through `#!/usr/bin/env node`. Call the interpreter explicitly
+(`node script.js`), or mount it with `--bwrap-ro`.
 
 Settings can also live in env files, read at startup in this order, with
 later files overriding earlier ones (and the process environment):
