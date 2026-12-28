@@ -18,7 +18,7 @@ func TestEnsureGitignore(t *testing.T) {
 	count := func(pattern string) int {
 		b, _ := os.ReadFile(path)
 		n := 0
-		for _, l := range strings.Split(string(b), "\n") {
+		for l := range strings.SplitSeq(string(b), "\n") {
 			if strings.TrimSpace(l) == pattern {
 				n++
 			}

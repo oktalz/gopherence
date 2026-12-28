@@ -38,7 +38,7 @@ func Gzip(h http.Handler) http.Handler {
 }
 
 func clientAcceptsGzip(r *http.Request) bool {
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+	for part := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
 		if strings.EqualFold(strings.TrimSpace(strings.SplitN(part, ";", 2)[0]), "gzip") {
 			return true
 		}
@@ -95,7 +95,11 @@ func (g *gzipResponseWriter) WriteHeader(status int) {
 		// The compressed length is unknown until we finish, and the bytes change.
 		h.Del("Content-Length")
 		h.Set("Content-Encoding", "gzip")
-		g.gw = gzipPool.Get().(*gzip.Writer)
+		gw, ok := gzipPool.Get().(*gzip.Writer)
+		if !ok {
+			gw = gzip.NewWriter(io.Discard)
+		}
+		g.gw = gw
 		g.gw.Reset(g.ResponseWriter)
 	}
 	g.ResponseWriter.WriteHeader(status)

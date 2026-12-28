@@ -61,14 +61,16 @@ func TestMermaidEditorOptions(t *testing.T) {
 			t.Fatalf("%s: %v", m, err)
 		}
 	}
-	if _, err := b.cdp.call(ctx, sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
+	_, err = b.cdp.call(ctx, sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
 		"width": 1600, "height": 1000, "deviceScaleFactor": 1, "mobile": false,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("viewport: %v", err)
 	}
-	if _, err := b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+	_, err = b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `try { localStorage.setItem('slides.email', 'verify@example.com'); } catch {}`,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.cdp.call(ctx, sessionID, "Page.navigate", map[string]any{"url": base + "/editor"}); err != nil {
@@ -156,7 +158,7 @@ func TestMermaidEditorOptions(t *testing.T) {
 	// Back to Deck default drops the key.
 	eval(`(() => { const s = document.getElementById('c-look'); s.value = ''; s.dispatchEvent(new Event('change')); return true; })()`)
 	if v := eval(`'look' in state.currentSlide.elements.find(e => e.id === 'mm').content`); v != "false" {
-		t.Errorf("Deck default should delete content.look")
+		t.Error("Deck default should delete content.look")
 	}
 	waitForCfg("look back to deck default", "default|classic|elk")
 
@@ -177,6 +179,6 @@ func TestMermaidEditorOptions(t *testing.T) {
 	// Reset so a saved deck isn't left dark.
 	eval(`(() => { const s = document.getElementById('d-mermaid-theme'); s.value = ''; s.dispatchEvent(new Event('change')); return true; })()`)
 	if v := eval(`'mermaidTheme' in state.deck.theme`); v != "false" {
-		t.Errorf("deck Default should delete theme.mermaidTheme")
+		t.Error("deck Default should delete theme.mermaidTheme")
 	}
 }

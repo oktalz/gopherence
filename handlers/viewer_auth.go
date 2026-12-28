@@ -125,8 +125,7 @@ func (d *deps) viewerStatus(w http.ResponseWriter, _ *http.Request) {
 	if deck.ViewerAuth != nil && len(deck.ViewerAuth.Fields) > 0 {
 		resp["fields"] = deck.ViewerAuth.Fields
 	}
-	switch mode {
-	case model.ViewerAuthUsers:
+	if mode == model.ViewerAuthUsers {
 		u, err := d.st.ReadViewerUsers()
 		if err == nil {
 			names := make([]string, 0, len(u.Users))
@@ -144,14 +143,16 @@ func (d *deps) viewerStatus(w http.ResponseWriter, _ *http.Request) {
 //
 //   - off:    400 — viewer auth isn't enabled, the client shouldn't be here.
 //   - shared: passcode is compared against .viewer-passcode.json. Username
-//             is accepted verbatim (audit-only) and shown in /admin.
+//     is accepted verbatim (audit-only) and shown in /admin.
 //   - users:  username is the lookup key; passcode is compared against the
-//             entry's bcrypt hash. Unknown usernames are rejected with the
-//             same generic error to avoid leaking which usernames exist.
+//     entry's bcrypt hash. Unknown usernames are rejected with the
+//     same generic error to avoid leaking which usernames exist.
 //
 // Brute-force protection reuses the editor verifyRL token bucket — both
 // flows share the rate budget per IP, which is the right behavior given
 // they share a /login UI.
+//
+//revive:disable-next-line:function-length
 func (d *deps) viewerLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	now := time.Now()

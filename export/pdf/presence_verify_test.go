@@ -42,12 +42,12 @@ func TestPresenceVerify(t *testing.T) {
 		if err != nil || resp.StatusCode/100 != 2 {
 			t.Fatalf("heartbeat: %v %v", err, resp)
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 
 	// A previous run's peer may still be registered (120s TTL).
 	if resp, err := http.Post(base+"/api/presence/leave", "application/json", bytes.NewReader([]byte(`{"sessionId":"peer-1"}`))); err == nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 
 	b, err := launchBrowser(ctx, "")
@@ -63,9 +63,10 @@ func TestPresenceVerify(t *testing.T) {
 	if _, err := b.cdp.call(ctx, sid, "Page.enable", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.cdp.call(ctx, sid, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+	_, err = b.cdp.call(ctx, sid, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `try { localStorage.setItem('slides.email', 'verify@example.com'); } catch {}`,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.cdp.call(ctx, sid, "Page.navigate", map[string]any{"url": base + "/editor"}); err != nil {
@@ -107,7 +108,7 @@ func TestPresenceVerify(t *testing.T) {
 		renderPresence = function () { window.__renders++; return orig.apply(this, arguments); };
 		return true;
 	})()`, slideB))
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		beat(slideB, "#ff0000")
 	}
 	waitFor("keepalives delivered", `window.__renders >= 3`)

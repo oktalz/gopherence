@@ -69,7 +69,7 @@ func TestTakeVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if !strings.Contains(string(body), `class="el-take-poster" alt="" src="data:image/svg+xml;base64,`) {
 		t.Error("/print: no inline poster")
 	}
@@ -89,17 +89,19 @@ func TestTakeVerify(t *testing.T) {
 			t.Fatalf("%s: %v", m, err)
 		}
 	}
-	if _, err := b.cdp.call(ctx, sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
+	_, err = b.cdp.call(ctx, sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
 		"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("viewport: %v", err)
 	}
 	// Collect CSP violations and errors the page reports.
-	if _, err := b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+	_, err = b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `window.__errs = [];
 			document.addEventListener('securitypolicyviolation', e => __errs.push('csp: ' + e.violatedDirective + ' ' + e.blockedURI));
 			window.addEventListener('error', e => __errs.push('error: ' + e.message));`,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	takeNum := slideNumber(t, base, func(id, _ string) bool { return id == takeSlide["id"] })
@@ -140,9 +142,10 @@ func TestTakeVerify(t *testing.T) {
 	}
 	key := func(k, code string, vk int) {
 		for _, typ := range []string{"keyDown", "keyUp"} {
-			if _, err := b.cdp.call(ctx, sessionID, "Input.dispatchKeyEvent", map[string]any{
+			_, err := b.cdp.call(ctx, sessionID, "Input.dispatchKeyEvent", map[string]any{
 				"type": typ, "key": k, "code": code, "windowsVirtualKeyCode": vk,
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -174,7 +177,7 @@ func TestTakeVerify(t *testing.T) {
 	}
 	// fit: 'contain': the player fills the box, the scaled terminal screen sits
 	// inside the player's viewport and fills it on one axis (minus padding).
-	if v := eval(`(() => {
+	v := eval(`(() => {
 		const host = document.querySelector('.scaler-active .el-take-player');
 		const r = host.getBoundingClientRect(), pr = host.querySelector('.gotake').getBoundingClientRect();
 		const v = host.querySelector('.gotake-viewport').getBoundingClientRect();
@@ -183,7 +186,8 @@ func TestTakeVerify(t *testing.T) {
 		const inside = g.left >= v.left - 1 && g.top >= v.top - 1 && g.right <= v.right + 1 && g.bottom <= v.bottom + 1;
 		const touches = g.width > v.width * 0.9 || g.height > v.height * 0.85;
 		return filled && inside && touches;
-	})()`); v != "true" {
+	})()`)
+	if v != "true" {
 		t.Errorf("player not contained in the element box: %s", geom)
 	}
 	shot("take-1-poster.png")
@@ -403,7 +407,7 @@ func TestTakeVerifyCast(t *testing.T) {
 		if err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s poster: %v %v", f, err, resp)
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	info := apiJSON(t, "GET", base+"/api/take/info?src=v3.cast", nil)
 	// gotake marker -at 10 snaps to the event boundary before 10s

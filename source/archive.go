@@ -84,7 +84,7 @@ func openArchive(ctx context.Context, ref string) (io.ReadCloser, error) {
 			return nil, fmt.Errorf("archive: download: %w", err)
 		}
 		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			return nil, fmt.Errorf("archive: download %s: %s", ref, resp.Status)
 		}
 		return resp.Body, nil
@@ -152,7 +152,7 @@ func extract(ctx context.Context, r io.Reader, dest string) error {
 			if err := root.MkdirAll(name, 0o755); err != nil {
 				return err
 			}
-		case tar.TypeReg, tar.TypeRegA: //nolint:staticcheck // old writers still emit TypeRegA
+		case tar.TypeReg: // tar.Reader maps the old TypeRegA to this
 			if hdr.Size > budget {
 				return fmt.Errorf("unpacked size exceeds %d bytes", maxArchiveBytes)
 			}
@@ -201,7 +201,7 @@ func writeEntry(root *os.Root, name string, hdr *tar.Header, r io.Reader) error 
 		return err
 	}
 	if _, err := io.CopyN(f, r, hdr.Size); err != nil {
-		f.Close()
+		_ = f.Close()
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	return f.Close()

@@ -31,7 +31,7 @@ func newPipePair(t *testing.T, handler func(id int64, method, sessionID string) 
 	}
 	go srv.serve()
 	cl := newCDPClient(clientWS)
-	t.Cleanup(func() { cl.Close(); sConn.Close() })
+	t.Cleanup(func() { cl.Close(); _ = sConn.Close() })
 	return cl, srv
 }
 
@@ -72,28 +72,28 @@ func (s *fakeServer) send(p []byte) {
 
 // writeServerText writes an unmasked text frame (server role) for tests.
 func writeServerText(w *bufio.Writer, p []byte) error {
-	w.WriteByte(0x80 | opText)
+	_ = w.WriteByte(0x80 | opText)
 	n := len(p)
 	switch {
 	case n < 126:
-		w.WriteByte(byte(n))
+		_ = w.WriteByte(byte(n))
 	case n <= 0xFFFF:
-		w.WriteByte(126)
-		w.WriteByte(byte(n >> 8))
-		w.WriteByte(byte(n))
+		_ = w.WriteByte(126)
+		_ = w.WriteByte(byte(n >> 8))
+		_ = w.WriteByte(byte(n))
 	default:
-		w.WriteByte(127)
+		_ = w.WriteByte(127)
 		for i := 7; i >= 0; i-- {
-			w.WriteByte(byte(n >> (8 * i)))
+			_ = w.WriteByte(byte(n >> (8 * i)))
 		}
 	}
-	w.Write(p)
+	_, _ = w.Write(p)
 	return w.Flush()
 }
 
 func TestCDPCallCorrelation(t *testing.T) {
 	// Echo the method name back so we can verify each call got its own response.
-	cl, _ := newPipePair(t, func(id int64, method, sessionID string) any {
+	cl, _ := newPipePair(t, func(_ int64, method, sessionID string) any {
 		return map[string]any{"method": method, "session": sessionID}
 	})
 
@@ -115,7 +115,7 @@ func TestCDPConcurrentCalls(t *testing.T) {
 	// Delay each response a little and shuffle ordering by id parity so the
 	// responses come back interleaved — the client must still route each to the
 	// right waiter.
-	cl, _ := newPipePair(t, func(id int64, method, sessionID string) any {
+	cl, _ := newPipePair(t, func(id int64, _, _ string) any {
 		if id%2 == 0 {
 			time.Sleep(15 * time.Millisecond)
 		}
@@ -125,10 +125,8 @@ func TestCDPConcurrentCalls(t *testing.T) {
 	const n = 12
 	var wg sync.WaitGroup
 	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range n {
+		wg.Go(func() {
 			res, err := cl.call(context.Background(), "", "Test.ping", nil)
 			if err != nil {
 				errs <- err
@@ -139,7 +137,7 @@ func TestCDPConcurrentCalls(t *testing.T) {
 			if got.ID == 0 {
 				errs <- err
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -152,7 +150,7 @@ func TestCDPConcurrentCalls(t *testing.T) {
 
 func TestCDPContextCancelUnblocks(t *testing.T) {
 	// Handler never replies (sleep past the test); the ctx cancel must unblock.
-	cl, _ := newPipePair(t, func(id int64, method, sessionID string) any {
+	cl, _ := newPipePair(t, func(_ int64, _, _ string) any {
 		time.Sleep(5 * time.Second)
 		return map[string]any{}
 	})
@@ -173,7 +171,7 @@ func TestCDPServerCloseFailsPending(t *testing.T) {
 	// Close the server side after a beat; the in-flight call must error out.
 	go func() {
 		time.Sleep(30 * time.Millisecond)
-		sConn.Close()
+		_ = sConn.Close()
 	}()
 	_, err := cl.call(context.Background(), "", "Will.fail", nil)
 	if err == nil {

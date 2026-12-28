@@ -69,7 +69,7 @@ func TestExportHTML_EndToEnd(t *testing.T) {
 	for _, f := range zr.File {
 		rc, _ := f.Open()
 		b, _ := io.ReadAll(rc)
-		rc.Close()
+		_ = rc.Close()
 		got[f.Name] = string(b)
 	}
 

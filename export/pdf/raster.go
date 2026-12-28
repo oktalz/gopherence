@@ -11,6 +11,7 @@ package pdf
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"unicode/utf16"
 )
@@ -19,7 +20,7 @@ import (
 // number of color components (1 = grayscale, 3 = YCbCr/RGB).
 func jpegDims(data []byte) (w, h, components int, err error) {
 	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-		return 0, 0, 0, fmt.Errorf("pdf: not a JPEG")
+		return 0, 0, 0, errors.New("pdf: not a JPEG")
 	}
 	i := 2
 	for i+4 <= len(data) {
@@ -40,19 +41,19 @@ func jpegDims(data []byte) (w, h, components int, err error) {
 		// SOF0–SOF15 hold the frame header, except DHT (C4), JPG (C8), DAC (CC).
 		if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
 			if i+9 >= len(data) || segLen < 8 {
-				return 0, 0, 0, fmt.Errorf("pdf: truncated JPEG SOF")
+				return 0, 0, 0, errors.New("pdf: truncated JPEG SOF")
 			}
 			h = int(binary.BigEndian.Uint16(data[i+5 : i+7]))
 			w = int(binary.BigEndian.Uint16(data[i+7 : i+9]))
 			components = int(data[i+9])
 			if w <= 0 || h <= 0 {
-				return 0, 0, 0, fmt.Errorf("pdf: JPEG has zero dimension")
+				return 0, 0, 0, errors.New("pdf: JPEG has zero dimension")
 			}
 			return w, h, components, nil
 		}
 		i += 2 + segLen
 	}
-	return 0, 0, 0, fmt.Errorf("pdf: JPEG SOF not found")
+	return 0, 0, 0, errors.New("pdf: JPEG SOF not found")
 }
 
 // pdfTextString encodes s as a UTF-16BE hex string (<FEFF...>), which is valid
@@ -73,10 +74,10 @@ func pdfTextString(s string) string {
 // dictionary; empty is fine.
 func RasterPDF(pages [][]byte, wPt, hPt float64, title string) ([]byte, error) {
 	if len(pages) == 0 {
-		return nil, fmt.Errorf("pdf: no pages to assemble")
+		return nil, errors.New("pdf: no pages to assemble")
 	}
 	if wPt <= 0 || hPt <= 0 {
-		return nil, fmt.Errorf("pdf: page size must be positive")
+		return nil, errors.New("pdf: page size must be positive")
 	}
 
 	var buf bytes.Buffer

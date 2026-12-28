@@ -37,14 +37,20 @@ var runtimeJS []byte
 // and the HTML its /api/slide/render?live=1 returns.
 type Slide struct {
 	ID       string
-	DataJSON json.RawMessage
 	HTML     string
+	DataJSON json.RawMessage
 }
 
 // Input is everything Build needs. The caller (an HTTP handler) is responsible
 // for producing the rendered HTML and JSON so this package stays free of the
 // render/store/handler machinery.
 type Input struct {
+	// StaticFS is the ui/static tree (ui.StaticFS()).
+	StaticFS fs.FS
+	// AssetsFS is the deck's assets dir; may be nil when there are none.
+	AssetsFS fs.FS
+	// Terminal maps "<slideID>:<elID>" → cached run JSON, replayed offline.
+	Terminal map[string]json.RawMessage
 	// IndexHTML is the viewer template (ui.Viewer).
 	IndexHTML []byte
 	// DeckJSON is the /api/deck payload.
@@ -54,12 +60,6 @@ type Input struct {
 	// Slides is every slide in deck order (hidden included; the viewer filters
 	// using SlidesJSON, exactly as online).
 	Slides []Slide
-	// Terminal maps "<slideID>:<elID>" → cached run JSON, replayed offline.
-	Terminal map[string]json.RawMessage
-	// StaticFS is the ui/static tree (ui.StaticFS()).
-	StaticFS fs.FS
-	// AssetsFS is the deck's assets dir; may be nil when there are none.
-	AssetsFS fs.FS
 }
 
 // staticRewriteFiles are the text files under static/ that construct absolute

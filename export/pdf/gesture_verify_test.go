@@ -34,9 +34,10 @@ func TestGestureInspectorVerify(t *testing.T) {
 	if _, err := b.cdp.call(ctx, sid, "Page.enable", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.cdp.call(ctx, sid, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+	_, err = b.cdp.call(ctx, sid, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `try { localStorage.setItem('slides.email', 'verify@example.com'); } catch {}`,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.cdp.call(ctx, sid, "Page.navigate", map[string]any{"url": base + "/editor"}); err != nil {

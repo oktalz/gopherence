@@ -75,7 +75,7 @@ func TestRenderMarkdownMemoEviction(t *testing.T) {
 
 	// Flood the cache past capacity; the seed entry must be evicted and the
 	// cache must stay bounded.
-	for i := 0; i < mdCacheCapacity+10; i++ {
+	for i := range mdCacheCapacity + 10 {
 		_ = renderMarkdown("evict-filler-" + strconv.Itoa(i))
 	}
 

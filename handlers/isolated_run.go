@@ -67,7 +67,7 @@ func (d *deps) isolatedRunDir(cwd string, sp *isolatedSplice) (*os.Root, string,
 		return nil, "", err
 	}
 	fail := func(err error) (*os.Root, string, error) {
-		dst.Close()
+		_ = dst.Close()
 		_ = os.RemoveAll(tmp)
 		return nil, "", err
 	}

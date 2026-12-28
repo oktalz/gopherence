@@ -110,8 +110,9 @@ func TestToolbarVerify(t *testing.T) {
 		}
 		// Align left moves the element to x=0 and closes the menu.
 		eval(`(document.querySelector('#align-bar [data-align="left"]').click(), true)`)
-		if v := eval(`JSON.stringify({ x: state.currentSlide.elements.find(e => state.selectedIDs.has(e.id)).position.x,
-			open: document.getElementById('arrange-menu').classList.contains('open') })`); v != `{"x":0,"open":false}` {
+		v := eval(`JSON.stringify({ x: state.currentSlide.elements.find(e => state.selectedIDs.has(e.id)).position.x,
+			open: document.getElementById('arrange-menu').classList.contains('open') })`)
+		if v != `{"x":0,"open":false}` {
 			t.Errorf("%dpx: align left: %s", width, v)
 		}
 		eval(`(undo(), true)`)
@@ -146,10 +147,11 @@ func TestToolbarVerify(t *testing.T) {
 		}
 
 		// Keys in the ⋯ menu still toggles its panel.
-		if v := eval(`(() => { const p = document.getElementById('keybindings-panel'); const was = p.hidden;
+		v = eval(`(() => { const p = document.getElementById('keybindings-panel'); const was = p.hidden;
 			document.getElementById('btn-more').click(); document.getElementById('btn-keybindings').click();
 			const now = p.hidden; if (!now) document.getElementById('btn-keybindings').click();
-			return JSON.stringify({ toggled: was !== now, menuClosed: !document.getElementById('more-menu').classList.contains('open') }); })()`); v != `{"toggled":true,"menuClosed":true}` {
+			return JSON.stringify({ toggled: was !== now, menuClosed: !document.getElementById('more-menu').classList.contains('open') }); })()`)
+		if v != `{"toggled":true,"menuClosed":true}` {
 			t.Errorf("%dpx: Keys from ⋯ menu: %s", width, v)
 		}
 

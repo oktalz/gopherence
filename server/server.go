@@ -55,12 +55,12 @@ func ensurePasscode(st *store.Store) error {
 	}
 
 	// One-time stdout log so the operator can copy the passcode.
-	log.Printf("")
-	log.Printf("gopherence: generated initial passcode for this deck.")
+	log.Print("")
+	log.Print("gopherence: generated initial passcode for this deck.")
 	log.Printf("gopherence:   username: %s", username)
 	log.Printf("gopherence:   passcode: %s", passcode)
-	log.Printf("gopherence: this is shown ONCE. To rotate, delete .passcode.json and restart.")
-	log.Printf("")
+	log.Print("gopherence: this is shown ONCE. To rotate, delete .passcode.json and restart.")
+	log.Print("")
 	return nil
 }
 
@@ -121,6 +121,7 @@ func isLoopback(addr string) bool {
 	return len(ips) > 0
 }
 
+//revive:disable-next-line:function-length
 func Start(cfg config.Config) error {
 	if err := handlers.CheckBwrap(cfg.Bwrap, cfg.BwrapRO, cfg.BwrapRW); err != nil {
 		return err
@@ -189,17 +190,20 @@ func Start(cfg config.Config) error {
 	}
 
 	if cfg.NoAdmin {
-		log.Printf("gopherence: --no-admin set, passcode checks DISABLED — anyone with network access can edit, write files, and run commands")
+		log.Print("gopherence: --no-admin set, passcode checks DISABLED — anyone with network access can edit, write files, and run commands")
 	}
 	if cfg.Bwrap == "net" {
-		log.Printf("gopherence: --bwrap=net set, all terminal commands run in a bubblewrap sandbox with network access — the sandbox shares the host network, so slide code can reach 127.0.0.1 services (databases, dev servers, gopherence itself)")
+		log.Print("gopherence: --bwrap=net set, all terminal commands run in a bubblewrap sandbox with network access — " +
+			"the sandbox shares the host network, so slide code can reach 127.0.0.1 services (databases, dev servers, gopherence itself)")
 	} else if cfg.Bwrap == "isolate" {
-		log.Printf("gopherence: --bwrap=isolate set, all terminal commands run in a bubblewrap sandbox with no external network")
+		log.Print("gopherence: --bwrap=isolate set, all terminal commands run in a bubblewrap sandbox with no external network")
 	}
 	if !isLoopback(cfg.Addr) {
-		log.Printf("gopherence: WARNING — bound to %q which is reachable beyond localhost. The terminal endpoint runs arbitrary shell on this host; only do this on a trusted network.", cfg.Addr)
+		log.Printf("gopherence: WARNING — bound to %q which is reachable beyond localhost. "+
+			"The terminal endpoint runs arbitrary shell on this host; only do this on a trusted network.", cfg.Addr)
 	}
-	log.Printf("gopherence: useTmp terminal runs are created under %s/slides-<ulid> (per-run fresh dir, or named-context subdir under one shared root; exact path is logged when a run starts)", os.TempDir())
+	log.Printf("gopherence: useTmp terminal runs are created under %s/slides-<ulid> "+
+		"(per-run fresh dir, or named-context subdir under one shared root; exact path is logged when a run starts)", os.TempDir())
 	addr := cfg.Addr + ":" + strconv.Itoa(cfg.Port)
 	srv := &http.Server{
 		Addr:    addr,
@@ -221,12 +225,12 @@ func Start(cfg config.Config) error {
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		s := <-sig
 		log.Printf("shutdown: received %v, starting graceful shutdown...", s)
-		log.Printf("shutdown: press Ctrl+C again to force immediate exit")
+		log.Print("shutdown: press Ctrl+C again to force immediate exit")
 
 		go func() {
 			<-sig
-			log.Printf("shutdown: received second interrupt, forcing exit")
-			os.Exit(1)
+			log.Print("shutdown: received second interrupt, forcing exit")
+			os.Exit(1) //revive:disable-line:deep-exit // the user asked to skip the graceful path
 		}()
 
 		// Close long-lived handlers (SSE) before server shutdown.
@@ -237,13 +241,13 @@ func Start(cfg config.Config) error {
 
 		if err := srv.Shutdown(ctx); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
-				log.Printf("shutdown: timeout reached, forcing close of all connections")
+				log.Print("shutdown: timeout reached, forcing close of all connections")
 			} else {
 				log.Printf("shutdown: error: %v", err)
 			}
 			_ = srv.Close()
 		} else {
-			log.Printf("shutdown: completed gracefully")
+			log.Print("shutdown: completed gracefully")
 		}
 		close(idle)
 	}()

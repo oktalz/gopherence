@@ -43,10 +43,11 @@ func TestLazyLibsVerify(t *testing.T) {
 		if _, err := b.cdp.call(ctx, sessionID, "Page.enable", nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+		_, err = b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 			"source": `try { localStorage.setItem('slides.email', 'verify@example.com'); } catch {}
 				window.__errs = []; window.addEventListener('error', e => window.__errs.push(String(e.message)));`,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := b.cdp.call(ctx, sessionID, "Page.navigate", map[string]any{"url": url}); err != nil {
@@ -170,7 +171,7 @@ func TestLazyLibsVerify(t *testing.T) {
 		eval(sid, fmt.Sprintf(`(() => { cur = slideIDs.indexOf(%q); renderCurrent(); return cur; })()`, id))
 		return sid, waitFor
 	}
-	sid, waitFor = presenterOn(mathID)
+	_, waitFor = presenterOn(mathID)
 	waitFor("presenter math", `!!document.querySelector('#scaler .el-math-render .katex') && !!document.querySelector('#scaler .el-math-inline .katex')`)
 	t.Log("presenter: math rendered (was never rendered before)")
 

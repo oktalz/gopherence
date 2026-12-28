@@ -89,12 +89,13 @@ func (b *browser) navigateAndWait(ctx context.Context, sessionID, url string, w,
 		return err
 	}
 	if w > 0 && h > 0 {
-		if _, err := b.cdp.call(ctx, sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
+		_, err := b.cdp.call(ctx, sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
 			"width":             w,
 			"height":            h,
 			"deviceScaleFactor": 1,
 			"mobile":            false,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 	}
@@ -127,10 +128,11 @@ func (b *browser) waitPrintReady(ctx context.Context, sessionID string) error {
 		if err != nil {
 			return err
 		}
+		type remoteObject struct {
+			Value bool `json:"value"`
+		}
 		var eval struct {
-			Result struct {
-				Value bool `json:"value"`
-			} `json:"result"`
+			Result remoteObject `json:"result"`
 		}
 		if err := json.Unmarshal(res, &eval); err != nil {
 			return fmt.Errorf("pdf: evaluate result: %w", err)

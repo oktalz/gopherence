@@ -67,7 +67,7 @@ func LoadOne(path string) error {
 
 // parseEnvLine returns (key, value, ok). ok is false for blanks,
 // comments, and any line we can't make sense of.
-func parseEnvLine(line string) (string, string, bool) {
+func parseEnvLine(line string) (key, value string, ok bool) {
 	s := strings.TrimSpace(line)
 	if s == "" || strings.HasPrefix(s, "#") {
 		return "", "", false
@@ -78,13 +78,11 @@ func parseEnvLine(line string) (string, string, bool) {
 	if eq < 0 {
 		return "", "", false
 	}
-	key := strings.TrimSpace(s[:eq])
+	key = strings.TrimSpace(s[:eq])
 	if key == "" {
 		return "", "", true // empty key: let caller report the error
 	}
-	val := s[eq+1:]
-	val = parseEnvValue(val)
-	return key, val, true
+	return key, parseEnvValue(s[eq+1:]), true
 }
 
 // parseEnvValue interprets the right-hand side. Strips a leading space

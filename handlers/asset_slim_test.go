@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/oktalz/gopherence/store"
@@ -188,9 +189,7 @@ func spliceOrientation(t *testing.T, jpg []byte, o uint16) []byte {
 	seg := []byte{0xFF, 0xE1, byte((len(payload) + 2) >> 8), byte(len(payload) + 2)}
 	seg = append(seg, payload...)
 
-	out := append([]byte{}, jpg[:2]...)
-	out = append(out, seg...)
-	return append(out, jpg[2:]...)
+	return slices.Concat(jpg[:2], seg, jpg[2:])
 }
 
 func TestJPEGOrientation(t *testing.T) {

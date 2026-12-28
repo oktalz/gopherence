@@ -107,6 +107,7 @@ func renderMarkdown(s string) string {
 	return out
 }
 
+//revive:disable-next-line:function-length,cognitive-complexity
 func renderMarkdownUncached(s string) string {
 	lines := strings.Split(s, "\n")
 	var htmlOut strings.Builder
@@ -166,8 +167,8 @@ func renderMarkdownUncached(s string) string {
 			if i+1 < len(lines) && reTableSep.MatchString(lines[i+1]) {
 				closeBlocks()
 				htmlOut.WriteString("<table style=\"border-collapse:collapse; margin:0;\"><thead><tr>")
-				cols := strings.Split(strings.Trim(line, "|"), "|")
-				for _, col := range cols {
+				cols := strings.SplitSeq(strings.Trim(line, "|"), "|")
+				for col := range cols {
 					htmlOut.WriteString("<th style=\"border:1px solid #ccc; padding:4px 8px;\">" + renderInlineMarkdown(strings.TrimSpace(col)) + "</th>")
 				}
 				htmlOut.WriteString("</tr></thead><tbody>")
@@ -176,8 +177,8 @@ func renderMarkdownUncached(s string) string {
 				continue
 			} else if inTable {
 				htmlOut.WriteString("<tr>")
-				cols := strings.Split(strings.Trim(line, "|"), "|")
-				for _, col := range cols {
+				cols := strings.SplitSeq(strings.Trim(line, "|"), "|")
+				for col := range cols {
 					htmlOut.WriteString("<td style=\"border:1px solid #ccc; padding:4px 8px;\">" + renderInlineMarkdown(strings.TrimSpace(col)) + "</td>")
 				}
 				htmlOut.WriteString("</tr>")
@@ -199,7 +200,8 @@ func renderMarkdownUncached(s string) string {
 				padStr = "96px"
 			}
 			checked := m[3] == "x" || m[3] == "X"
-			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:none; padding-left:1.6em; text-indent:-1.6em;\">" + taskBox(checked) + " " + renderInlineMarkdown(m[4]) + "</li>")
+			htmlOut.WriteString("<li style=\"margin-left:" + padStr + "; list-style-type:none; padding-left:1.6em; text-indent:-1.6em;\">" +
+				taskBox(checked) + " " + renderInlineMarkdown(m[4]) + "</li>")
 			continue
 		}
 
@@ -312,6 +314,7 @@ var (
 	reHighlight   = regexp.MustCompile(`==(.*?)==`)
 )
 
+//revive:disable-next-line:function-length
 func renderInlineMarkdown(s string) string {
 	// Each pass opacifies content into placeholders so later passes skip it.
 	// Math pulled before html-escape (KaTeX needs raw TeX); code spans pulled

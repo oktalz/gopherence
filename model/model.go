@@ -23,7 +23,7 @@ type Deck struct {
 	Author           string   `json:"author,omitempty"`
 	Canvas           Canvas   `json:"canvas"`
 	Slides           []string `json:"slides"`
-	Theme            Theme    `json:"theme,omitempty"`
+	Theme            Theme    `json:"theme"`
 	ShowSlideNumbers bool     `json:"showSlideNumbers,omitempty"`
 	// Vars are deck-wide values for {{deck.<name>}} placeholders (see vars.go).
 	Vars map[string]string `json:"vars,omitempty"`
@@ -87,8 +87,7 @@ func (d Deck) Clone() Deck {
 	out := d
 	out.Slides = slices.Clone(d.Slides)
 	if d.Transition != nil {
-		t := *d.Transition
-		out.Transition = &t
+		out.Transition = new(*d.Transition)
 	}
 	if d.ViewerAuth != nil {
 		va := *d.ViewerAuth
@@ -96,12 +95,10 @@ func (d Deck) Clone() Deck {
 		out.ViewerAuth = &va
 	}
 	if d.TempContext != nil {
-		tc := *d.TempContext
-		out.TempContext = &tc
+		out.TempContext = new(*d.TempContext)
 	}
 	if d.UniqueSession != nil {
-		us := *d.UniqueSession
-		out.UniqueSession = &us
+		out.UniqueSession = new(*d.UniqueSession)
 	}
 	return out
 }
@@ -333,7 +330,7 @@ type Slide struct {
 	// canvas root style after the structured background fields and the deck
 	// Theme.CustomCSS. Use this for things the structured fields can't
 	// express, e.g. `background-image: radial-gradient(...);`.
-	CustomCSS string    `json:"customCSS,omitempty"`
+	CustomCSS string `json:"customCSS,omitempty"`
 	// OutsideColor overrides the deck Theme.OutsideColor (the letterbox area the
 	// viewer paints around the scaled canvas) for this slide only. Empty falls
 	// back to the deck default, then the viewer's built-in #111.
@@ -397,21 +394,22 @@ type Element struct {
 	// target lists, etc. so an element is easy to recognise. It is NOT an
 	// identifier: references (action targets, group ids, click-action gotos)
 	// all key off ID, so renaming never has to cascade.
-	Name         string          `json:"name,omitempty"`
-	Type         string          `json:"type"`
-	Position     Position        `json:"position"`
-	Size         Size            `json:"size"`
-	Transform    Transform       `json:"transform"`
-	Align        Align           `json:"align"`
-	Z            int             `json:"z"`
-	Opacity      *float64        `json:"opacity,omitempty"`
-	GroupID      string          `json:"groupId,omitempty"`
-	LockRatio    bool            `json:"lockRatio,omitempty"`    // when true, user resize preserves w/h ratio. Slide actions still set sizes freely.
-	LockPosition bool            `json:"lockPosition,omitempty"` // when true, user drag/arrow-nudge can't move the element. Slide actions still write position freely.
-	Padding      *Padding        `json:"padding,omitempty"`      // inner padding on the element box; rendered with box-sizing:border-box so it eats into the visible content area without changing position/size
-	CustomCSS    string          `json:"customCSS,omitempty"`
-	ClickAction  *ClickAction    `json:"clickAction,omitempty"`  // viewer-side click handler; nil = no action
-	Content      json.RawMessage `json:"content"`
+	Name         string    `json:"name,omitempty"`
+	Type         string    `json:"type"`
+	Position     Position  `json:"position"`
+	Size         Size      `json:"size"`
+	Transform    Transform `json:"transform"`
+	Align        Align     `json:"align"`
+	Z            int       `json:"z"`
+	Opacity      *float64  `json:"opacity,omitempty"`
+	GroupID      string    `json:"groupId,omitempty"`
+	LockRatio    bool      `json:"lockRatio,omitempty"`    // when true, user resize preserves w/h ratio. Slide actions still set sizes freely.
+	LockPosition bool      `json:"lockPosition,omitempty"` // when true, user drag/arrow-nudge can't move the element. Slide actions still write position freely.
+	// Padding is the inner padding on the element box; rendered with box-sizing:border-box so it eats into the visible content area without changing position/size
+	Padding     *Padding        `json:"padding,omitempty"`
+	CustomCSS   string          `json:"customCSS,omitempty"`
+	ClickAction *ClickAction    `json:"clickAction,omitempty"` // viewer-side click handler; nil = no action
+	Content     json.RawMessage `json:"content"`
 }
 
 // ClickAction makes an element act as a navigation control in the viewer.
@@ -424,7 +422,7 @@ type Element struct {
 //   - "ask":    open a dialog with Fields and store the answers as
 //     {{session.<name>}} values in the viewer's browser
 //   - "goto":   jump to the slide whose ID is SlideID; falls back to the
-//               1-based index in SlideIndex when SlideID is empty.
+//     1-based index in SlideIndex when SlideID is empty.
 //
 // An unknown Kind renders as no-op (cursor still becomes pointer in the
 // editor preview but the viewer ignores the click). New kinds can be added
@@ -666,22 +664,22 @@ type CodeContent struct {
 	// Copy, when true, renders a "copy to clipboard" button in the top-right
 	// corner of the code box (viewer + editor preview). Clicking it copies the
 	// element's current source text.
-	Copy       bool   `json:"copy,omitempty"`
+	Copy bool `json:"copy,omitempty"`
 	// ScrollToEnd, when true, scrolls the rendered code box to its bottom on
 	// load so the tail of a long snippet (e.g. the interesting part of a big
 	// Go example) is visible without manual scrolling. The box still scrolls
 	// freely afterwards.
-	ScrollToEnd bool   `json:"scrollToEnd,omitempty"`
+	ScrollToEnd bool `json:"scrollToEnd,omitempty"`
 	// HideScrollbarX / HideScrollbarY hide the horizontal / vertical scrollbar
 	// chrome of the code box while keeping it scrollable. Handy on slides where
 	// a scrollbar is visual noise. Honored in editor, viewer and PDF/PNG export
 	// (all Chrome-based); Firefox can only hide both axes at once.
 	HideScrollbarX bool   `json:"hideScrollbarX,omitempty"`
 	HideScrollbarY bool   `json:"hideScrollbarY,omitempty"`
-	File        string `json:"file,omitempty"`
-	StartLine  int    `json:"startLine,omitempty"`
-	Lines      int    `json:"lines,omitempty"`
-	SaveFile   string `json:"saveFile,omitempty"`
+	File           string `json:"file,omitempty"`
+	StartLine      int    `json:"startLine,omitempty"`
+	Lines          int    `json:"lines,omitempty"`
+	SaveFile       string `json:"saveFile,omitempty"`
 	// FromTerminalID, when set, makes File resolve under the per-(slide,
 	// terminal) tmp dir created by that terminal's most recent useTmp run,
 	// instead of <deck>/assets. The content is empty until the linked terminal
@@ -1028,10 +1026,10 @@ type ChartContent struct {
 	Subtitle   string        `json:"subtitle,omitempty"`
 	Categories []string      `json:"categories,omitempty"`
 	Series     []ChartSeries `json:"series"`
-	XAxis      ChartAxis     `json:"xAxis,omitempty"`
-	YAxis      ChartAxis     `json:"yAxis,omitempty"`
+	XAxis      ChartAxis     `json:"xAxis"`
+	YAxis      ChartAxis     `json:"yAxis"`
 	Style      *ChartStyle   `json:"style,omitempty"`
-	Legend     ChartLegend   `json:"legend,omitempty"`
+	Legend     ChartLegend   `json:"legend"`
 }
 
 type ChartSeries struct {
@@ -1184,23 +1182,23 @@ type TerminalContent struct {
 	// failed or the client disconnected mid-run. Its output is NOT streamed nor
 	// persisted; use it for teardown. It is bounded by a timeout and cancelled on
 	// server shutdown.
-	Cleanup       string `json:"cleanup,omitempty"`
-	Cwd           string `json:"cwd,omitempty"`
-	AutoRun       bool   `json:"autoRun,omitempty"`
-	HideCommand   bool   `json:"hideCommand,omitempty"`
-	RunButtonH    string `json:"runButtonH,omitempty"` // left | center | right (default: right)
-	RunButtonV    string `json:"runButtonV,omitempty"` // top | bottom (default: top)
+	Cleanup     string `json:"cleanup,omitempty"`
+	Cwd         string `json:"cwd,omitempty"`
+	AutoRun     bool   `json:"autoRun,omitempty"`
+	HideCommand bool   `json:"hideCommand,omitempty"`
+	RunButtonH  string `json:"runButtonH,omitempty"` // left | center | right (default: right)
+	RunButtonV  string `json:"runButtonV,omitempty"` // top | bottom (default: top)
 	// RunButtonOnCode draws the button on the CommandFromCodeID element:
 	// the reader presses Run next to the command it runs.
-	RunButtonOnCode bool `json:"runButtonOnCode,omitempty"`
-	RunFontSize   string `json:"runFontSize,omitempty"`
-	RunFontFamily string `json:"runFontFamily,omitempty"`
-	Prompt        string `json:"prompt,omitempty"`
-	FontSize      string `json:"fontSize,omitempty"`
-	FontFamily    string `json:"fontFamily,omitempty"`
-	Background    string `json:"background,omitempty"`
-	Color         string `json:"color,omitempty"`
-	UseCodeID     string `json:"useCodeId,omitempty"`         // id of code element to splice before run
+	RunButtonOnCode bool   `json:"runButtonOnCode,omitempty"`
+	RunFontSize     string `json:"runFontSize,omitempty"`
+	RunFontFamily   string `json:"runFontFamily,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
+	FontSize        string `json:"fontSize,omitempty"`
+	FontFamily      string `json:"fontFamily,omitempty"`
+	Background      string `json:"background,omitempty"`
+	Color           string `json:"color,omitempty"`
+	UseCodeID       string `json:"useCodeId,omitempty"` // id of code element to splice before run
 	// Placeholders opts this terminal into session placeholders
 	// ({{user.name}}, {{header.X-Foo}}, ...; see handlers/placeholders.go).
 	// Expands them in command/prepare/cleanup from the admin's session at
@@ -1210,7 +1208,7 @@ type TerminalContent struct {
 	// Capture saves the run's result as session variables (see TerminalCapture).
 	Capture []TerminalCapture `json:"capture,omitempty"`
 
-	TargetFile    string `json:"targetFile,omitempty"`        // override file path (relative to deck); falls back to code's file when dynamic
+	TargetFile string `json:"targetFile,omitempty"` // override file path (relative to deck); falls back to code's file when dynamic
 	// CommandFromCodeID, when set, makes the terminal read its command at run
 	// time from the current source of the referenced code element (looked up on
 	// the same slide). The static Command field is ignored, and the visible

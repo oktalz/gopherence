@@ -80,7 +80,7 @@ func TestTerminalBroadcastVerify(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond) // SSE subscription settles
 
 	// Count DOM mutations to the output div while the run streams.
-	if _, err := cdpEval(ctx, b, sid, fmt.Sprintf(`(() => {
+	_, err = cdpEval(ctx, b, sid, fmt.Sprintf(`(() => {
 		const out = document.querySelector('.slide-canvas[data-slide-id=%q] .el-terminal-box[data-el-id="term1"] .el-terminal-out');
 		window.__muts = 0;
 		new MutationObserver(r => { window.__muts += r.length; }).observe(out, { childList: true });
@@ -89,7 +89,8 @@ func TestTerminalBroadcastVerify(t *testing.T) {
 		const orig = appendTerminalLines;
 		appendTerminalLines = function (box, lines) { window.__batches++; window.__batchedLines += lines.length; return orig(box, lines); };
 		return true;
-	})()`, id)); err != nil {
+	})()`, id))
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -103,7 +104,7 @@ func TestTerminalBroadcastVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	waitFor("all lines shown", fmt.Sprintf(`(() => { const k = window.__out.children; return k.length >= %d && k[0].textContent === 'line 0' && k[%d].textContent === 'line %d'; })()`, n, n-1, n-1))
 	v, _ := cdpEval(ctx, b, sid, `JSON.stringify({ children: window.__out.children.length, mutations: window.__muts, batches: window.__batches, batchedLines: window.__batchedLines })`)

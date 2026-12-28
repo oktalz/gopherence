@@ -33,10 +33,10 @@ import (
 // Capacity bounds memory: a deck with thousands of slides can't pin
 // every one in RAM. Default 256, set in Open().
 type slideCache struct {
-	mu       sync.Mutex
-	capacity int
 	ll       *list.List
 	entries  map[string]*list.Element
+	capacity int
+	mu       sync.Mutex
 }
 
 type slideCacheEntry struct {

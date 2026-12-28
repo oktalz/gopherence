@@ -14,7 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -27,9 +27,9 @@ const deckFile = "deck.json"
 // Source is a fetched deck. Cleanup removes the whole temporary tree and is
 // safe to call more than once.
 type Source struct {
+	Cleanup func()
 	Dir     string // absolute deck directory, ready for store.Open
 	Root    string // absolute root of the fetched tree (clone / unpacked archive)
-	Cleanup func()
 }
 
 // tempTree creates a fresh temp dir for a fetch and returns it with a
@@ -93,7 +93,7 @@ func FindDecks(root string) ([]string, error) {
 		out = append(out, filepath.ToSlash(rel))
 		return nil
 	})
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, err
 }
 
@@ -111,10 +111,8 @@ func pickDeck(root, want string) (string, error) {
 		if rel == "" {
 			rel = "."
 		}
-		for _, d := range decks {
-			if d == rel {
-				return rel, nil
-			}
+		if slices.Contains(decks, rel) {
+			return rel, nil
 		}
 		return "", fmt.Errorf("%q has no deck.json%s", want, candidates(decks))
 	}

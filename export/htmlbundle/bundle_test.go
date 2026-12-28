@@ -60,7 +60,7 @@ func buildTestZip(t *testing.T) map[string][]byte {
 			t.Fatalf("open %s: %v", f.Name, err)
 		}
 		b, _ := io.ReadAll(rc)
-		rc.Close()
+		_ = rc.Close()
 		out[f.Name] = b
 	}
 	return out
@@ -198,7 +198,7 @@ func TestBuild_DeckPrismGrammars(t *testing.T) {
 	for _, f := range zr.File {
 		rc, _ := f.Open()
 		b, _ := io.ReadAll(rc)
-		rc.Close()
+		_ = rc.Close()
 		got[f.Name] = append(got[f.Name], string(b))
 	}
 	for name, want := range map[string]string{

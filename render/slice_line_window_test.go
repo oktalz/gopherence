@@ -40,10 +40,7 @@ func TestSliceLineWindow(t *testing.T) {
 
 			// Cross-check against Split/Join reference with same clamping.
 			lines := strings.Split(tt.content, "\n")
-			start := tt.start
-			if start < 0 {
-				start = 0
-			}
+			start := max(tt.start, 0)
 			var ref string
 			if start < len(lines) {
 				end := len(lines)

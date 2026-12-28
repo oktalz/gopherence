@@ -16,7 +16,7 @@ import (
 // the deck's media, with each slide's live render HTML and JSON baked in so it
 // runs with no server (see export/htmlbundle). Editor-gated: it exposes full
 // deck content and renders dynamic (terminal/code) elements server-side.
-func (d *deps) exportHTML(w http.ResponseWriter, r *http.Request) {
+func (d *deps) exportHTML(w http.ResponseWriter, _ *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
 		httpErr(w, err)

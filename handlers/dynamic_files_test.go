@@ -57,7 +57,7 @@ func TestListRootFilesMissingDirIsEmpty(t *testing.T) {
 
 func TestListRootFilesCap(t *testing.T) {
 	dir := t.TempDir()
-	for i := 0; i < maxDynamicFiles+50; i++ {
+	for i := range maxDynamicFiles + 50 {
 		mustWrite(t, filepath.Join(dir, "f"+pad(i)), "x")
 	}
 	got, err := listRootFiles(dir)
@@ -78,7 +78,7 @@ func TestListRootFilesCapKeepsRootSiblings(t *testing.T) {
 	if err := os.MkdirAll(big, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < maxDynamicFiles+200; i++ {
+	for i := range maxDynamicFiles + 200 {
 		mustWrite(t, filepath.Join(big, "obj"+pad(i)), "x")
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {

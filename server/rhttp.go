@@ -3,13 +3,14 @@ package server
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 
-	rhttp "github.com/oktalz/reverse-http"
 	"github.com/oktalz/gopherence/config"
+	rhttp "github.com/oktalz/reverse-http"
 )
 
 // startReverseHTTP opens a reverse-http tunnel to cfg.RhttpAddr that serves
@@ -34,7 +35,7 @@ func startReverseHTTP(cfg config.Config, handler http.Handler) (bool, string, er
 	}
 
 	if cfg.RhttpCert == "" || cfg.RhttpKey == "" {
-		return false, "", fmt.Errorf("reverse-http: --rhttp-cert and --rhttp-key are required when --rhttp-addr is set")
+		return false, "", errors.New("reverse-http: --rhttp-cert and --rhttp-key are required when --rhttp-addr is set")
 	}
 
 	cert, err := tls.LoadX509KeyPair(cfg.RhttpCert, cfg.RhttpKey)
@@ -75,7 +76,7 @@ func startReverseHTTP(cfg config.Config, handler http.Handler) (bool, string, er
 		maxStreams = uint32(cfg.RhttpMaxStreams)
 	}
 
-	if _, err := rhttp.NewConnectionPool(rhttp.ServerOptions{
+	_, err = rhttp.NewConnectionPool(rhttp.ServerOptions{
 		Addr:                 cfg.RhttpAddr,
 		SNIServerName:        sni,
 		TLSCert:              cert,
@@ -83,7 +84,8 @@ func startReverseHTTP(cfg config.Config, handler http.Handler) (bool, string, er
 		Handler:              handler,
 		NBConn:               conns,
 		MaxConcurrentStreams: maxStreams,
-	}); err != nil {
+	})
+	if err != nil {
 		return false, "", fmt.Errorf("reverse-http: %w", err)
 	}
 	// Don't Wait() on first-ready: a slow proxy must not block the local listener; pool reconnects itself.

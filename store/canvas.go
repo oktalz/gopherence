@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/oktalz/gopherence/model"
@@ -21,7 +22,7 @@ import (
 // updated deck (post-write, with bumped Version).
 func (s *Store) RescaleCanvas(newCanvas model.Canvas) (model.Deck, error) {
 	if newCanvas.Width <= 0 || newCanvas.Height <= 0 {
-		return model.Deck{}, fmt.Errorf("invalid canvas size")
+		return model.Deck{}, errors.New("invalid canvas size")
 	}
 
 	s.globalMu.Lock()

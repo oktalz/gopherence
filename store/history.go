@@ -6,7 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,8 +21,8 @@ const historyMetaName = "log.jsonl"
 // and when. The element-level "what changed" is derived by diffing the version
 // snapshots themselves (in the handler), so it isn't stored here.
 type HistoryMeta struct {
-	Version int64  `json:"version"`
 	Author  string `json:"author,omitempty"`
+	Version int64  `json:"version"`
 	TS      int64  `json:"ts"` // unix milliseconds
 }
 
@@ -73,7 +73,7 @@ func (s *Store) ReadSlideHistoryMeta(id string) (map[int64]HistoryMeta, error) {
 	if err != nil {
 		return out, err
 	}
-	for _, ln := range bytes.Split(b, []byte("\n")) {
+	for ln := range bytes.SplitSeq(b, []byte("\n")) {
 		ln = bytes.TrimSpace(ln)
 		if len(ln) == 0 {
 			continue
@@ -110,7 +110,7 @@ func (s *Store) ListSlideHistoryVersions(id string) ([]int64, error) {
 			vs = append(vs, v)
 		}
 	}
-	sort.Slice(vs, func(i, j int) bool { return vs[i] < vs[j] })
+	slices.Sort(vs)
 	return vs, nil
 }
 

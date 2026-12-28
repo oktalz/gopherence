@@ -59,7 +59,7 @@ func benchSlideFixture(id string) model.Slide {
 		return b
 	}
 	els := make([]model.Element, 0, 10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		els = append(els, model.Element{
 			ID:      fmt.Sprintf("el%d", i),
 			Type:    "text",

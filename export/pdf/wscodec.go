@@ -14,6 +14,7 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -37,11 +38,11 @@ const maxFramePayload = 256 << 20
 // frameHeader is the parsed prefix of a WebSocket frame, everything before the
 // payload bytes.
 type frameHeader struct {
+	length  uint64
+	maskKey [4]byte
 	fin     bool
 	opcode  byte
 	masked  bool
-	length  uint64
-	maskKey [4]byte
 }
 
 // isControl reports whether the opcode is a control frame (close/ping/pong),
@@ -100,7 +101,7 @@ func readFrameHeader(r *bufio.Reader) (frameHeader, error) {
 			return frameHeader{}, fmt.Errorf("ws: control frame length %d > 125", h.length)
 		}
 		if !h.fin {
-			return frameHeader{}, fmt.Errorf("ws: fragmented control frame")
+			return frameHeader{}, errors.New("ws: fragmented control frame")
 		}
 	}
 

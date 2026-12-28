@@ -24,11 +24,11 @@ import (
 var devtoolsLine = regexp.MustCompile(`DevTools listening on (ws://\S+)`)
 
 type browser struct {
-	cmd  *exec.Cmd
-	work string
-	cdp  *cdpClient
+	stderr io.ReadCloser
+	cmd    *exec.Cmd
+	cdp    *cdpClient
 
-	stderr    io.ReadCloser
+	work      string
 	closeOnce sync.Once
 }
 
@@ -99,11 +99,11 @@ func launchBrowser(ctx context.Context, bin string) (*browser, error) {
 	cmd := exec.Command(bin, chromeFlags(work)...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		os.RemoveAll(work)
+		_ = os.RemoveAll(work)
 		return nil, fmt.Errorf("pdf: stderr pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		os.RemoveAll(work)
+		_ = os.RemoveAll(work)
 		return nil, fmt.Errorf("pdf: start chrome: %w", err)
 	}
 
@@ -128,10 +128,10 @@ func launchBrowser(ctx context.Context, bin string) (*browser, error) {
 // draining stderr in the background so Chrome never blocks on a full pipe over
 // a long run. Returns the ws:// URL or an error if startup is cancelled or the
 // line never appears.
-func (b *browser) discoverEndpoint(ctx context.Context, stderr io.Reader) (string, error) {
+func (*browser) discoverEndpoint(ctx context.Context, stderr io.Reader) (string, error) {
 	type result struct {
-		url string
 		err error
+		url string
 	}
 	found := make(chan result, 1)
 	br := bufio.NewReader(stderr)
@@ -178,7 +178,7 @@ func (b *browser) Close() {
 			}
 		}
 		if b.work != "" {
-			os.RemoveAll(b.work)
+			_ = os.RemoveAll(b.work)
 		}
 	})
 }

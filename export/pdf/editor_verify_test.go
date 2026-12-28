@@ -136,9 +136,10 @@ func TestEditorPerfVerify(t *testing.T) {
 		t.Fatalf("Page.enable: %v", err)
 	}
 	// In --no-admin mode boot blocks on an email prompt unless one is stored.
-	if _, err := b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+	_, err = b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `try { localStorage.setItem('slides.email', 'verify@example.com'); } catch {}`,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("seed localStorage: %v", err)
 	}
 	if _, err := b.cdp.call(ctx, sessionID, "Page.navigate", map[string]any{"url": base + "/editor"}); err != nil {
@@ -175,12 +176,13 @@ func TestEditorPerfVerify(t *testing.T) {
 
 	// --- #6/#8: mark slide A's thumb + frame, remotely edit slide B, then
 	// check A's nodes were reused (not rebuilt) and B's label updated.
-	if _, err := cdpEval(ctx, b, sessionID, fmt.Sprintf(`(() => {
+	_, err = cdpEval(ctx, b, sessionID, fmt.Sprintf(`(() => {
 		const t = document.querySelector('#rail-list .thumb[data-id="%s"]');
 		t._verifyMark = 1;
 		t.querySelector('.thumb-frame')._verifyMark = 1;
 		return true;
-	})()`, idA)); err != nil {
+	})()`, idA))
+	if err != nil {
 		t.Fatalf("mark thumb A: %v", err)
 	}
 
@@ -189,8 +191,13 @@ func TestEditorPerfVerify(t *testing.T) {
 	req, _ := http.NewRequest("PUT", base+"/api/slide?id="+idB, func() io.Reader { b, _ := json.Marshal(slB); return bytes.NewReader(b) }())
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Slides-Origin", "go-verify")
-	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != 200 {
-		t.Fatalf("PUT slide B: %v %v", err, resp)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT slide B: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT slide B: %v", resp.Status)
 	}
 
 	waitFor("remote edit applied to rail", fmt.Sprintf(
@@ -213,8 +220,9 @@ func TestEditorPerfVerify(t *testing.T) {
 	}
 
 	// --- #8: delegated click — select slide B by clicking its thumb.
-	if _, err := cdpEval(ctx, b, sessionID, fmt.Sprintf(
-		`document.querySelector('#rail-list .thumb[data-id="%s"] .thumb-frame').click(); true`, idB)); err != nil {
+	_, err = cdpEval(ctx, b, sessionID, fmt.Sprintf(
+		`document.querySelector('#rail-list .thumb[data-id="%s"] .thumb-frame').click(); true`, idB))
+	if err != nil {
 		t.Fatalf("click thumb B: %v", err)
 	}
 	waitFor("thumb B becomes active via delegated click", fmt.Sprintf(

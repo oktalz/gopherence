@@ -64,13 +64,14 @@ func TestAuthTokenPersistenceDropsExpired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	if err := st.WriteAuthTokens([]store.AuthToken{{
+	err = st.WriteAuthTokens([]store.AuthToken{{
 		Token:    "deadbeefdeadbeef",
 		Username: "bob@example.com",
 		CSRF:     "csrf",
 		Role:     roleEditor,
 		Expires:  time.Now().Add(-time.Hour),
-	}}); err != nil {
+	}})
+	if err != nil {
 		t.Fatalf("WriteAuthTokens: %v", err)
 	}
 

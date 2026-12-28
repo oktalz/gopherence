@@ -12,7 +12,7 @@ import (
 // as a .tar.gz — the store's own on-disk format, not a rendered bundle — so
 // it can be served again with `gopherence --archive <file>`. Editor-gated
 // like the other exports; credential sidecars and history are never included.
-func (d *deps) exportArchive(w http.ResponseWriter, r *http.Request) {
+func (d *deps) exportArchive(w http.ResponseWriter, _ *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
 		httpErr(w, err)

@@ -7,8 +7,6 @@ import (
 	"testing"
 )
 
-func intPtr(v int) *int { return &v }
-
 // A rotate-only action carries only Rotate; Scale and Skew stay nil so
 // the merge inherits whatever the element already had. Without pointer
 // fields on ActionTransform, JSON round-trips would silently inject
@@ -22,7 +20,7 @@ func TestApplyTo_RotateOnlyPreservesScaleAndSkew(t *testing.T) {
 		},
 	}
 	to := ActionTo{
-		Transform: &ActionTransform{Rotate: intPtr(45)},
+		Transform: &ActionTransform{Rotate: new(45)},
 	}
 	applyTo(&el, to)
 	if el.Transform.Rotate != 45 {
@@ -71,7 +69,7 @@ func TestApplyTo_FullTransformReplaces(t *testing.T) {
 	}
 	to := ActionTo{
 		Transform: &ActionTransform{
-			Rotate: intPtr(45),
+			Rotate: new(45),
 			Scale:  &Scale{X: 2, Y: 2},
 			Skew:   &Skew{X: 10, Y: 10},
 		},
@@ -172,7 +170,6 @@ func TestApplySlideInits_FoldsInitsAndKeepsTimeline(t *testing.T) {
 // copies the Element struct.
 func TestApplySlideInits_DoesNotMutateInputSlideElements(t *testing.T) {
 	one := 1.0
-	zero := 0.0
 	sl := Slide{
 		ID: "s",
 		Elements: []Element{
@@ -180,7 +177,7 @@ func TestApplySlideInits_DoesNotMutateInputSlideElements(t *testing.T) {
 			{ID: "b", Type: "text", Opacity: &one},
 		},
 		Actions: []SlideAction{
-			{Target: "a", Trigger: "init", To: &ActionTo{Opacity: &zero}},
+			{Target: "a", Trigger: "init", To: &ActionTo{Opacity: new(0.0)}},
 		},
 	}
 	_ = ApplySlideInits(sl)
@@ -222,15 +219,14 @@ func TestCollapseSlideForPrint_FoldsAllActions(t *testing.T) {
 // spin), the copy-on-write path must not clone the targeted element —
 // observable via the shared Opacity pointer.
 func TestCollapseSlideForPrint_SkipsCannedNoOps(t *testing.T) {
-	one := 1.0
 	sl := Slide{
 		ID:       "s",
-		Elements: []Element{{ID: "a", Type: "text", Opacity: &one}},
+		Elements: []Element{{ID: "a", Type: "text", Opacity: new(1.0)}},
 		Actions:  []SlideAction{{Target: "a", Type: "spin", Trigger: "click"}},
 	}
 	out := CollapseSlideForPrint(sl)
 	if out.Elements[0].Opacity != sl.Elements[0].Opacity {
-		t.Errorf("spin (no-op) should not have cloned element a's Opacity pointer")
+		t.Error("spin (no-op) should not have cloned element a's Opacity pointer")
 	}
 }
 
@@ -278,9 +274,8 @@ func TestNonInitActionsJSON_MatchesApplySlideInitsRest(t *testing.T) {
 }
 
 func TestNonInitActionsJSON_NilWhenAllInits(t *testing.T) {
-	zero := 0.0
 	actions := []SlideAction{
-		{Target: "a", Trigger: "init", To: &ActionTo{Opacity: &zero}},
+		{Target: "a", Trigger: "init", To: &ActionTo{Opacity: new(0.0)}},
 	}
 	if got := NonInitActionsJSON(actions); got != nil {
 		t.Errorf("expected nil for all-init actions, got %s", got)
@@ -442,7 +437,7 @@ func TestValidateSlide(t *testing.T) {
 		}}
 		// ValidateChartContent enforces a set of allowed types; "unknown" is rejected.
 		if err := ValidateSlide(sl); err == nil {
-			t.Errorf("expected chart validation error for type=unknown")
+			t.Error("expected chart validation error for type=unknown")
 		}
 	})
 
@@ -453,7 +448,7 @@ func TestValidateSlide(t *testing.T) {
 			),
 		}}
 		if err := ValidateSlide(sl); err == nil {
-			t.Errorf("expected nested chart validation error")
+			t.Error("expected nested chart validation error")
 		}
 	})
 }

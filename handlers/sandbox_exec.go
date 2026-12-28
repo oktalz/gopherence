@@ -55,7 +55,7 @@ var sandboxEtcPaths = []string{
 // and stay out of ps and /proc/1/environ — see runSandboxed.
 func sandboxExecMiddleware(root string, allowNet bool, extraRO, extraRW []string) func(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 	bwrap, bwrapErr := exec.LookPath("bwrap")
-	return func(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
+	return func(_ interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 		return func(ctx context.Context, args []string) error {
 			hc := interp.HandlerCtx(ctx)
 			if bwrapErr != nil {
@@ -73,9 +73,9 @@ func sandboxExecMiddleware(root string, allowNet bool, extraRO, extraRW []string
 }
 
 func runSandboxed(ctx context.Context, hc interp.HandlerContext, bwrap, root, path string, args []string, allowNet bool, extraRO, extraRW []string) error {
-	real, err := filepath.EvalSymlinks(path)
+	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		real = path
+		realPath = path
 	}
 	argv := []string{
 		// New session: the command has no controlling terminal, so it
@@ -91,13 +91,13 @@ func runSandboxed(ctx context.Context, hc interp.HandlerContext, bwrap, root, pa
 	if !allowNet {
 		argv = append(argv, "--unshare-net") // --bwrap forbids external networking
 	}
-	for _, p := range append(append([]string{}, extraRO...), extraRW...) {
+	for _, p := range slices.Concat(extraRO, extraRW) {
 		if containsHome(p) {
 			fmt.Fprintf(hc.Stderr, "sandbox: refusing to mount %s: it is $HOME or contains it\n", p)
 			return interp.ExitStatus(127)
 		}
 	}
-	for _, dir := range sandboxBindDirs(root, path, real, extraRO) {
+	for _, dir := range sandboxBindDirs(root, path, realPath, extraRO) {
 		argv = append(argv, "--ro-bind", dir, dir)
 	}
 	for _, p := range extraRW {
@@ -179,7 +179,7 @@ func bwrapRunnerEnv() expand.Environ {
 			vars = append(vars, name+"="+v)
 		}
 	}
-	for _, name := range strings.Split(environment.Getenv("BWRAP_PASS_ENV"), ",") {
+	for name := range strings.SplitSeq(environment.Getenv("BWRAP_PASS_ENV"), ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
@@ -244,7 +244,7 @@ func sandboxEnvArgs(env expand.Environ) []string {
 // Tools that need neighbouring files, such as a Go toolchain (GOROOT) or a
 // virtualenv, must have them listed explicitly. No path that is $HOME itself or contains it is
 // ever mounted.
-func sandboxBindDirs(root, path, real string, extraRO []string) []string {
+func sandboxBindDirs(root, path, realPath string, extraRO []string) []string {
 	var dirs []string
 	seen := map[string]bool{root: true}
 	add := func(dir string) {
@@ -264,7 +264,7 @@ func sandboxBindDirs(root, path, real string, extraRO []string) []string {
 	for _, p := range sandboxEtcPaths {
 		add(p)
 	}
-	for _, p := range []string{path, real} {
+	for _, p := range []string{path, realPath} {
 		add(p)
 	}
 	for _, p := range extraRO {
@@ -276,7 +276,7 @@ func sandboxBindDirs(root, path, real string, extraRO []string) []string {
 // splitPaths splits a comma-separated path list, dropping empty entries.
 func splitPaths(s string) []string {
 	var out []string
-	for _, p := range strings.Split(s, ",") {
+	for p := range strings.SplitSeq(s, ",") {
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
 		}

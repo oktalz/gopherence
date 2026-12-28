@@ -44,14 +44,10 @@ const (
 )
 
 type workspace struct {
-	once sync.Once
-	err  error
+	err error
 
-	dir    string   // /tmp/slides-ws-<id>
-	ctx    string   // dir/ctx: named contexts root
 	assets *os.Root // dir/assets, kept open for the process lifetime
 
-	mu      sync.Mutex
 	stamps  map[string]wsStamp     // per assets-relative file: what was last synced
 	current map[string]string      // "slide:el" → latest useTmp dir (per-workspace tmpCurrent)
 	runs    map[string]TerminalRun // "slide:el" → last completed run of this workspace
@@ -60,6 +56,12 @@ type workspace struct {
 	// identity running one element from two tabs at once can't run the other
 	// tab's code. Different files (and different identities) run in parallel.
 	fileLocks sync.Map // rel path → *sync.Mutex
+
+	dir  string // /tmp/slides-ws-<id>
+	ctx  string // dir/ctx: named contexts root
+	once sync.Once
+
+	mu sync.Mutex
 }
 
 // wsStamp records a synced file: the source's mtime/size at copy time and
@@ -67,8 +69,8 @@ type workspace struct {
 // "this session changed it".
 type wsStamp struct {
 	srcMod  time.Time
-	srcSize int64
 	wsMod   time.Time
+	srcSize int64
 	// wsSum catches a session write in the same mtime tick as the copy.
 	wsSum [sha256.Size]byte
 }
@@ -148,7 +150,7 @@ func (d *deps) workspaceFor(r *http.Request, create bool) (*workspace, error) {
 				delete(d.workspaces, key)
 			}
 			d.wsMu.Unlock()
-			ws.assets.Close()
+			_ = ws.assets.Close()
 			log.Printf("slides: unique session workspace %s is gone, rebuilding", ws.dir)
 			return d.workspaceFor(r, create)
 		}
@@ -184,7 +186,7 @@ func (d *deps) initWorkspace(ws *workspace, key string) error {
 		ws.stamps[p] = wsStamp{srcMod: info.ModTime(), srcSize: info.Size(), wsMod: wsModTime(root, p), wsSum: sha256.Sum256(data)}
 	})
 	if err != nil {
-		root.Close()
+		_ = root.Close()
 		_ = os.RemoveAll(dir)
 		return fmt.Errorf("unique session: copy assets: %w", err)
 	}
@@ -259,7 +261,10 @@ func (ws *workspace) spliceInto(sp *isolatedSplice) (restore func(), err error) 
 	}
 	rel = filepath.ToSlash(rel)
 	lk, _ := ws.fileLocks.LoadOrStore(rel, &sync.Mutex{})
-	mu := lk.(*sync.Mutex)
+	mu, isMutex := lk.(*sync.Mutex)
+	if !isMutex {
+		return nil, fmt.Errorf("target file: unexpected lock type %T", lk)
+	}
 	mu.Lock()
 	ok := false
 	defer func() {

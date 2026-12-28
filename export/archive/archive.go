@@ -109,14 +109,15 @@ func writeFile(tw *tar.Writer, fsys fs.FS, src, name string, fi fs.FileInfo) err
 		return err
 	}
 	defer f.Close()
-	if err := tw.WriteHeader(&tar.Header{
+	err = tw.WriteHeader(&tar.Header{
 		Typeflag: tar.TypeReg,
 		Name:     name,
 		Size:     fi.Size(),
 		Mode:     fileMode(fi.Mode()),
 		ModTime:  fi.ModTime(),
 		Format:   tar.FormatPAX,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	if _, err := io.CopyN(tw, f, fi.Size()); err != nil {

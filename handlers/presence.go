@@ -20,6 +20,13 @@ const presenceJanitor = 3 * time.Second
 // PresenceState is one user's last broadcast position in the deck. Sent
 // verbatim to every subscriber on every change.
 type PresenceState struct {
+	// Fields holds the extra inputs (phone, ID, etc.) the viewer entered
+	// at login. Pulled from the auth token server-side so a heartbeat
+	// can't add or change them — they're sealed at login time.
+	Fields map[string]string `json:"fields,omitempty"`
+	// UA is the best-effort parsed User-Agent (device / OS / browser). Set
+	// server-side from the request header so clients can't spoof it.
+	UA UAInfo `json:"ua"`
 	// SessionID is unique per browser tab — distinguishes multiple tabs of
 	// the same user. Generated client-side, propagated unchanged.
 	SessionID string `json:"sessionId"`
@@ -37,13 +44,6 @@ type PresenceState struct {
 	Color string `json:"color,omitempty"`
 	// SlideID is which slide they have open (empty = no slide focused).
 	SlideID string `json:"slideId,omitempty"`
-	// Selection is the list of element IDs the user has selected on SlideID.
-	// Multi-select is supported; primary selection is index 0.
-	Selection []string `json:"selection,omitempty"`
-	// LastSeen is the server's wall-clock time of the most recent heartbeat,
-	// in unix milliseconds. Subscribers don't strictly need it (the server
-	// drops expired entries) but it's useful for debugging.
-	LastSeen int64 `json:"lastSeen"`
 	// Role is "editor" | "viewer" | "noadmin" — recorded server-side from
 	// the session token's role so a heartbeat can't claim a role it doesn't
 	// hold. Drives the admin connections list.
@@ -53,13 +53,13 @@ type PresenceState struct {
 	// informational only and whitelisted — an editor-role session watching
 	// the public viewer shows as role "editor", page "viewer".
 	Page string `json:"page,omitempty"`
-	// UA is the best-effort parsed User-Agent (device / OS / browser). Set
-	// server-side from the request header so clients can't spoof it.
-	UA UAInfo `json:"ua,omitempty"`
-	// Fields holds the extra inputs (phone, ID, etc.) the viewer entered
-	// at login. Pulled from the auth token server-side so a heartbeat
-	// can't add or change them — they're sealed at login time.
-	Fields map[string]string `json:"fields,omitempty"`
+	// Selection is the list of element IDs the user has selected on SlideID.
+	// Multi-select is supported; primary selection is index 0.
+	Selection []string `json:"selection,omitempty"`
+	// LastSeen is the server's wall-clock time of the most recent heartbeat,
+	// in unix milliseconds. Subscribers don't strictly need it (the server
+	// drops expired entries) but it's useful for debugging.
+	LastSeen int64 `json:"lastSeen"`
 }
 
 // PresenceEvent wraps a state change for SSE delivery. Kind is "update"
@@ -93,11 +93,11 @@ func (d *deps) presenceJanitor() {
 }
 
 func (d *deps) expirePresence() {
-	cutoff := time.Now().Add(-presenceTTL).UnixMilli()
+	cutoffMs := time.Now().Add(-presenceTTL).UnixMilli()
 	expired := []PresenceState{}
 	d.presMu.Lock()
 	for sid, st := range d.presStates {
-		if st.LastSeen < cutoff {
+		if st.LastSeen < cutoffMs {
 			expired = append(expired, st)
 			delete(d.presStates, sid)
 		}
@@ -238,7 +238,7 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 		d.presSubMu.Unlock()
 	}()
 
-	fmt.Fprintf(w, ": connected\n\n")
+	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
 	// Snapshot under lock; replay to the new subscriber.
@@ -250,7 +250,7 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 	d.presMu.Unlock()
 	for _, st := range snapshot {
 		if frame := sseFrame("presence", PresenceEvent{Kind: "update", State: st}); frame != nil {
-			w.Write(frame)
+			_, _ = w.Write(frame)
 		}
 	}
 	flusher.Flush()
@@ -265,13 +265,13 @@ func (d *deps) presenceEvents(w http.ResponseWriter, r *http.Request) {
 		case <-d.shutdownCtx.Done():
 			return
 		case <-ticker.C:
-			fmt.Fprintf(w, ": ping\n\n")
+			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			w.Write(frame)
+			_, _ = w.Write(frame)
 			flusher.Flush()
 		}
 	}

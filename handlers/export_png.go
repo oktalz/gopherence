@@ -32,6 +32,8 @@ const pngExportConcurrency = 4
 // Editor-gated for the same reasons as exportPDF (full deck content +
 // server-side dynamic rendering). Honours an optional ?range= spec so a subset
 // can be exported.
+//
+//revive:disable-next-line:function-length
 func (d *deps) exportPNG(w http.ResponseWriter, r *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
@@ -101,6 +103,7 @@ func (d *deps) exportPNG(w http.ResponseWriter, r *http.Request) {
 	jobs := make([]pdf.ScreenshotJob, len(sel))
 	for i, n := range sel {
 		jobs[i] = pdf.ScreenshotJob{
+			//revive:disable-next-line:unsecure-url-scheme // loopback request to this server
 			URL:    fmt.Sprintf("http://%s/print?for=png&range=%d&export_token=%s", base, n, tok),
 			Width:  cw,
 			Height: ch,

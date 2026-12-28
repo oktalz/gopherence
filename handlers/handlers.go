@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -20,7 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,21 +39,11 @@ import (
 
 // Options tweaks Register's behavior at startup.
 type Options struct {
-	// NoAdmin disables the passcode gate entirely. Every protected endpoint is
-	// served as if the caller were authenticated. Intended for local trusted
-	// use only; the server logs a loud warning when this is on.
-	NoAdmin bool
-
 	// LocalAddr is the loopback host:port the PDF exporter points its headless
 	// browser at (e.g. "127.0.0.1:8080"). Empty disables nothing — the handler
 	// falls back to the request's own Host — but setting it makes export work
 	// correctly when the deck is also served through a reverse-http tunnel.
 	LocalAddr string
-
-	// ExposedHeaders lists request headers whose values slides may show or
-	// splice into admin runs via {{header.<Name>}} (see placeholders.go).
-	// Credential headers are dropped even if listed.
-	ExposedHeaders []string
 
 	// UserHeader names the request header an authenticating proxy sets to
 	// the signed-in user. Only with NoAdmin: the proxy is then the only gate,
@@ -71,18 +62,61 @@ type Options struct {
 	// sandbox (see sandbox_exec.go): read-only and read-write respectively.
 	BwrapRO string
 	BwrapRW string
+
+	// ExposedHeaders lists request headers whose values slides may show or
+	// splice into admin runs via {{header.<Name>}} (see placeholders.go).
+	// Credential headers are dropped even if listed.
+	ExposedHeaders []string
+
+	// NoAdmin disables the passcode gate entirely. Every protected endpoint is
+	// served as if the caller were authenticated. Intended for local trusted
+	// use only; the server logs a loud warning when this is on.
+	NoAdmin bool
 }
 
 type deps struct {
-	st *store.Store
-
 	// shutdownCtx is cancelled when the server starts shutting down.
 	// SSE handlers listen to this to exit immediately.
-	shutdownCtx    context.Context
+	shutdownCtx context.Context
+	st          *store.Store
+
 	shutdownCancel context.CancelFunc
 
-	// noAdmin mirrors Options.NoAdmin; checked by the auth middleware.
-	noAdmin bool
+	workspaces map[string]*workspace
+
+	snapshots map[string][]byte
+
+	tokens map[string]authToken
+
+	runs map[string]TerminalRun
+
+	subscribers map[chan []byte]struct{}
+
+	slideSubs   map[chan []byte]string // value: the subscriber's slideScope
+	lastSlideEv map[string]*SlideEvent // last event per slideScope
+
+	deckSubs map[chan []byte]struct{}
+
+	presStates map[string]PresenceState
+
+	presSubs map[chan []byte]struct{}
+
+	// Per-IP rate limiter for POST /api/passcode/verify. In-memory only.
+	verifyRL *rateLimiter
+
+	tmpCurrent map[string]string
+	ssePerIP   map[string]int
+
+	pageGateOK map[string]struct{}
+
+	viewerGateOK map[string]struct{}
+
+	exportTokens map[string]time.Time
+
+	// pdfSem bounds concurrent PDF renders — each one forks a browser, so an
+	// impatient double-click shouldn't fork-bomb the host. Buffered cap is the
+	// max in-flight; a full channel returns 503 busy.
+	pdfSem chan struct{}
 
 	// bwrap mirrors Options.Bwrap: "off", "isolate" or "net". Gates the
 	// sandbox exec middleware on the terminal runner (see sandbox_exec.go).
@@ -93,86 +127,12 @@ type deps struct {
 	bwrapRO string
 	bwrapRW string
 
-	// exposedHeaders is the canonicalised Options.ExposedHeaders allowlist.
-	exposedHeaders []string
-
 	// userHeader mirrors Options.UserHeader (only set with noAdmin).
 	userHeader string
-
-	// workspaces holds the per-identity unique-session workspaces, keyed by
-	// workspaceKey (see workspaces.go). Live until the process exits.
-	wsMu       sync.Mutex
-	workspaces map[string]*workspace
-
-	// snapshots holds the original file contents (keyed by absolute path) the
-	// first time a splice modifies them, so /api/code/restore can put them back.
-	// Lives in memory only — on server restart, originals are gone.
-	snapMu    sync.Mutex
-	snapshots map[string][]byte
 
 	// takes caches terminal-recording poster frames (see take.go).
 	takes takePosterCache
 
-	// Auth: tokens issued by /api/passcode/verify. Held in memory for the hot
-	// path, but mirrored to .auth-tokens.json (loadTokens on startup,
-	// persistTokens on mint / janitor / shutdown) so a server restart no longer
-	// logs every connected user out — the editor/viewer tab's sessionStorage
-	// token is matched back to a restored session.
-	authMu sync.RWMutex
-	tokens map[string]authToken
-
-	// Server-side cache of the last completed terminal run, keyed by
-	// "<slideID>:<elID>". Replayed by GET /api/terminal/output and pushed to
-	// every connected viewer through the SSE event bus below.
-	runMu sync.RWMutex
-	runs  map[string]TerminalRun
-
-	// SSE subscribers for terminal-run events. Each entry is a goroutine that
-	// owns its channel; broadcast() does a non-blocking send (drops on slow
-	// consumers rather than stalling the writer). Channels carry complete
-	// pre-serialized SSE frames (see sseFrame) so each event is marshalled
-	// once, not once per subscriber.
-	subMu       sync.Mutex
-	subscribers map[chan []byte]struct{}
-
-	// SSE subscribers for slide-navigation events. An admin moving to a new
-	// slide in the viewer pushes a SlideEvent that every connected viewer
-	// follows, so a presenter can drive every audience tab from one place.
-	slideSubMu    sync.Mutex
-	slideSubs     map[chan []byte]string // value: the subscriber's slideScope
-	lastSlideEvMu sync.RWMutex
-	lastSlideEv   map[string]*SlideEvent // last event per slideScope
-
-	// SSE subscribers for deck-mutation events. Editors and viewers listen so
-	// that any create/update/delete/reorder triggers a refresh in every other
-	// open tab. The originating tab passes its X-Slides-Origin header through
-	// in DeckEvent.Origin so it can suppress its own echo.
-	deckSubMu sync.Mutex
-	deckSubs  map[chan []byte]struct{}
-
-	// Presence: which editor sessions are connected and what they're looking
-	// at. presStates is keyed by sessionId (per-tab); presSubs are SSE
-	// listeners that get every update. See presence.go.
-	presMu     sync.Mutex
-	presStates map[string]PresenceState
-
-	presSubMu sync.Mutex
-	presSubs  map[chan []byte]struct{}
-
-	// Per-IP rate limiter for POST /api/passcode/verify. In-memory only.
-	verifyRL *rateLimiter
-
-	// Tmp dirs created by runTerminal in useTmp mode. Each entry is an absolute
-	// path under os.TempDir(); Shutdown removes them all. Bounded only by the
-	// number of runs in a session — fine for a local dev tool.
-	//
-	// tmpCurrent is the latest tmp dir per (slideID:elID). Code elements with
-	// FromTerminalID set read from this — re-running a terminal points the
-	// code element at the freshly created dir while leaving older dirs
-	// inspectable on disk until shutdown.
-	tmpMu      sync.Mutex
-	tmpDirs    []string
-	tmpCurrent map[string]string
 	// tmpRoot is the /tmp/slides-<ID> dir that hosts every named "context"
 	// terminal run. Allocated lazily on the first useTmp+context run;
 	// subsequent runs reuse it. Empty until first use.
@@ -182,17 +142,36 @@ type deps struct {
 	// ephemeral per-process one. Persistent roots are NOT cleaned on Shutdown
 	// (that's the whole point of persisting them); ephemeral roots go through
 	// the tmpDirs cleanup list.
-	tmpRoot           string
-	tmpRootPersistent bool
+	tmpRoot string
+
+	// localAddr is the loopback host:port the headless browser uses to reach
+	// this server for PDF export. Set from the configured listen port at
+	// Register time so it's correct even behind a reverse-http tunnel.
+	localAddr string
+
+	// exposedHeaders is the canonicalised Options.ExposedHeaders allowlist.
+	exposedHeaders []string
+
+	tmpDirs []string
 
 	// tmpRoots caches open os.Root handles for the dirs readTerminalFile /
 	// readContextFile hit on every render and poll tick. See tmproots.go.
 	tmpRoots tmpRootCache
 
-	// SSE stream accounting for acquireSSESlot (see sselimit.go).
-	sseMu    sync.Mutex
 	sseTotal int
-	ssePerIP map[string]int
+
+	// Auth: tokens issued by /api/passcode/verify. Held in memory for the hot
+	// path, but mirrored to .auth-tokens.json (loadTokens on startup,
+	// persistTokens on mint / janitor / shutdown) so a server restart no longer
+	// logs every connected user out — the editor/viewer tab's sessionStorage
+	// token is matched back to a restored session.
+	authMu sync.RWMutex
+
+	// Server-side cache of the last completed terminal run, keyed by
+	// "<slideID>:<elID>". Replayed by GET /api/terminal/output and pushed to
+	// every connected viewer through the SSE event bus below.
+	runMu         sync.RWMutex
+	lastSlideEvMu sync.RWMutex
 
 	// pageGateOK tracks the set of valid `slides_page_ok` cookie values.
 	// See pageGate / issuePageGate. In-memory only — a server restart wipes
@@ -200,35 +179,79 @@ type deps struct {
 	// gets a fresh one. The set, not a session map, because the cookie is
 	// only "this browser knows the passcode", not a session identifier.
 	pageGateMu sync.RWMutex
-	pageGateOK map[string]struct{}
 
 	// viewerGateOK is the same idea as pageGateOK but for the public viewer
 	// pages (/, /view, /print). Issued by /api/viewer/login (and as a side
 	// effect of /api/passcode/verify, so an editor can read the deck too).
 	viewerGateMu sync.RWMutex
-	viewerGateOK map[string]struct{}
+
+	// workspaces holds the per-identity unique-session workspaces, keyed by
+	// workspaceKey (see workspaces.go). Live until the process exits.
+	wsMu sync.Mutex
+
+	// snapshots holds the original file contents (keyed by absolute path) the
+	// first time a splice modifies them, so /api/code/restore can put them back.
+	// Lives in memory only — on server restart, originals are gone.
+	snapMu sync.Mutex
+
+	// SSE subscribers for terminal-run events. Each entry is a goroutine that
+	// owns its channel; broadcast() does a non-blocking send (drops on slow
+	// consumers rather than stalling the writer). Channels carry complete
+	// pre-serialized SSE frames (see sseFrame) so each event is marshalled
+	// once, not once per subscriber.
+	subMu sync.Mutex
+
+	// SSE subscribers for slide-navigation events. An admin moving to a new
+	// slide in the viewer pushes a SlideEvent that every connected viewer
+	// follows, so a presenter can drive every audience tab from one place.
+	slideSubMu sync.Mutex
+
+	// SSE subscribers for deck-mutation events. Editors and viewers listen so
+	// that any create/update/delete/reorder triggers a refresh in every other
+	// open tab. The originating tab passes its X-Slides-Origin header through
+	// in DeckEvent.Origin so it can suppress its own echo.
+	deckSubMu sync.Mutex
+
+	// Presence: which editor sessions are connected and what they're looking
+	// at. presStates is keyed by sessionId (per-tab); presSubs are SSE
+	// listeners that get every update. See presence.go.
+	presMu sync.Mutex
+
+	presSubMu sync.Mutex
+
+	// Tmp dirs created by runTerminal in useTmp mode. Each entry is an absolute
+	// path under os.TempDir(); Shutdown removes them all. Bounded only by the
+	// number of runs in a session — fine for a local dev tool.
+	//
+	// tmpCurrent is the latest tmp dir per (slideID:elID). Code elements with
+	// FromTerminalID set read from this — re-running a terminal points the
+	// code element at the freshly created dir while leaving older dirs
+	// inspectable on disk until shutdown.
+	tmpMu sync.Mutex
+
+	// SSE stream accounting for acquireSSESlot (see sselimit.go).
+	sseMu sync.Mutex
 
 	// exportTokens are short-lived, loopback-only credentials minted by
 	// /api/export/pdf so the headless browser it spawns can load
 	// /print?for=pdf even when viewer-auth is on. Value is the expiry time.
 	// In-memory only; GC'd lazily on use.
-	exportMu     sync.Mutex
-	exportTokens map[string]time.Time
+	exportMu sync.Mutex
 
-	// pdfSem bounds concurrent PDF renders — each one forks a browser, so an
-	// impatient double-click shouldn't fork-bomb the host. Buffered cap is the
-	// max in-flight; a full channel returns 503 busy.
-	pdfSem chan struct{}
+	// noAdmin mirrors Options.NoAdmin; checked by the auth middleware.
+	noAdmin bool
 
-	// localAddr is the loopback host:port the headless browser uses to reach
-	// this server for PDF export. Set from the configured listen port at
-	// Register time so it's correct even behind a reverse-http tunnel.
-	localAddr string
+	tmpRootPersistent bool
 }
 
 type authToken struct {
+	expires time.Time
+
+	// fields captures the extra inputs (phone, ID, etc.) the viewer
+	// submitted at login. Plumbed through presence so /admin sees them.
+	// Empty / nil for editor sessions.
+	fields   map[string]string
 	username string
-	expires  time.Time
 	// csrf is a per-session double-submit token. It's set as the non-HttpOnly
 	// `slides_csrf` cookie at issue time and must be echoed back in the
 	// `X-CSRF-Token` header on every state-changing request. SameSite=Strict
@@ -242,11 +265,6 @@ type authToken struct {
 	//     /api/viewer/login)
 	// Mutating endpoints reject roleViewer; viewerGate accepts both.
 	role string
-
-	// fields captures the extra inputs (phone, ID, etc.) the viewer
-	// submitted at login. Plumbed through presence so /admin sees them.
-	// Empty / nil for editor sessions.
-	fields map[string]string
 }
 
 const (
@@ -292,23 +310,23 @@ type TerminalEvent struct {
 	ElID    string `json:"elId"`
 	Stream  string `json:"stream,omitempty"`
 	Text    string `json:"text,omitempty"`
-	Ts      int64  `json:"ts,omitempty"`
-	// Lines carries a batch of output lines on a "lines" event (see
-	// terminalStreamTick): one frame per tick rather than one per line.
-	Lines []TerminalLine `json:"lines,omitempty"`
 	// Context is the named shared tmp context this run used (if any). Carried
 	// on every kind so subscribers can refresh code elements bound to the
 	// context (data-from-context) when the run finishes.
 	Context string `json:"context,omitempty"`
+	// Lines carries a batch of output lines on a "lines" event (see
+	// terminalStreamTick): one frame per tick rather than one per line.
+	Lines []TerminalLine `json:"lines,omitempty"`
+	Ts    int64          `json:"ts,omitempty"`
 }
 
 type SlideEvent struct {
-	Index int   `json:"index"`
-	Step  int   `json:"step"`
-	Blank bool  `json:"blank,omitempty"` // audience black-out flag, additive
-	Ts    int64 `json:"ts"`
 	// From echoes the sender's tab id, so that tab can skip its own event.
-	From string `json:"from,omitempty"`
+	From  string `json:"from,omitempty"`
+	Index int    `json:"index"`
+	Step  int    `json:"step"`
+	Ts    int64  `json:"ts"`
+	Blank bool   `json:"blank,omitempty"` // audience black-out flag, additive
 }
 
 // DeckEvent describes a deck-level mutation (slide CRUD or deck-meta change)
@@ -411,7 +429,7 @@ func inlineScriptHashes(pages ...[]byte) []string {
 			}
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -426,6 +444,7 @@ func SecurityHeaders(h http.Handler) http.Handler {
 	})
 }
 
+//revive:disable-next-line:function-length
 func Register(mux *http.ServeMux, st *store.Store, opts Options) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &deps{
@@ -826,7 +845,7 @@ func requestIsHTTPS(r *http.Request) bool {
 		return strings.EqualFold(strings.TrimSpace(strings.SplitN(proto, ",", 2)[0]), "https")
 	}
 	// RFC 7239: Forwarded: for=...;proto=https;by=...
-	for _, part := range strings.Split(r.Header.Get("Forwarded"), ";") {
+	for part := range strings.SplitSeq(r.Header.Get("Forwarded"), ";") {
 		if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok &&
 			strings.EqualFold(k, "proto") && strings.EqualFold(strings.Trim(v, `"`), "https") {
 			return true
@@ -1027,7 +1046,7 @@ func (d *deps) usernameFromRequest(r *http.Request) (string, bool) {
 // where role is roleEditor / roleViewer / "noadmin". Use this when a handler
 // needs to discriminate between editor and viewer sessions (e.g. presence,
 // which records role so the admin connections list can label them).
-func (d *deps) identityFromRequest(r *http.Request) (string, string, bool) {
+func (d *deps) identityFromRequest(r *http.Request) (username, role string, ok bool) {
 	if d.noAdmin {
 		// Behind an authenticating proxy the user is whoever the proxy says,
 		// and nobody else: a request without the header is anonymous, never
@@ -1056,7 +1075,7 @@ func (d *deps) identityFromRequest(r *http.Request) (string, string, bool) {
 	if !ok || time.Now().After(entry.expires) {
 		return "", "", false
 	}
-	role := entry.role
+	role = entry.role
 	if role == "" {
 		// Pre-role-field tokens: treat as editor (the only kind back then).
 		role = roleEditor
@@ -1273,17 +1292,17 @@ func setAuthCookies(w http.ResponseWriter, _, _ string) {
 	}
 }
 
-func (d *deps) serveLogin(w http.ResponseWriter, _ *http.Request) {
+func (*deps) serveLogin(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(ui.Login)
 }
 
-func (d *deps) serveEditor(w http.ResponseWriter, _ *http.Request) {
+func (*deps) serveEditor(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(ui.Editor)
 }
 
-func (d *deps) serveViewer(w http.ResponseWriter, _ *http.Request) {
+func (*deps) serveViewer(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// The shell embeds the content-hashed bundle URLs, so it must not be cached
 	// stale across deploys — otherwise a tab could keep pointing at an old hash.
@@ -1291,7 +1310,7 @@ func (d *deps) serveViewer(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(ui.ViewerHTML())
 }
 
-func (d *deps) servePresenter(w http.ResponseWriter, _ *http.Request) {
+func (*deps) servePresenter(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// Validate every load — the presenter is iterated frequently.
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1344,6 +1363,7 @@ const printReadyScript = `<script>(function(){` +
 	`requestAnimationFrame(r);});});}).then(done);` +
 	`})();</script>`
 
+//revive:disable-next-line:function-length
 func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
@@ -1536,7 +1556,7 @@ func (d *deps) servePrint(w http.ResponseWriter, r *http.Request) {
 // sensible physical size; PDF text/vectors are resolution-independent so this
 // doesn't cost sharpness. The deck's ratio — 16:9, 16:10, 4:3, A4-shaped,
 // whatever — is what comes out.
-func pdfPageInches(cw, ch int) (float64, float64) {
+func pdfPageInches(cw, ch int) (width, height float64) {
 	const maxIn = 13.333
 	if cw <= 0 || ch <= 0 {
 		return maxIn, maxIn * 9.0 / 16.0
@@ -1912,10 +1932,7 @@ func (d *deps) moveSlide(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	to := req.To
-	if to < 0 {
-		to = 0
-	}
+	to := max(req.To, 0)
 	if to >= len(deck.Slides) {
 		to = len(deck.Slides) - 1
 	}
@@ -1935,8 +1952,7 @@ func (d *deps) upload(w http.ResponseWriter, r *http.Request) {
 	// MaxBytesReader caps raw body; ParseMultipartForm caps in-memory buffer.
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyUpload)
 	if err := r.ParseMultipartForm(maxBodyUpload); err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			http.Error(w, "upload too large", http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -1967,7 +1983,7 @@ func (d *deps) upload(w http.ResponseWriter, r *http.Request) {
 	name = uniqueRootName(root, name)
 
 	if dir := filepath.Dir(name); dir != "" && dir != "." {
-		if err := root.MkdirAll(dir, 0755); err != nil {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
 			httpErr(w, err)
 			return
 		}
@@ -2030,7 +2046,7 @@ func (d *deps) listAssets(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	// Newest first.
-	sort.Slice(out, func(i, j int) bool { return out[i].ModTime > out[j].ModTime })
+	slices.SortFunc(out, func(a, b asset) int { return cmp.Compare(b.ModTime, a.ModTime) })
 	writeJSON(w, out)
 }
 
@@ -2073,7 +2089,7 @@ func (d *deps) renameAsset(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if dir := filepath.Dir(to); dir != "" && dir != "." {
-		if err := root.MkdirAll(dir, 0755); err != nil {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
 			httpErr(w, err)
 			return
 		}
@@ -2161,7 +2177,7 @@ func (d *deps) createFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := d.st.AssetsRoot().MkdirAll(clean, 0755); err != nil {
+	if err := d.st.AssetsRoot().MkdirAll(clean, 0o755); err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -2213,29 +2229,12 @@ func safeAssetName(in string) string {
 	if s == "" || strings.HasPrefix(s, ".") {
 		return ""
 	}
-	for _, part := range strings.Split(s, "/") {
+	for part := range strings.SplitSeq(s, "/") {
 		if part == ".." || part == "." || part == "" {
 			return ""
 		}
 	}
 	return s
-}
-
-func uniquePath(dir, name string) (string, string) {
-	full := filepath.Join(dir, name)
-	if _, err := os.Stat(full); errors.Is(err, os.ErrNotExist) {
-		return full, name
-	}
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	for i := 1; i < 1000; i++ {
-		cand := fmt.Sprintf("%s-%d%s", stem, i, ext)
-		full = filepath.Join(dir, cand)
-		if _, err := os.Stat(full); errors.Is(err, os.ErrNotExist) {
-			return full, cand
-		}
-	}
-	return full, name
 }
 
 // pathInRoot returns p expressed relative to root, or ("", false) if p does
@@ -2327,7 +2326,7 @@ func rootReadDirHandler(root *os.Root) interp.ReadDirHandlerFunc2 {
 	}
 }
 
-// uniqueRootName is uniquePath confined to an os.Root: returns name unchanged
+// uniqueRootName is confined to an os.Root: returns name unchanged
 // if it doesn't yet exist inside root, otherwise appends -1, -2, … to the
 // stem. The returned name is always relative to root.
 func uniqueRootName(root *os.Root, name string) string {
@@ -2390,12 +2389,12 @@ func (d *deps) saveCode(w http.ResponseWriter, r *http.Request) {
 	}
 	root := d.st.AssetsRoot()
 	if dir := filepath.Dir(rel); dir != "" && dir != "." {
-		if err := root.MkdirAll(dir, 0755); err != nil {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
 			httpErr(w, err)
 			return
 		}
 	}
-	if err := root.WriteFile(rel, []byte(req.Content), 0644); err != nil {
+	if err := root.WriteFile(rel, []byte(req.Content), 0o644); err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -2463,12 +2462,12 @@ func (d *deps) spliceCode(w http.ResponseWriter, r *http.Request) {
 	newContent := splicedBytes(original, readErr == nil, req.Content, req.StartLine, req.Lines)
 
 	if dir := filepath.Dir(rel); dir != "" && dir != "." {
-		if err := root.MkdirAll(dir, 0755); err != nil {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
 			httpErr(w, err)
 			return
 		}
 	}
-	if err := root.WriteFile(rel, newContent, 0644); err != nil {
+	if err := root.WriteFile(rel, newContent, 0o644); err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -2525,7 +2524,7 @@ func (d *deps) restoreCode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": true, "removed": true})
 		return
 	}
-	if err := root.WriteFile(rel, original, 0644); err != nil {
+	if err := root.WriteFile(rel, original, 0o644); err != nil {
 		httpErr(w, err)
 		return
 	}
@@ -2674,7 +2673,7 @@ func (d *deps) resetTempContext(w http.ResponseWriter, r *http.Request) {
 		// new ID without needing a manual reload.
 		d.notifyDeck(r, "deck", "")
 	} else {
-		log.Printf("slides: reset ephemeral tmp root for named contexts (next run allocates a fresh dir)")
+		log.Print("slides: reset ephemeral tmp root for named contexts (next run allocates a fresh dir)")
 	}
 	writeJSON(w, resp)
 }
@@ -2686,7 +2685,7 @@ func (d *deps) clearHistory(w http.ResponseWriter, _ *http.Request) {
 		httpErr(w, err)
 		return
 	}
-	log.Printf("slides: cleared version history")
+	log.Print("slides: cleared version history")
 	writeJSON(w, map[string]any{"ok": true})
 }
 
@@ -2735,6 +2734,8 @@ func validContextName(s string) bool {
 //
 // SECURITY: this runs arbitrary shell on the host. The slides server is a
 // local dev tool; do not expose it to untrusted networks.
+//
+//revive:disable-next-line:function-length,cyclomatic,cognitive-complexity
 func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	// A client disconnecting mid-run can make the response writer panic on the
 	// next write/flush. safeFlush handles the common flush case; this recover is
@@ -2898,7 +2899,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		defer func() {
 			name := r2.Name()
-			r2.Close()
+			_ = r2.Close()
 			_ = os.RemoveAll(name)
 		}()
 		root, req.Cwd = r2, cwd
@@ -3108,8 +3109,7 @@ func (d *deps) runTerminal(w http.ResponseWriter, r *http.Request) {
 	stopTicker()
 	safeFlush(flusher)
 	if err := runErr; err != nil {
-		var status interp.ExitStatus
-		if errors.As(err, &status) {
+		if status, ok := errors.AsType[interp.ExitStatus](err); ok {
 			exitCode = int(status)
 		} else {
 			exitCode = 1
@@ -3195,8 +3195,8 @@ func (d *deps) readTerminalRun(slideID, elID string) (model.TerminalRunOutput, b
 // by useTmp+context terminal runs) and returns its bytes. Returns
 // os.ErrNotExist when no run has populated the context yet. Path safety is
 // enforced via os.Root the same way readTerminalFile is.
-func (d *deps) readContextFile(context, path string) ([]byte, error) {
-	if !validContextName(context) {
+func (d *deps) readContextFile(ctxName, path string) ([]byte, error) {
+	if !validContextName(ctxName) {
 		return nil, fs.ErrInvalid
 	}
 	d.tmpMu.Lock()
@@ -3205,7 +3205,7 @@ func (d *deps) readContextFile(context, path string) ([]byte, error) {
 	if root == "" {
 		return nil, os.ErrNotExist
 	}
-	ctxPath := filepath.Join(root, context)
+	ctxPath := filepath.Join(root, ctxName)
 	clean := filepath.ToSlash(filepath.Clean(path))
 	if clean == "" || clean == "." || clean == ".." ||
 		strings.HasPrefix(clean, "../") || filepath.IsAbs(clean) {
@@ -3217,18 +3217,18 @@ func (d *deps) readContextFile(context, path string) ([]byte, error) {
 // getContextFile is the HTTP face of readContextFile. Viewer-gated so any
 // audience tab can fetch the file when a fromContext code element refreshes.
 func (d *deps) getContextFile(w http.ResponseWriter, r *http.Request) {
-	context := r.URL.Query().Get("context")
+	ctxName := r.URL.Query().Get("context")
 	path := r.URL.Query().Get("path")
-	if context == "" || path == "" {
+	if ctxName == "" || path == "" {
 		http.Error(w, "missing context or path", http.StatusBadRequest)
 		return
 	}
 	var b []byte
 	var err error
 	if ws, on := d.readWorkspace(r); on {
-		b, err = d.readUnder(ws.contextDir(context), path)
+		b, err = d.readUnder(ws.contextDir(ctxName), path)
 	} else {
-		b, err = d.readContextFile(context, path)
+		b, err = d.readContextFile(ctxName, path)
 	}
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -3345,7 +3345,7 @@ func listRootFiles(dir string) ([]dynamicFile, error) {
 			})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b dynamicFile) int { return cmp.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
@@ -3386,8 +3386,8 @@ func (d *deps) listTerminalFiles(w http.ResponseWriter, r *http.Request) {
 // listContextFiles lists the files under a named shared tmp context. Companion
 // to readContextFile / the "Browse…" picker for fromContext code elements.
 func (d *deps) listContextFiles(w http.ResponseWriter, r *http.Request) {
-	context := r.URL.Query().Get("context")
-	if !validContextName(context) {
+	ctxName := r.URL.Query().Get("context")
+	if !validContextName(ctxName) {
 		http.Error(w, "invalid context", http.StatusBadRequest)
 		return
 	}
@@ -3403,7 +3403,7 @@ func (d *deps) listContextFiles(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, []dynamicFile{})
 		return
 	}
-	out, err := listRootFiles(filepath.Join(root, context))
+	out, err := listRootFiles(filepath.Join(root, ctxName))
 	if err != nil {
 		httpErr(w, err)
 		return
@@ -3436,7 +3436,7 @@ func (d *deps) contextRootForList() string {
 // persistRun stores the most recent completed run in the in-memory cache and
 // notifies every SSE subscriber so other viewers can replay it. Skips when no
 // slide/element id was provided (e.g. editor "Test run" — local-only).
-func (d *deps) persistRun(slideID, elID, context string, lines []TerminalLine, exit int) {
+func (d *deps) persistRun(slideID, elID, ctxName string, lines []TerminalLine, exit int) {
 	if slideID == "" || elID == "" {
 		return
 	}
@@ -3456,7 +3456,7 @@ func (d *deps) persistRun(slideID, elID, context string, lines []TerminalLine, e
 	if err := d.st.SaveTerminalRun(slideID, elID, run); err != nil {
 		log.Printf("terminal runs cache: save %s: %v", key, err)
 	}
-	d.broadcast(TerminalEvent{Kind: "run", SlideID: slideID, ElID: elID, Ts: run.Ts, Context: context})
+	d.broadcast(TerminalEvent{Kind: "run", SlideID: slideID, ElID: elID, Ts: run.Ts, Context: ctxName})
 }
 
 // loadCachedRuns repopulates the in-memory run cache from <deck>/.cache on
@@ -3591,7 +3591,7 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Heartbeat so the client knows the connection is live.
-	fmt.Fprintf(w, ": connected\n\n")
+	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
 	ticker := time.NewTicker(25 * time.Second)
@@ -3604,13 +3604,13 @@ func (d *deps) terminalEvents(w http.ResponseWriter, r *http.Request) {
 		case <-d.shutdownCtx.Done():
 			return
 		case <-ticker.C:
-			fmt.Fprintf(w, ": ping\n\n")
+			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			w.Write(frame)
+			_, _ = w.Write(frame)
 			flusher.Flush()
 		}
 	}
@@ -3656,7 +3656,7 @@ func (d *deps) slideCurrentState(w http.ResponseWriter, r *http.Request) {
 	d.lastSlideEvMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	if ev == nil {
-		w.Write([]byte(`{"slide":0,"step":0}`))
+		_, _ = w.Write([]byte(`{"slide":0,"step":0}`))
 		return
 	}
 	b, _ := json.Marshal(struct {
@@ -3664,7 +3664,7 @@ func (d *deps) slideCurrentState(w http.ResponseWriter, r *http.Request) {
 		Step  int  `json:"step"`
 		Blank bool `json:"blank,omitempty"`
 	}{Slide: ev.Index, Step: ev.Step, Blank: ev.Blank})
-	w.Write(b)
+	_, _ = w.Write(b)
 }
 
 // slideScope names who shares slide positions with the caller: everybody,
@@ -3727,7 +3727,7 @@ func (d *deps) slideEvents(w http.ResponseWriter, r *http.Request) {
 		d.slideSubMu.Unlock()
 	}()
 
-	fmt.Fprintf(w, ": connected\n\n")
+	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
 	ticker := time.NewTicker(25 * time.Second)
@@ -3740,13 +3740,13 @@ func (d *deps) slideEvents(w http.ResponseWriter, r *http.Request) {
 		case <-d.shutdownCtx.Done():
 			return
 		case <-ticker.C:
-			fmt.Fprintf(w, ": ping\n\n")
+			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			w.Write(frame)
+			_, _ = w.Write(frame)
 			flusher.Flush()
 		}
 	}
@@ -3806,7 +3806,7 @@ func (d *deps) deckEvents(w http.ResponseWriter, r *http.Request) {
 		d.deckSubMu.Unlock()
 	}()
 
-	fmt.Fprintf(w, ": connected\n\n")
+	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
 
 	ticker := time.NewTicker(25 * time.Second)
@@ -3819,13 +3819,13 @@ func (d *deps) deckEvents(w http.ResponseWriter, r *http.Request) {
 		case <-d.shutdownCtx.Done():
 			return
 		case <-ticker.C:
-			fmt.Fprintf(w, ": ping\n\n")
+			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case frame, ok := <-ch:
 			if !ok {
 				return
 			}
-			w.Write(frame)
+			_, _ = w.Write(frame)
 			flusher.Flush()
 		}
 	}
@@ -3838,10 +3838,10 @@ type sseLineWriter struct {
 	w       http.ResponseWriter
 	flusher http.Flusher
 	mu      *sync.Mutex
+	capture func(stream, line string) // optional: invoked for each emitted line
 	stream  string
 	buf     []byte
-	capture func(stream, line string) // optional: invoked for each emitted line
-	dirty   bool                      // frames written since the last flush; guarded by mu
+	dirty   bool // frames written since the last flush; guarded by mu
 }
 
 func newSSELineWriter(w http.ResponseWriter, f http.Flusher, mu *sync.Mutex, stream string, capture func(stream, line string)) *sseLineWriter {
@@ -3910,7 +3910,7 @@ func sseWrite(w http.ResponseWriter, f http.Flusher, event, data string) {
 	if event != "" {
 		fmt.Fprintf(w, "event: %s\n", event)
 	}
-	for _, line := range strings.Split(data, "\n") {
+	for line := range strings.SplitSeq(data, "\n") {
 		fmt.Fprintf(w, "data: %s\n", line)
 	}
 	fmt.Fprint(w, "\n")
@@ -4032,13 +4032,12 @@ const (
 //
 // Use this instead of bare `json.NewDecoder(r.Body).Decode(...)` so the
 // request body has a hard size cap and a single, consistent error path.
-func decodeJSON(w http.ResponseWriter, r *http.Request, max int64, out any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, max)
+func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, out any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(out); err != nil {
 		// MaxBytesReader sets *http.MaxBytesError when the cap is hit.
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return false
 		}
@@ -4080,7 +4079,7 @@ func writeETagIfMatch(w http.ResponseWriter, r *http.Request, tag string) bool {
 		return false
 	}
 	// If-None-Match: "tag1", W/"tag2", "tag3"  or  *
-	for _, candidate := range strings.Split(inm, ",") {
+	for candidate := range strings.SplitSeq(inm, ",") {
 		candidate = strings.TrimSpace(candidate)
 		// Accept weak validators: bodies are still bit-identical.
 		candidate = strings.TrimPrefix(candidate, "W/")

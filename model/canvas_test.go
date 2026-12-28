@@ -39,7 +39,7 @@ func TestScalePxString(t *testing.T) {
 
 func TestRescaleSlide_Basic(t *testing.T) {
 	old := Canvas{Width: 1920, Height: 1080}
-	new := Canvas{Width: 3840, Height: 2160} // FHD → 4K, 2x both axes
+	target := Canvas{Width: 3840, Height: 2160} // FHD → 4K, 2x both axes
 
 	sl := Slide{
 		ID: "s1",
@@ -51,7 +51,7 @@ func TestRescaleSlide_Basic(t *testing.T) {
 			Content:  mustJSON(t, TextContent{Markdown: "hi", FontSize: "64px"}),
 		}},
 	}
-	out := RescaleSlide(sl, old, new)
+	out := RescaleSlide(sl, old, target)
 	el := out.Elements[0]
 	if el.Position.X != 200 || el.Position.Y != 400 {
 		t.Errorf("position = %+v, want {200, 400}", el.Position)
@@ -70,7 +70,7 @@ func TestRescaleSlide_Basic(t *testing.T) {
 
 func TestRescaleSlide_NestedContainer(t *testing.T) {
 	old := Canvas{Width: 1920, Height: 1080}
-	new := Canvas{Width: 2560, Height: 1440} // 4:3 ratio for sx=sy=1.333…
+	target := Canvas{Width: 2560, Height: 1440} // 4:3 ratio for sx=sy=1.333…
 
 	child := Element{
 		ID:       "ch1",
@@ -88,7 +88,7 @@ func TestRescaleSlide_NestedContainer(t *testing.T) {
 	}
 	sl := Slide{ID: "s1", Elements: []Element{containerEl}}
 
-	out := RescaleSlide(sl, old, new)
+	out := RescaleSlide(sl, old, target)
 	got := out.Elements[0]
 	// 1920 → 2560 is ×4/3 ≈ 1.333. Round(100*4/3)=133.
 	if got.Position.X != 133 {
@@ -116,21 +116,19 @@ func TestRescaleSlide_NestedContainer(t *testing.T) {
 
 func TestRescaleSlide_Table(t *testing.T) {
 	old := Canvas{Width: 1920, Height: 1080}
-	new := Canvas{Width: 3840, Height: 2160} // ×2 both
+	target := Canvas{Width: 3840, Height: 2160} // ×2 both
 
-	rowH := 100
-	colW := 250
 	tbl := TableContent{
 		FontSize:    "20px",
 		CellPadding: 8,
 		Border:      &TableBorder{Width: 2, Color: "#000"},
 		Rows: []TableRow{{
-			Height: &rowH,
+			Height: new(100),
 			Cells: []TableCell{{
 				FontSize: "16px", Markdown: "x",
 			}},
 		}},
-		Columns: []TableColumn{{Width: &colW}},
+		Columns: []TableColumn{{Width: new(250)}},
 	}
 	el := Element{
 		ID:       "t1",
@@ -140,7 +138,7 @@ func TestRescaleSlide_Table(t *testing.T) {
 		Content:  mustJSON(t, tbl),
 	}
 	sl := Slide{ID: "s1", Elements: []Element{el}}
-	out := RescaleSlide(sl, old, new)
+	out := RescaleSlide(sl, old, target)
 
 	var got TableContent
 	if err := json.Unmarshal(out.Elements[0].Content, &got); err != nil {

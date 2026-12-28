@@ -92,7 +92,9 @@ func TestPlaceholdersVerify(t *testing.T) {
 
 	// Runs: spliced code and a command token, both with this session's value.
 	for _, tc := range []struct{ el, want string }{{"r1", `fmt.Println("Hello, anonymous")`}, {"r2", "cmd anonymous"}} {
-		cdpEval(ctx, b, sid, `document.querySelector('.el-terminal-box[data-el-id="`+tc.el+`"]').parentElement.querySelector('button').click()`)
+		if _, err := cdpEval(ctx, b, sid, `document.querySelector('.el-terminal-box[data-el-id="`+tc.el+`"]').parentElement.querySelector('button').click()`); err != nil {
+			t.Fatalf("%s click run: %v", tc.el, err)
+		}
 		out := waitFor(sid, tc.el+" output", `(() => { const o = document.querySelector('.el-terminal-box[data-el-id="`+tc.el+`"] .el-terminal-out'); return o && o.textContent.includes(`+"`"+tc.want+"`"+`) ? o.textContent : ''; })()`)
 		t.Logf("%s output: %q", tc.el, out)
 		// Private: nothing persisted server-side.
@@ -101,7 +103,7 @@ func TestPlaceholdersVerify(t *testing.T) {
 			t.Fatal(err)
 		}
 		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if strings.Contains(string(body), "anonymous") {
 			t.Errorf("%s run persisted: %d %s", tc.el, resp.StatusCode, body)
 		}

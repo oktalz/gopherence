@@ -214,7 +214,7 @@ func slideHTML(w io.Writer, d model.Deck, sl model.Slide, forPrint bool) {
 	for _, el := range sl.Elements {
 		renderElement(w, d, prepareElement(el))
 	}
-	io.WriteString(w, `</div>`)
+	_, _ = io.WriteString(w, `</div>`)
 }
 
 func slideBackground(d model.Deck, sl model.Slide) string {
@@ -273,6 +273,8 @@ type decodedElement struct {
 // nested containers are filtered here (the write-time validator already
 // rejects them, this is defense-in-depth that matches the prior runtime
 // filter in renderContainer).
+//
+//revive:disable-next-line:function-length
 func prepareElement(el model.Element) decodedElement {
 	de := decodedElement{el: el}
 	switch el.Type {
@@ -858,6 +860,7 @@ func writeLineMarker(b io.Writer, id, orient, stroke string) {
 		id, orient, html.EscapeString(stroke))
 }
 
+//revive:disable-next-line:function-length
 func renderShape(b io.Writer, el model.Element, c model.ShapeContent) {
 	_, _ = io.WriteString(b, `<div class="el el-shape"`)
 	writeAnimAttrs(b, el)
@@ -969,7 +972,7 @@ func renderShape(b io.Writer, el model.Element, c model.ShapeContent) {
 // "contain" → xMidYMid meet (letterboxed); anything else (default "cover")
 // → xMidYMid slice (cropped). This matches what authors expect when they
 // pick a Fit on the inspector.
-func shapeFillAttr(elID string, c model.ShapeContent) (string, string) {
+func shapeFillAttr(elID string, c model.ShapeContent) (fillAttr, defs string) {
 	if c.Image == "" {
 		return html.EscapeString(orDef(c.Fill, "#cccccc")), ""
 	}
@@ -979,8 +982,9 @@ func shapeFillAttr(elID string, c model.ShapeContent) (string, string) {
 	if c.ImageFit == "contain" {
 		preserve = "xMidYMid meet"
 	}
-	defs := fmt.Sprintf(
-		`<defs><pattern id="%s" patternUnits="objectBoundingBox" patternContentUnits="objectBoundingBox" width="1" height="1"><image href="%s" x="0" y="0" width="1" height="1" preserveAspectRatio="%s"/></pattern></defs>`,
+	defs = fmt.Sprintf(
+		`<defs><pattern id="%s" patternUnits="objectBoundingBox" patternContentUnits="objectBoundingBox" width="1" height="1">`+
+			`<image href="%s" x="0" y="0" width="1" height="1" preserveAspectRatio="%s"/></pattern></defs>`,
 		patID, html.EscapeString(assetURL(c.Image)), preserve,
 	)
 	return "url(#" + patID + ")", defs
@@ -1004,6 +1008,7 @@ func sanitizeThemeName(s string) string {
 	return out.String()
 }
 
+//revive:disable-next-line:function-length
 func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent) {
 	lang := c.Language
 	if lang == "" {
@@ -1173,15 +1178,13 @@ func renderCode(b io.Writer, d model.Deck, el model.Element, c model.CodeContent
 	_, _ = io.WriteString(b, `</div>`)
 }
 
+//revive:disable-next-line:function-length,cognitive-complexity
 func renderTable(b io.Writer, d model.Deck, el model.Element, c model.TableContent) {
 	border := model.TableBorder{}
 	if c.Border != nil {
 		border = *c.Border
 	}
-	pad := c.CellPadding
-	if pad < 0 {
-		pad = 0
-	}
+	pad := max(c.CellPadding, 0)
 	_, _ = io.WriteString(b, `<div class="el el-table"`)
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` style="`)
@@ -1424,7 +1427,7 @@ func renderContainer(b io.Writer, d model.Deck, de decodedElement, c model.Conta
 	for _, child := range de.children {
 		renderElement(b, d, child)
 	}
-	io.WriteString(b, `</div>`)
+	_, _ = io.WriteString(b, `</div>`)
 }
 
 // renderChart emits a placeholder div carrying the chart's content JSON in a
@@ -1677,6 +1680,7 @@ func renderURL(b io.Writer, d model.Deck, el model.Element, c model.URLContent) 
 	_, _ = io.WriteString(b, `</a></div>`)
 }
 
+//revive:disable-next-line:function-length
 func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.TerminalContent) {
 	bg := orDef(c.Background, "#1e1e1e")
 	color := orDef(c.Color, "#f0f0f0")
@@ -1844,7 +1848,7 @@ func sliceLineWindow(buf []byte, start, count int) string {
 		return string(buf[i:])
 	}
 	j := i
-	for n := 0; n < count; n++ {
+	for range count {
 		nl := bytes.IndexByte(buf[j:], '\n')
 		if nl < 0 {
 			return string(buf[i:])
@@ -1865,12 +1869,12 @@ func sliceLineWindow(buf []byte, start, count int) string {
 // editor strips it on input and the renderer never emits it.
 func readDynamicAsset(deckRoot, file string) ([]byte, error) {
 	if deckRoot == "" {
-		return nil, fmt.Errorf("deck root not set")
+		return nil, errors.New("deck root not set")
 	}
 	rel := filepath.ToSlash(filepath.Clean(file))
 	if rel == "" || rel == "." || rel == ".." ||
 		strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
-		return nil, fmt.Errorf("invalid path")
+		return nil, errors.New("invalid path")
 	}
 	root, err := cachedAssetsRoot(deckRoot)
 	if err != nil {
@@ -1907,15 +1911,19 @@ var assetRoots sync.Map
 
 func cachedAssetsRoot(deckRoot string) (*os.Root, error) {
 	if r, ok := assetRoots.Load(deckRoot); ok {
-		return r.(*os.Root), nil
+		if root, isRoot := r.(*os.Root); isRoot {
+			return root, nil
+		}
 	}
 	r, err := os.OpenRoot(filepath.Join(deckRoot, "assets"))
 	if err != nil {
 		return nil, err
 	}
 	if prev, loaded := assetRoots.LoadOrStore(deckRoot, r); loaded {
-		_ = r.Close()
-		return prev.(*os.Root), nil
+		if root, isRoot := prev.(*os.Root); isRoot {
+			_ = r.Close()
+			return root, nil
+		}
 	}
 	return r, nil
 }

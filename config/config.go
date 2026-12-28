@@ -9,11 +9,8 @@ import (
 )
 
 type Config struct {
-	Addr    string
-	Port    int
-	Dir     string
-	Version bool
-	NoAdmin bool
+	Addr string
+	Dir  string
 
 	// Bwrap selects the terminal sandbox mode: "off" (default), "isolate"
 	// (every terminal command's external binaries run in a bubblewrap
@@ -45,8 +42,11 @@ type Config struct {
 	RhttpCert       string // path to client mTLS cert (PEM)
 	RhttpKey        string // path to client mTLS key  (PEM)
 	RhttpCA         string // path to CA bundle used to verify the proxy (PEM)
-	RhttpConns      int    // parallel connection slots; defaults to 1 when zero
-	RhttpMaxStreams int    // SETTINGS_MAX_CONCURRENT_STREAMS per tunnel; 0 uses rhttp's default (100)
+	Port            int
+	RhttpConns      int // parallel connection slots; defaults to 1 when zero
+	RhttpMaxStreams int // SETTINGS_MAX_CONCURRENT_STREAMS per tunnel; 0 uses rhttp's default (100)
+	Version         bool
+	NoAdmin         bool
 }
 
 func Get() Config {
@@ -108,7 +108,7 @@ func Get() Config {
 	flag.StringVar(&c.RhttpCA, "rhttp-ca", c.RhttpCA, "PEM CA bundle used to verify the reverse-http proxy (optional; empty = system root CAs)")
 	flag.IntVar(&c.RhttpConns, "rhttp-conns", c.RhttpConns, "number of parallel reverse-http connection slots")
 	flag.IntVar(&c.RhttpMaxStreams, "rhttp-max-streams", c.RhttpMaxStreams, "max concurrent streams per reverse-http tunnel (0 = library default, 100)")
-	flag.Parse()
+	flag.Parse() //revive:disable-line:deep-exit // Get is called once, first thing in run
 	return c
 }
 

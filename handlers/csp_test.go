@@ -12,7 +12,7 @@ import (
 // scripts, inline on*= handlers, and javascript: navigation).
 func TestCSPHasNoUnsafeInlineScripts(t *testing.T) {
 	scriptSrc := ""
-	for _, dir := range strings.Split(cspPolicy, ";") {
+	for dir := range strings.SplitSeq(cspPolicy, ";") {
 		if d := strings.TrimSpace(dir); strings.HasPrefix(d, "script-src ") {
 			scriptSrc = d
 		}

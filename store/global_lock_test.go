@@ -41,7 +41,7 @@ func TestRewriteAssetRefs_FullScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	const n = 10
-	for i := 0; i < n; i++ {
+	for i := range n {
 		id := fmt.Sprintf("01HBASIC%020d", i)
 		_, err := st.WriteSlide(model.Slide{
 			ID: id,
@@ -96,7 +96,7 @@ func TestRescaleCanvas_FullScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	const n = 5
-	for i := 0; i < n; i++ {
+	for i := range n {
 		id := fmt.Sprintf("01HRESC%020d", i)
 		_, err := st.WriteSlide(model.Slide{
 			ID: id,
@@ -151,7 +151,7 @@ func TestStructuralOpsExcludeEachOther(t *testing.T) {
 	}
 	// Seed enough slides so the ops are slow enough to overlap if unlocked.
 	const n = 50
-	for i := 0; i < n; i++ {
+	for i := range n {
 		id := fmt.Sprintf("01HEXCL%020d", i)
 		_, err := st.WriteSlide(model.Slide{
 			ID: id,
@@ -182,25 +182,22 @@ func TestStructuralOpsExcludeEachOther(t *testing.T) {
 	drop := func() { atomic.AddInt32(&inFlight, -1) }
 
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		bump()
 		defer drop()
 		_, err := st.RewriteAssetRefs("x.png", "y.png")
 		if err != nil {
 			t.Errorf("rewrite: %v", err)
 		}
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		bump()
 		defer drop()
 		_, err := st.RescaleCanvas(model.Canvas{Width: 3840, Height: 2160})
 		if err != nil {
 			t.Errorf("rescale: %v", err)
 		}
-	}()
+	})
 	wg.Wait()
 
 	// Probabilistic check; -race is the real proof of exclusion.
@@ -236,17 +233,14 @@ func TestStructuralOpBlocksSlideWriters(t *testing.T) {
 
 	// Concurrent writer creates new slides; either ordering is fine so long as no partial state results.
 	var wg sync.WaitGroup
-	wg.Add(2)
 	newID := "01HBLKNEW00000000000000001"
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_, err := st.RewriteAssetRefs("a.png", "b.png")
 		if err != nil {
 			t.Errorf("rewrite: %v", err)
 		}
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		_, err := st.WriteSlide(model.Slide{
 			ID: newID,
 			Elements: []model.Element{{
@@ -257,7 +251,7 @@ func TestStructuralOpBlocksSlideWriters(t *testing.T) {
 		if err != nil {
 			t.Errorf("write new: %v", err)
 		}
-	}()
+	})
 	wg.Wait()
 
 	// All seed slides existed at walk start, so all must be rewritten.

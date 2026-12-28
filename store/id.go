@@ -23,7 +23,7 @@ func padLeft(s string, n int, p byte) string {
 	}
 	out := make([]byte, n)
 	pad := n - len(s)
-	for i := 0; i < pad; i++ {
+	for i := range pad {
 		out[i] = p
 	}
 	copy(out[pad:], s)

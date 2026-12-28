@@ -94,15 +94,17 @@ func TestGanttViewportIndependent(t *testing.T) {
 		if _, err := b.cdp.call(ctx, sessionID, "Page.enable", nil); err != nil {
 			t.Fatalf("Page.enable: %v", err)
 		}
-		if _, err := b.cdp.call(ctx, sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
+		_, err = b.cdp.call(ctx, sessionID, "Emulation.setDeviceMetricsOverride", map[string]any{
 			"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("setDeviceMetricsOverride: %v", err)
 		}
 		// Editor boot in --no-admin mode blocks on an email prompt otherwise.
-		if _, err := b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+		_, err = b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 			"source": `try { localStorage.setItem('slides.email', 'verify@example.com'); } catch {}`,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("seed localStorage: %v", err)
 		}
 		if _, err := b.cdp.call(ctx, sessionID, "Page.navigate", map[string]any{"url": url}); err != nil {
@@ -186,10 +188,10 @@ func TestGanttViewportIndependent(t *testing.T) {
 	}
 
 	// 4. Print page (export input) must lay the gantt out the same way.
-	print := openAndProbe("print", base+"/print", 1920, 1080, ".page", nil)
-	t.Logf("print: %+v", print)
-	if print.ViewBox != small.ViewBox {
-		t.Errorf("print gantt viewBox %q differs from viewer %q", print.ViewBox, small.ViewBox)
+	printed := openAndProbe("print", base+"/print", 1920, 1080, ".page", nil)
+	t.Logf("print: %+v", printed)
+	if printed.ViewBox != small.ViewBox {
+		t.Errorf("print gantt viewBox %q differs from viewer %q", printed.ViewBox, small.ViewBox)
 	}
 
 	// 5. Editor canvas: select the slide via its rail thumb, then probe.

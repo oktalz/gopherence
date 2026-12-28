@@ -32,9 +32,9 @@ func wsDeps(t *testing.T, header string) (*deps, string) {
 	t.Cleanup(func() {
 		for _, ws := range d.workspaces {
 			if ws.assets != nil {
-				ws.assets.Close()
+				_ = ws.assets.Close()
 			}
-			os.RemoveAll(ws.dir)
+			_ = os.RemoveAll(ws.dir)
 		}
 	})
 	assets := d.st.AssetsRoot().Name()
@@ -224,7 +224,7 @@ func TestWorkspace_RebuiltWhenFolderVanishes(t *testing.T) {
 	d, _ := wsDeps(t, "")
 	wsRun(t, d, "tok", map[string]any{"command": "echo hi > code/made.txt"})
 	for _, ws := range d.workspaces {
-		os.RemoveAll(ws.dir)
+		_ = os.RemoveAll(ws.dir)
 	}
 	if out := wsRun(t, d, "tok", map[string]any{"command": "cat code/f.txt"}); !strings.Contains(out, "v1") {
 		t.Fatalf("workspace not rebuilt:\n%s", out)

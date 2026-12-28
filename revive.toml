@@ -2,17 +2,22 @@ enableAllRules = true
 
 [rule.line-length-limit]
   arguments = [200]
+  exclude = ["**/*_test.go"]
 
 [rule.import-alias-naming]
   arguments = ["^[a-z][a-z0-9_]*(V[0-9]+)?$"]
 
 [rule.cyclomatic]
   arguments = [42]
+  exclude = ["**/*_test.go"]
 [rule.cognitive-complexity]
   arguments = [60]
+  exclude = ["**/*_test.go"]
 
 [rule.unhandled-error]
-  arguments = ["fmt.Print", "fmt.Printf", "fmt.Fprintf", "fmt.Println", "fmt.Fprint", "fmt.Fprintln", "strings.Builder.WriteString", "bytes.Buffer.WriteString"]
+  arguments = ["fmt.Print", "fmt.Printf", "fmt.Fprintf", "fmt.Println", "fmt.Fprint", "fmt.Fprintln", "strings.Builder.WriteString", "bytes.Buffer.WriteString",
+    # these never return an error
+    "strings.Builder.Write", "strings.Builder.WriteByte", "strings.Builder.WriteRune", "bytes.Buffer.Write", "bytes.Buffer.WriteByte"]
 
 [rule.unexported-return]
   Disabled = true
@@ -46,6 +51,15 @@ enableAllRules = true
 
 [rule.function-length]
   arguments = [55, 100]
+  exclude = ["**/*_test.go"]
+
+[rule.function-result-limit]
+  arguments = [4]
+
+[rule.nested-structs]
+  exclude = ["**/*_test.go"]
+
+[rule.unchecked-type-assertion] # a panic is a fine way for a test to fail
   exclude = ["**/*_test.go"]
 
 [rule.argument-limit]

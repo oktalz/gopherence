@@ -14,7 +14,7 @@ func newTestRL() *rateLimiter {
 func TestRateLimiterBucketBlocksAfterCapacity(t *testing.T) {
 	rl := newTestRL()
 	now := time.Unix(1_000_000, 0)
-	for i := 0; i < int(rlCapacity); i++ {
+	for i := range int(rlCapacity) {
 		ok, _ := rl.allow("1.2.3.4", now)
 		if !ok {
 			t.Fatalf("attempt %d unexpectedly blocked", i+1)
@@ -33,7 +33,7 @@ func TestRateLimiterBucketRefills(t *testing.T) {
 	rl := newTestRL()
 	ip := "1.2.3.4"
 	t0 := time.Unix(1_000_000, 0)
-	for i := 0; i < int(rlCapacity); i++ {
+	for range int(rlCapacity) {
 		rl.allow(ip, t0)
 	}
 	if ok, _ := rl.allow(ip, t0); ok {
@@ -48,7 +48,7 @@ func TestRateLimiterBucketRefills(t *testing.T) {
 func TestRateLimiterPerIP(t *testing.T) {
 	rl := newTestRL()
 	now := time.Unix(1_000_000, 0)
-	for i := 0; i < int(rlCapacity); i++ {
+	for range int(rlCapacity) {
 		rl.allow("1.1.1.1", now)
 	}
 	if ok, _ := rl.allow("1.1.1.1", now); ok {
@@ -63,7 +63,7 @@ func TestRateLimiterBackoffAfterStreak(t *testing.T) {
 	rl := newTestRL()
 	ip := "9.9.9.9"
 	now := time.Unix(2_000_000, 0)
-	for i := 0; i < rlBackoffStart; i++ {
+	for range rlBackoffStart {
 		rl.recordFailure(ip, now)
 	}
 	// Probe inside the backoff window; bucket alone would allow the call.
@@ -85,7 +85,7 @@ func TestRateLimiterBackoffGrowsAndCaps(t *testing.T) {
 	ip := "9.9.9.9"
 	now := time.Unix(2_000_000, 0)
 	// Saturate past the doubling cap so we end at rlBackoffMax.
-	for i := 0; i < rlBackoffStart+50; i++ {
+	for range rlBackoffStart + 50 {
 		rl.recordFailure(ip, now)
 	}
 	rl.mu.Lock()
@@ -100,7 +100,7 @@ func TestRateLimiterSuccessResets(t *testing.T) {
 	rl := newTestRL()
 	ip := "9.9.9.9"
 	now := time.Unix(2_000_000, 0)
-	for i := 0; i < rlBackoffStart; i++ {
+	for range rlBackoffStart {
 		rl.recordFailure(ip, now)
 	}
 	rl.recordSuccess(ip, now)

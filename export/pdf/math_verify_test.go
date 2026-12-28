@@ -62,7 +62,7 @@ func TestMathVerify(t *testing.T) {
 	}
 	var slides []struct{ ID string }
 	err = json.NewDecoder(resp.Body).Decode(&slides)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,11 +81,12 @@ func TestMathVerify(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newPage: %v", err)
 		}
-		if _, err := b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+		_, err = b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 			"source": `window.__errs = [];
 				document.addEventListener('securitypolicyviolation', e => __errs.push('csp: ' + e.violatedDirective + ' ' + e.blockedURI));
 				window.addEventListener('error', e => __errs.push('error: ' + e.message));`,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 		if err := b.navigateAndWait(ctx, sessionID, fmt.Sprintf("%s/print?for=png&range=%d", base, i), 1920, 1080); err != nil {

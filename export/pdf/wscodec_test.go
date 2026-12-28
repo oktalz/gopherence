@@ -19,10 +19,7 @@ func (c *chunkReader) Read(p []byte) (int, error) {
 	if c.pos >= len(c.data) {
 		return 0, io.EOF
 	}
-	n := c.size
-	if n > len(p) {
-		n = len(p)
-	}
+	n := min(c.size, len(p))
 	if c.pos+n > len(c.data) {
 		n = len(c.data) - c.pos
 	}

@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -24,14 +25,14 @@ import (
 const wsMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 type wsConn struct {
-	conn net.Conn
-	br   *bufio.Reader
-	bw   *bufio.Writer
-	wmu  sync.Mutex // serializes all frame writes (data + control)
+	conn    net.Conn
+	br      *bufio.Reader
+	bw      *bufio.Writer
+	fragBuf []byte
+	wmu     sync.Mutex // serializes all frame writes (data + control)
 
 	// in-progress reassembly state for readMessage (single-reader, no lock).
 	fragOpcode byte
-	fragBuf    []byte
 }
 
 // dialWS connects to a ws:// URL and performs the client handshake. ctx bounds
@@ -62,7 +63,7 @@ func dialWS(ctx context.Context, wsURL string) (*wsConn, error) {
 
 	c := &wsConn{conn: conn, br: bufio.NewReader(conn), bw: bufio.NewWriter(conn)}
 	if err := c.handshake(u); err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, err
 	}
 	// Clear the handshake deadline; per-call timeouts are handled at the CDP
@@ -180,7 +181,7 @@ func (c *wsConn) readMessage() ([]byte, error) {
 					echo = echo[:2]
 				}
 				_ = c.writeControl(opClose, echo)
-				return nil, fmt.Errorf("ws: connection closed by peer")
+				return nil, errors.New("ws: connection closed by peer")
 			}
 			// Control frames never disturb an in-progress data reassembly.
 			continue
@@ -190,7 +191,7 @@ func (c *wsConn) readMessage() ([]byte, error) {
 		switch h.opcode {
 		case opText, opBinary:
 			if c.fragBuf != nil {
-				return nil, fmt.Errorf("ws: new data frame while a fragment is open")
+				return nil, errors.New("ws: new data frame while a fragment is open")
 			}
 			if h.fin {
 				return payload, nil // common case: single-frame message
@@ -199,7 +200,7 @@ func (c *wsConn) readMessage() ([]byte, error) {
 			c.fragBuf = payload
 		case opContinuation:
 			if c.fragBuf == nil {
-				return nil, fmt.Errorf("ws: continuation frame with no open message")
+				return nil, errors.New("ws: continuation frame with no open message")
 			}
 			c.fragBuf = append(c.fragBuf, payload...)
 			if h.fin {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -76,7 +77,7 @@ func TestSandboxNoControllingTTY(t *testing.T) {
 	if err != nil {
 		t.Skip("test process has no controlling terminal")
 	}
-	tty.Close()
+	_ = tty.Close()
 	var stdout, stderr bytes.Buffer
 	r := newSandboxTestRunner(t, t.TempDir(), &stdout, &stderr, false)
 	_ = runSandboxScript(t, r, `sh -c 'exec 3>/dev/tty && echo opened'`)
@@ -154,11 +155,8 @@ func sandboxSleepProcs(arg string) []string {
 		if len(parts) < 2 || filepath.Base(parts[0]) != "sleep" {
 			continue
 		}
-		for _, a := range parts[1:] {
-			if a == arg {
-				out = append(out, filepath.Base(filepath.Dir(f)))
-				break
-			}
+		if slices.Contains(parts[1:], arg) {
+			out = append(out, filepath.Base(filepath.Dir(f)))
 		}
 	}
 	return out
@@ -174,7 +172,7 @@ func TestSandboxScriptEnvNotAppliedToBwrap(t *testing.T) {
 	if err := runSandboxScript(t, r, "export LD_DEBUG=libs; cat /dev/null"); err != nil {
 		t.Fatalf("run: %v (stderr: %s)", err, stderr.String())
 	}
-	for _, line := range strings.Split(stderr.String(), "\n") {
+	for line := range strings.SplitSeq(stderr.String(), "\n") {
 		if strings.Contains(line, "initialize program:") && strings.Contains(line, "bwrap") {
 			t.Fatalf("script-exported loader variable applied to bwrap on the host: %s", line)
 		}

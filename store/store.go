@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -132,8 +131,6 @@ func decodeVersionFromObject(r io.Reader) int64 {
 }
 
 type Store struct {
-	root string
-
 	// assetsRoot confines all asset-directory operations (read, write, list,
 	// rename, delete, upload, terminal-shell working dir) to <root>/assets.
 	// Any user-controlled path that ends up at a Root method is rejected by
@@ -149,8 +146,19 @@ type Store struct {
 	// slides directory.
 	slidesRoot *os.Root
 
-	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+
+	// slideCache memoizes ReadSlide results so /print and the slide-list
+	// summary endpoint don't re-read every slide from disk on every
+	// request. See slide_cache.go for the coherence contract.
+	slideCache *slideCache
+
+	deckCache *deckCacheEntry
+
+	adminCache *adminCacheEntry
+
+	gitignoreOK map[string]fileStamp
+	root        string
 
 	// globalMu serializes structural operations (RewriteAssetRefs,
 	// RescaleCanvas) against every other writer. Single-entity writers
@@ -164,23 +172,18 @@ type Store struct {
 	// miss so they can't publish a value that races with an invalidate.
 	globalMu sync.RWMutex
 
-	// slideCache memoizes ReadSlide results so /print and the slide-list
-	// summary endpoint don't re-read every slide from disk on every
-	// request. See slide_cache.go for the coherence contract.
-	slideCache *slideCache
-
 	// deckCache memoizes the parsed deck.json keyed on the file's
 	// mtime+size, so hot read paths (render, slide list, viewer-auth gate)
 	// pay an os.Stat instead of a full read+parse. Stamp-keying makes the
 	// cache self-healing: any rewrite (always an atomic rename here)
 	// changes the stamp, and a stale populate loses on the next stat.
 	deckCacheMu sync.RWMutex
-	deckCache   *deckCacheEntry
 
 	// adminCache does the same for .admin-users.json, which is consulted
 	// on every presence heartbeat (adminIdentity lookup).
 	adminCacheMu sync.RWMutex
-	adminCache   *adminCacheEntry
+
+	mu sync.Mutex
 
 	// gitignoreOK remembers, per pattern, the .gitignore stamp at which the
 	// pattern was last confirmed present. ensureGitignore runs on every
@@ -189,7 +192,6 @@ type Store struct {
 	// serializes the read-modify-write so concurrent callers can't append
 	// the same pattern twice.
 	gitignoreMu sync.Mutex
-	gitignoreOK map[string]fileStamp
 }
 
 // fileStamp identifies one on-disk version of a JSON sidecar: every rewrite
@@ -202,8 +204,8 @@ type fileStamp struct {
 }
 
 type deckCacheEntry struct {
-	stamp fileStamp
 	deck  model.Deck // canonical parsed copy; Clone()d on every read
+	stamp fileStamp
 }
 
 type adminCacheEntry struct {
@@ -236,11 +238,12 @@ func Open(root string) (*Store, error) {
 		slideCache: newSlideCache(slideCacheCapacity),
 	}
 	if _, err := os.Stat(filepath.Join(root, deckFile)); errors.Is(err, os.ErrNotExist) {
-		if _, err := s.WriteDeck(model.Deck{
+		_, err := s.WriteDeck(model.Deck{
 			Title:  filepath.Base(root),
 			Canvas: model.DefaultCanvas(),
 			Slides: []string{},
-		}); err != nil {
+		})
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -537,12 +540,12 @@ func (s *Store) WriteViewerUsers(u ViewerUsers) error {
 // of logging every connected user out — the file is gitignored because the
 // tokens are live credentials.
 type AuthToken struct {
+	Expires  time.Time         `json:"expires"`
+	Fields   map[string]string `json:"fields,omitempty"`
 	Token    string            `json:"token"`
 	Username string            `json:"username"`
-	Expires  time.Time         `json:"expires"`
 	CSRF     string            `json:"csrf"`
 	Role     string            `json:"role,omitempty"`
-	Fields   map[string]string `json:"fields,omitempty"`
 }
 
 // ReadAuthTokens returns the persisted session tokens. A missing file is not an
@@ -610,7 +613,7 @@ func (s *Store) ensureGitignore(pattern string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	for _, line := range strings.Split(string(existing), "\n") {
+	for line := range strings.SplitSeq(string(existing), "\n") {
 		t := strings.TrimSpace(line)
 		if t == pattern || t == "/"+pattern {
 			remember()
@@ -767,7 +770,7 @@ func (s *Store) writeDeckLocked(d model.Deck) (model.Deck, error) {
 
 func (s *Store) ReadSlide(id string) (model.Slide, error) {
 	if !validID(id) {
-		return model.Slide{}, fmt.Errorf("invalid id")
+		return model.Slide{}, errors.New("invalid id")
 	}
 	if sl, ok := s.slideCache.get(id); ok {
 		return sl, nil
@@ -815,7 +818,7 @@ func (s *Store) readSlideFromDisk(id string) (model.Slide, error) {
 
 func (s *Store) WriteSlide(sl model.Slide) (model.Slide, error) {
 	if !validID(sl.ID) {
-		return sl, fmt.Errorf("invalid id")
+		return sl, errors.New("invalid id")
 	}
 	if err := model.ValidateSlide(sl); err != nil {
 		return sl, fmt.Errorf("invalid slide: %w", err)
@@ -833,7 +836,7 @@ func (s *Store) WriteSlide(sl model.Slide) (model.Slide, error) {
 // version check" (legacy clients or first-time writes).
 func (s *Store) WriteSlideIfMatch(sl model.Slide, expected int64) (model.Slide, error) {
 	if !validID(sl.ID) {
-		return sl, fmt.Errorf("invalid id")
+		return sl, errors.New("invalid id")
 	}
 	if err := model.ValidateSlide(sl); err != nil {
 		return sl, fmt.Errorf("invalid slide: %w", err)
@@ -933,7 +936,7 @@ func pruneHistory(dir string, keep int) error {
 	if len(names) <= keep {
 		return nil
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, n := range names[:len(names)-keep] {
 		if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -992,7 +995,7 @@ func (s *Store) ReadDeckAtVersion(v int64) (model.Deck, bool, error) {
 
 func (s *Store) DeleteSlide(id string) error {
 	if !validID(id) {
-		return fmt.Errorf("invalid id")
+		return errors.New("invalid id")
 	}
 	s.globalMu.RLock()
 	defer s.globalMu.RUnlock()
@@ -1160,7 +1163,7 @@ func (s *Store) ListSlideFiles() ([]string, error) {
 		}
 		ids = append(ids, name[:len(name)-len(".json")])
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids, nil
 }
 
@@ -1186,20 +1189,20 @@ func writeJSONAtomicPerm(path string, v any, perm os.FileMode) error {
 	enc := json.NewEncoder(tmp)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
-		tmp.Close()
-		os.Remove(tmpPath)
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpPath)
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := os.Chmod(tmpPath, perm); err != nil {
-		os.Remove(tmpPath)
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		os.Remove(tmpPath)
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	return nil
@@ -1227,7 +1230,7 @@ func writeJSONAtomicInRoot(root *os.Root, name string, v any) error {
 	enc := json.NewEncoder(tmp)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		_ = root.Remove(tmpName)
 		return err
 	}

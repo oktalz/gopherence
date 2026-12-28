@@ -13,7 +13,7 @@ func benchSlideForActions() Slide {
 	raw, _ := json.Marshal(TextContent{Markdown: "hello"})
 	els := make([]Element, 0, 20)
 	one := 1.0
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		v := one
 		els = append(els, Element{
 			ID: fmt.Sprintf("e%d", i), Type: "text",

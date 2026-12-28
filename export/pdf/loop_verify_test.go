@@ -115,7 +115,7 @@ func TestLoopVerify(t *testing.T) {
 	// Back once: still stopped, star restored, ball at end.
 	eval(`go(-1), 'ok'`)
 	if op := eval(`activeScaler.querySelector('[data-el-id="e-star"]').style.opacity`); op == "0.3" {
-		t.Fatalf("star not restored on back")
+		t.Fatal("star not restored on back")
 	}
 	if v := x(); v < 1500 {
 		t.Fatalf("ball not at end at step 1: x = %d", v)
@@ -139,7 +139,7 @@ func TestLoopVerify(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	if restarts < 1 {
-		t.Fatalf("loop did not restart after stepping back to 0")
+		t.Fatal("loop did not restart after stepping back to 0")
 	}
 
 	// Leaving the slide stops it: go back to slide 2 and confirm no runtime loop

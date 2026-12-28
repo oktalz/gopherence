@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"mime"
@@ -49,10 +50,10 @@ func StaticFS() (fs.FS, error) {
 // process, so the bytes, the gzip rendition (best ratio), the content type
 // and the ETag never change. Bounded by the number of distinct static files.
 type staticEntry struct {
-	data  []byte
-	gz    []byte // nil when not compressible or compression doesn't pay
 	ctype string
 	etag  string // strong validator over the raw bytes
+	data  []byte
+	gz    []byte // nil when not compressible or compression doesn't pay
 }
 
 var (
@@ -105,7 +106,7 @@ func staticEntryFor(name string) (*staticEntry, error) {
 // Weak comparison, as RFC 9110 requires for If-None-Match: a W/ prefix that a
 // proxy or the gzip layer may add still matches.
 func etagMatches(header, etag string) bool {
-	for _, t := range strings.Split(header, ",") {
+	for t := range strings.SplitSeq(header, ",") {
 		t = strings.TrimSpace(t)
 		if t == "*" || strings.TrimPrefix(t, "W/") == etag {
 			return true
@@ -160,7 +161,7 @@ func gzipCompress(data []byte) []byte {
 }
 
 func acceptsGzip(r *http.Request) bool {
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+	for part := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
 		if strings.EqualFold(strings.TrimSpace(strings.SplitN(part, ";", 2)[0]), "gzip") {
 			return true
 		}
@@ -207,10 +208,10 @@ func compressibleType(ct string) bool {
 // comments and copies each file individually) is unaffected.
 
 type assetBundle struct {
-	body    []byte
-	gz      []byte // precomputed gzip of body (built once at startup)
 	version string // first 12 hex chars of the content's SHA-256
 	ctype   string
+	body    []byte
+	gz      []byte // precomputed gzip of body (built once at startup)
 }
 
 var (
@@ -235,7 +236,7 @@ func buildBundles() {
 	cssBlock := cssBlockRe.FindSubmatch(Viewer)
 	jsBlock := jsBlockRe.FindSubmatch(Viewer)
 	if cssBlock == nil || jsBlock == nil {
-		bundleErr = fmt.Errorf("ui: viewer BUNDLE markers not found")
+		bundleErr = errors.New("ui: viewer BUNDLE markers not found")
 		return
 	}
 	if appCSS, err = concatAssets(sub, hrefRe.FindAllSubmatch(cssBlock[1], -1), "text/css; charset=utf-8"); err != nil {

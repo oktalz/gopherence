@@ -17,9 +17,9 @@ func TestPrepareElement_TopLevelTypes(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		element   model.Element
-		wantType  string // expected concrete type name of de.content, "" means nil
+		name     string
+		element  model.Element
+		wantType string // expected concrete type name of de.content, "" means nil
 	}{
 		{"text", mkEl("t", "text", raw(model.TextContent{Markdown: "hi"})), "model.TextContent"},
 		{"image", mkEl("i", "image", raw(model.ImageContent{Src: "x.png"})), "model.ImageContent"},

@@ -3,7 +3,7 @@ package ui
 import (
 	"io/fs"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -69,7 +69,7 @@ func DeckGrammars(assets fs.FS) map[string]string {
 	for l := range langs {
 		names = append(names, l)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, l := range names {
 		if p, ok := DeckGrammar(assets, l); ok {
 			out[l] = p

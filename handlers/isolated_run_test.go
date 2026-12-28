@@ -70,8 +70,7 @@ func TestRunTerminal_IsolatedSpliceConcurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	outs := make([]string, 2)
 	for i, tok := range []string{"tok", "tok2"} {
-		wg.Add(1)
-		go func() { defer wg.Done(); outs[i] = run(tok) }()
+		wg.Go(func() { ; outs[i] = run(tok) })
 	}
 	wg.Wait()
 

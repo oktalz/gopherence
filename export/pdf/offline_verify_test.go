@@ -82,9 +82,10 @@ func TestOfflineModeVerify(t *testing.T) {
 		}
 	}
 	setOffline := func(sid string, off bool) {
-		if _, err := b.cdp.call(ctx, sid, "Network.emulateNetworkConditions", map[string]any{
+		_, err := b.cdp.call(ctx, sid, "Network.emulateNetworkConditions", map[string]any{
 			"offline": off, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -306,7 +307,7 @@ func TestOfflineTerminalVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("terminal run: HTTP %d", resp.StatusCode)
 	}
@@ -315,9 +316,10 @@ func TestOfflineTerminalVerify(t *testing.T) {
 	waitFor("cached slide HTML refreshed", `SlidesOffline.getSlide('terminal-code').then(b => b.html.includes('`+marker+`'))`)
 	eval(`localStorage.removeItem('terminal:terminal-code:e-run')`)
 
-	if _, err := b.cdp.call(ctx, sid, "Network.emulateNetworkConditions", map[string]any{
+	_, err = b.cdp.call(ctx, sid, "Network.emulateNetworkConditions", map[string]any{
 		"offline": true, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	eval(`(() => { cur = ` + idx + `; return showCurrent({ instant: true }); })()`)

@@ -11,15 +11,15 @@ import (
 // The trigger of each action determines when it starts:
 //
 //   - "init":           applied instantly to the target's base state before
-//                       the playable timeline runs. Never enters the click-step
-//                       queue. To must be set; canned-type entries are ignored.
+//     the playable timeline runs. Never enters the click-step
+//     queue. To must be set; canned-type entries are ignored.
 //   - "auto":           on slide load (chained with the previous auto action
-//                       on the same target).
+//     on the same target).
 //   - "click":          on the next presenter advance (adds to the step queue).
 //   - "after-previous": immediately after the previous action on this target
-//                       finishes; lets a single click run a cluster of actions.
+//     finishes; lets a single click run a cluster of actions.
 //   - "with-previous":  starts at the same time as the previous action on this
-//                       target (runs in parallel with it).
+//     target (runs in parallel with it).
 //
 // The element's existing Position/Size/Transform/Opacity fields are the
 // *base* state at slide start. Init actions are applied first, then the
@@ -128,8 +128,7 @@ func applyTo(out *Element, to ActionTo) {
 		}
 	}
 	if to.Opacity != nil {
-		v := *to.Opacity
-		out.Opacity = &v
+		out.Opacity = new(*to.Opacity)
 	}
 	if to.Color != "" {
 		out.Content = setContentString(out.Content, "color", to.Color)
@@ -149,8 +148,7 @@ func applyTo(out *Element, to ActionTo) {
 func cloneMutable(el Element) Element {
 	out := el
 	if el.Opacity != nil {
-		v := *el.Opacity
-		out.Opacity = &v
+		out.Opacity = new(*el.Opacity)
 	}
 	if len(el.Content) > 0 {
 		c := make([]byte, len(el.Content))
@@ -326,11 +324,9 @@ func CollapseSlideForPrint(sl Slide) Slide {
 		// Canned end states: entrances → visible, fade-out → invisible.
 		switch a.Type {
 		case "fade-in", "fly-in", "zoom-in", "wipe":
-			one := 1.0
-			el.Opacity = &one
+			el.Opacity = new(1.0)
 		case "fade-out":
-			zero := 0.0
-			el.Opacity = &zero
+			el.Opacity = new(0.0)
 		}
 	}
 	out.Actions = nil

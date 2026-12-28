@@ -16,7 +16,8 @@ import (
 	"github.com/oktalz/gopherence/version"
 )
 
-func run() {
+// run starts the server and returns the process exit code.
+func run() int {
 	environment.Load()
 	cfg := config.Get()
 	if cfg.Version {
@@ -24,7 +25,7 @@ func run() {
 		if version.CommitDate != "" {
 			fmt.Println("commit-date", version.CommitDate)
 		}
-		return
+		return 0
 	}
 
 	cleanup := func() {}
@@ -32,19 +33,20 @@ func run() {
 		src, err := fetchSource(cfg)
 		if err != nil {
 			log.Println(err)
-			os.Exit(1)
+			return 1
 		}
 		cfg.Dir = src.Dir
 		cleanup = src.Cleanup
-		log.Printf("gopherence: serving a temporary copy — edits are NOT saved back to the source and are deleted on exit (export a raw .tar.gz to keep them)")
+		log.Print("gopherence: serving a temporary copy — edits are NOT saved back to the source and are deleted on exit (export a raw .tar.gz to keep them)")
 	}
 
 	err := server.Start(cfg)
 	cleanup()
 	if err != nil {
 		log.Println(err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 // fetchSource clones the configured repository or unpacks the archive into

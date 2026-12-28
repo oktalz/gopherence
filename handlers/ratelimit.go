@@ -30,17 +30,17 @@ const (
 )
 
 type rlEntry struct {
-	tokens       float64   // current bucket level
 	lastRefill   time.Time // last time the bucket was refilled
-	failStreak   int       // consecutive failures from this IP
 	blockedUntil time.Time // backoff window — bucket is irrelevant while in effect
 	lastSeen     time.Time // for GC
+	tokens       float64   // current bucket level
+	failStreak   int       // consecutive failures from this IP
 }
 
 type rateLimiter struct {
-	mu   sync.Mutex
 	ips  map[string]*rlEntry
 	stop chan struct{}
+	mu   sync.Mutex
 }
 
 func newRateLimiter() *rateLimiter {
@@ -211,7 +211,7 @@ func parseForwardedFor(h string) string {
 	if i := strings.IndexByte(h, ','); i >= 0 {
 		h = h[:i]
 	}
-	for _, part := range strings.Split(h, ";") {
+	for part := range strings.SplitSeq(h, ";") {
 		part = strings.TrimSpace(part)
 		eq := strings.IndexByte(part, '=')
 		if eq < 0 {

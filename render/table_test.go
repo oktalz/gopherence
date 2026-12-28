@@ -77,7 +77,6 @@ func TestRenderContainerCell(t *testing.T) {
 		return b
 	}
 	deck := model.Deck{Canvas: model.DefaultCanvas()}
-	clip := false
 	sl := model.Slide{
 		ID: "s1",
 		Elements: []model.Element{{
@@ -89,7 +88,7 @@ func TestRenderContainerCell(t *testing.T) {
 					Cells: []model.TableCell{{
 						Mode:         "container",
 						Background:   "#eee",
-						ClipOverflow: &clip, // overflow:visible
+						ClipOverflow: new(false), // overflow:visible
 						Elements: []model.Element{{
 							ID: "txt1", Type: "text",
 							Position:  model.Position{X: 10, Y: 5},

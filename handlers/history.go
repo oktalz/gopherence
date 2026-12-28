@@ -1,9 +1,10 @@
 package handlers
 
 import (
+	"cmp"
 	"encoding/json"
 	"net/http"
-	"sort"
+	"slices"
 
 	"github.com/oktalz/gopherence/model"
 )
@@ -19,12 +20,12 @@ type elemRef struct {
 // historyEntry is one saved version: who/when, plus which elements were added,
 // removed, or modified relative to the previous retained snapshot.
 type historyEntry struct {
-	Version  int64     `json:"version"`
 	Author   string    `json:"author,omitempty"`
-	TS       int64     `json:"ts"`
 	Added    []elemRef `json:"added,omitempty"`
 	Removed  []elemRef `json:"removed,omitempty"`
 	Modified []elemRef `json:"modified,omitempty"`
+	Version  int64     `json:"version"`
+	TS       int64     `json:"ts"`
 	Baseline bool      `json:"baseline,omitempty"` // oldest retained snapshot — no prior to diff against
 }
 
@@ -76,7 +77,7 @@ func (d *deps) slideHistory(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, e)
 	}
 	// Newest first for display.
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Version > entries[j].Version })
+	slices.SortFunc(entries, func(a, b historyEntry) int { return cmp.Compare(b.Version, a.Version) })
 	writeJSON(w, entries)
 }
 
@@ -131,5 +132,5 @@ func refOf(e model.Element) elemRef {
 }
 
 func sortRefs(refs []elemRef) {
-	sort.Slice(refs, func(i, j int) bool { return refs[i].ID < refs[j].ID })
+	slices.SortFunc(refs, func(a, b elemRef) int { return cmp.Compare(a.ID, b.ID) })
 }

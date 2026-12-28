@@ -15,6 +15,7 @@ package pdf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -38,15 +39,15 @@ const defaultBatchConcurrency = 4
 
 // Options configures a Generate (PDF) call.
 type Options struct {
-	// URL is the page to render. Required.
-	URL string
-	// ChromePath overrides binary discovery. Empty → Find().
-	ChromePath string
 	// ExtraHeaders is attached to every request the page makes (navigation and
 	// all subresources) via Network.setExtraHTTPHeaders. The slim export uses
 	// this to tell the server's own /assets handler to serve recompressed
 	// images without touching any asset URL in the rendered HTML.
 	ExtraHeaders map[string]string
+	// URL is the page to render. Required.
+	URL string
+	// ChromePath overrides binary discovery. Empty → Find().
+	ChromePath string
 	// DisableTaggedPDF turns off Chrome's tagged (accessible) PDF output —
 	// headless emits the accessibility structure tree by default, which is
 	// pure size overhead when a small file is the goal. Leave false to keep
@@ -57,16 +58,16 @@ type Options struct {
 // ScreenshotOptions / ScreenshotJob configure PNG capture.
 type ScreenshotOptions struct {
 	URL           string
-	Width, Height int
 	ChromePath    string
+	Width, Height int
 }
 
 // ScreenshotJob is one slide to capture in a batch.
 type ScreenshotJob struct {
-	URL           string
-	Width, Height int
+	URL string
 	// Format selects the capture encoding: "png" (default) or "jpeg".
-	Format string
+	Format        string
+	Width, Height int
 	// Quality is the JPEG quality 1–100 (ignored for PNG; 0 → Chrome default).
 	Quality int
 }
@@ -76,7 +77,7 @@ type ScreenshotJob struct {
 // returned. Returns ErrChromeNotFound (wrapped) when no browser is available.
 func Generate(ctx context.Context, opts Options) ([]byte, error) {
 	if opts.URL == "" {
-		return nil, fmt.Errorf("pdf: empty URL")
+		return nil, errors.New("pdf: empty URL")
 	}
 	b, err := launchBrowser(ctx, opts.ChromePath)
 	if err != nil {
@@ -122,10 +123,10 @@ func CaptureBatch(ctx context.Context, chromePath string, jobs []ScreenshotJob, 
 	}
 	for _, j := range jobs {
 		if j.URL == "" {
-			return nil, fmt.Errorf("pdf: empty URL in batch")
+			return nil, errors.New("pdf: empty URL in batch")
 		}
 		if j.Width <= 0 || j.Height <= 0 {
-			return nil, fmt.Errorf("pdf: screenshot needs a positive window size")
+			return nil, errors.New("pdf: screenshot needs a positive window size")
 		}
 	}
 	if maxConcurrent <= 0 {
@@ -169,9 +170,7 @@ func CaptureBatch(ctx context.Context, chromePath string, jobs []ScreenshotJob, 
 			break
 		}
 
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() { <-sem }()
 			data, err := b.capturePNG(runCtx, jobs[i])
 			if err != nil {
@@ -179,7 +178,7 @@ func CaptureBatch(ctx context.Context, chromePath string, jobs []ScreenshotJob, 
 				return
 			}
 			out[i] = data
-		}(i)
+		})
 	}
 	wg.Wait()
 

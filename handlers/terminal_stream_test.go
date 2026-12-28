@@ -42,9 +42,9 @@ func TestRunTerminal_BatchesBursts(t *testing.T) {
 
 	// Runner stream: every line as its own stdout event, in order, then done.
 	var got []string
-	for _, frame := range strings.Split(rec.Body.String(), "\n\n") {
+	for frame := range strings.SplitSeq(rec.Body.String(), "\n\n") {
 		var ev, data string
-		for _, l := range strings.Split(frame, "\n") {
+		for l := range strings.SplitSeq(frame, "\n") {
 			if v, ok := strings.CutPrefix(l, "event: "); ok {
 				ev = v
 			} else if v, ok := strings.CutPrefix(l, "data: "); ok {

@@ -106,7 +106,7 @@ func TestServePrint_RangeAndHidden(t *testing.T) {
 	}
 	body := rec.Body.String()
 	if !strings.Contains(body, "MARKER_C") {
-		t.Errorf("range=2 should render visible slide C; body had none of it")
+		t.Error("range=2 should render visible slide C; body had none of it")
 	}
 	for _, m := range []string{"MARKER_A", "MARKER_B", "MARKER_D"} {
 		if strings.Contains(body, m) {
@@ -114,7 +114,7 @@ func TestServePrint_RangeAndHidden(t *testing.T) {
 		}
 	}
 	if !strings.Contains(body, "2 / 3") {
-		t.Errorf("range=2 page number should read \"2 / 3\" (anchored to the visible deck of 3)")
+		t.Error("range=2 page number should read \"2 / 3\" (anchored to the visible deck of 3)")
 	}
 
 	// No range → all visible slides, hidden one excluded, total of 3.
@@ -131,7 +131,7 @@ func TestServePrint_RangeAndHidden(t *testing.T) {
 		}
 	}
 	if !strings.Contains(body2, "3 / 3") {
-		t.Errorf("last visible slide should be numbered \"3 / 3\"")
+		t.Error("last visible slide should be numbered \"3 / 3\"")
 	}
 }
 

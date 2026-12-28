@@ -129,7 +129,7 @@ func TestSandboxExecNoNetwork(t *testing.T) {
 		t.Skip("no /proc/net/dev")
 	}
 	var hostIfaces []string
-	for _, line := range strings.Split(string(hostDevs), "\n") {
+	for line := range strings.SplitSeq(string(hostDevs), "\n") {
 		if i := strings.Index(line, ":"); i > 0 {
 			if name := strings.TrimSpace(line[:i]); name != "" && name != "lo" {
 				hostIfaces = append(hostIfaces, name)
@@ -161,7 +161,7 @@ func TestSandboxExecAllowNetwork(t *testing.T) {
 		t.Skip("no /proc/net/dev")
 	}
 	var hostIface string
-	for _, line := range strings.Split(string(hostDevs), "\n") {
+	for line := range strings.SplitSeq(string(hostDevs), "\n") {
 		if i := strings.Index(line, ":"); i > 0 {
 			if name := strings.TrimSpace(line[:i]); name != "" && name != "lo" {
 				hostIface = name

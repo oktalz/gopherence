@@ -1,8 +1,9 @@
 package handlers
 
 import (
+	"cmp"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 
 // serveAdmin renders the /admin page. Gated by pageGate, so it requires an
 // editor session — viewers and unauthenticated callers never see it.
-func (d *deps) serveAdmin(w http.ResponseWriter, _ *http.Request) {
+func (*deps) serveAdmin(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(adminHTML)
@@ -33,9 +34,7 @@ func (d *deps) adminConnections(w http.ResponseWriter, _ *http.Request) {
 	}
 	d.presMu.Unlock()
 	// Newest activity first — matches the operator's mental model.
-	sort.Slice(snapshot, func(i, j int) bool {
-		return snapshot[i].LastSeen > snapshot[j].LastSeen
-	})
+	slices.SortFunc(snapshot, func(a, b PresenceState) int { return cmp.Compare(b.LastSeen, a.LastSeen) })
 	writeJSON(w, map[string]any{
 		"connections": snapshot,
 		"now":         time.Now().UnixMilli(),
@@ -504,7 +503,8 @@ var adminHTML = []byte(`<!doctype html>
   .muted { color:#888; }
   .row { display:flex; gap:8px; align-items:center; margin-bottom:8px; }
   .row label { color:#aaa; font-size:12px; min-width:90px; }
-  input[type=text], input[type=email], input[type=password], select { background:#111; color:#eee; border:1px solid #444; border-radius:4px; padding:6px 8px; font:inherit; font-size:13px; min-width:200px; }
+  input[type=text], input[type=email], input[type=password], select { background:#111; color:#eee; border:1px solid #444;
+    border-radius:4px; padding:6px 8px; font:inherit; font-size:13px; min-width:200px; }
   button { background:#2a2a2a; color:#eee; border:1px solid #444; border-radius:4px; padding:6px 12px; font:inherit; font-size:13px; cursor:pointer; }
   button.primary { background:#007acc; border-color:#007acc; color:#fff; }
   button.danger { background:#5a2222; border-color:#7a2a2a; color:#fff; }
@@ -565,7 +565,8 @@ var adminHTML = []byte(`<!doctype html>
 </header>
 <main>
   <div id="noadmin-note" class="mode-help" hidden style="margin:0;padding:10px 12px;border:1px solid #5a4a1a;background:#2a2412;color:#e8d9a8;border-radius:6px;">
-    Server is running with <code>--no-admin</code>: all passcode checks are disabled, so Admin Passcode, Admin Users and Viewer Access have no effect and are hidden. Restart without <code>--no-admin</code> to manage access.
+    Server is running with <code>--no-admin</code>: all passcode checks are disabled, so Admin Passcode, Admin Users and Viewer Access have no effect
+    and are hidden. Restart without <code>--no-admin</code> to manage access.
   </div>
   <section class="card">
     <h2>Connections
@@ -609,7 +610,11 @@ var adminHTML = []byte(`<!doctype html>
     <h2><span class="chev">▾</span>Admin Users <span class="h2-hint">click to reveal</span></h2>
     <div class="section-body">
     <div id="au-err" class="err"></div>
-    <div class="mode-help" style="margin:-4px 0 12px;">Named editors, each with their own password (stored hashed in <code>.admin-users.json</code>). They open a full editor session just like the shared passcode above, but can be revoked individually — safer than sharing one secret. The shared passcode keeps working regardless. <b>Name</b> is shown in place of the email, and <b>Image URL</b> replaces the Gravatar, on presence avatars and in the Connections table.</div>
+    <div class="mode-help" style="margin:-4px 0 12px;">Named editors, each with their own password (stored hashed in
+      <code>.admin-users.json</code>). They open a full editor session just like the shared passcode above,
+      but can be revoked individually — safer than sharing one secret. The shared passcode keeps working
+      regardless. <b>Name</b> is shown in place of the email, and <b>Image URL</b> replaces the Gravatar,
+      on presence avatars and in the Connections table.</div>
     <div class="row">
       <label for="au-user">Username</label>
       <input type="text" id="au-user" placeholder="alice@example.com">

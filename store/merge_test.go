@@ -3,7 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
 	"testing"
 
@@ -33,7 +33,7 @@ func ids(els []model.Element) []string {
 	for _, e := range els {
 		out = append(out, e.ID)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -122,8 +122,8 @@ func TestMergeSlide_ClientDeletesUntouched(t *testing.T) {
 // Client deletes an element the server *did* edit → conflict, keep server.
 func TestMergeSlide_ClientDeletesServerEdited(t *testing.T) {
 	base := slideWith("s", el("a", "A0"), el("b", "B0"))
-	incoming := slideWith("s", el("a", "A0"))                   // dropped b
-	current := slideWith("s", el("a", "A0"), el("b", "B_srv"))  // server edited b
+	incoming := slideWith("s", el("a", "A0"))                  // dropped b
+	current := slideWith("s", el("a", "A0"), el("b", "B_srv")) // server edited b
 
 	merged, report := mergeSlideValues(incoming, current, base, true)
 	if !report.HasConflicts() || len(report.ElementIDs) != 1 || report.ElementIDs[0] != "b" {
@@ -219,13 +219,10 @@ func TestMergeSlide_ConcurrentDisjointAdditions(t *testing.T) {
 	}
 	baseVersion := written.Version
 
-	const N = 20
+	const writers = 20
 	var wg sync.WaitGroup
-	wg.Add(N)
-	for i := 0; i < N; i++ {
-		i := i
-		go func() {
-			defer wg.Done()
+	for i := range writers {
+		wg.Go(func() {
 			// Each goroutine adds a unique element; disjoint IDs must all survive merge.
 			cur, err := st.ReadSlide("s")
 			if err != nil {
@@ -236,7 +233,7 @@ func TestMergeSlide_ConcurrentDisjointAdditions(t *testing.T) {
 			if _, _, err := st.MergeSlide(cur, baseVersion); err != nil {
 				t.Errorf("merge: %v", err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -244,12 +241,12 @@ func TestMergeSlide_ConcurrentDisjointAdditions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(final.Elements) != N {
+	if len(final.Elements) != writers {
 		t.Errorf("expected %d elements after concurrent disjoint adds, got %d (ids=%v)",
-			N, len(final.Elements), ids(final.Elements))
+			writers, len(final.Elements), ids(final.Elements))
 	}
 	have := setOf(ids(final.Elements))
-	for i := 0; i < N; i++ {
+	for i := range writers {
 		want := fmt.Sprintf("e%d", i)
 		if !have[want] {
 			t.Errorf("missing element %s after concurrent merge", want)
@@ -275,13 +272,10 @@ func TestMergeSlide_ConcurrentSameElement(t *testing.T) {
 	}
 	baseVersion := written.Version
 
-	const N = 20
+	const writers = 20
 	var wg sync.WaitGroup
-	wg.Add(N)
-	for i := 0; i < N; i++ {
-		i := i
-		go func() {
-			defer wg.Done()
+	for i := range writers {
+		wg.Go(func() {
 			cur, err := st.ReadSlide("s")
 			if err != nil {
 				t.Errorf("read: %v", err)
@@ -296,7 +290,7 @@ func TestMergeSlide_ConcurrentSameElement(t *testing.T) {
 			if _, _, err := st.MergeSlide(cur, baseVersion); err != nil {
 				t.Errorf("merge: %v", err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

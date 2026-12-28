@@ -11,6 +11,7 @@ package pdf
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -20,29 +21,29 @@ import (
 // id+result (or id+error); an event has method+params. sessionId is present on
 // both for target-scoped traffic.
 type cdpMessage struct {
-	ID        int64           `json:"id,omitempty"`
-	Method    string          `json:"method,omitempty"`
-	Result    json.RawMessage `json:"result,omitempty"`
 	Error     *cdpError       `json:"error,omitempty"`
+	Method    string          `json:"method,omitempty"`
 	SessionID string          `json:"sessionId,omitempty"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	ID        int64           `json:"id,omitempty"`
 }
 
 type cdpError struct {
-	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Code    int    `json:"code"`
 }
 
 func (e *cdpError) Error() string { return fmt.Sprintf("cdp error %d: %s", e.Code, e.Message) }
 
 type cdpClient struct {
-	ws     *wsConn
-	nextID atomic.Int64
-
-	mu       sync.Mutex
-	pending  map[int64]chan cdpMessage
-	closed   bool
 	closeErr error
+	ws       *wsConn
+	pending  map[int64]chan cdpMessage
 	done     chan struct{}
+	nextID   atomic.Int64
+
+	mu     sync.Mutex
+	closed bool
 }
 
 func newCDPClient(ws *wsConn) *cdpClient {
@@ -152,16 +153,16 @@ func (c *cdpClient) dropPending(id int64) {
 // (CDP rejects a null "params" on some commands).
 func marshalCall(m cdpMessage, params any) ([]byte, error) {
 	type wire struct {
-		ID        int64  `json:"id"`
-		Method    string `json:"method"`
 		Params    any    `json:"params,omitempty"`
+		Method    string `json:"method"`
 		SessionID string `json:"sessionId,omitempty"`
+		ID        int64  `json:"id"`
 	}
 	return json.Marshal(wire{ID: m.ID, Method: m.Method, Params: params, SessionID: m.SessionID})
 }
 
 // Close tears down the connection; pending calls unblock via the latched error.
 func (c *cdpClient) Close() {
-	c.fail(fmt.Errorf("cdp: client closed"))
+	c.fail(errors.New("cdp: client closed"))
 	_ = c.ws.Close()
 }

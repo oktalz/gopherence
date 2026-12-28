@@ -102,7 +102,7 @@ func TestValidateChartContent_Invalid(t *testing.T) {
 			raw: ChartContent{
 				Type:   "bar",
 				Series: []ChartSeries{{Values: []float64{1}}},
-				YAxis:  ChartAxis{Min: ptr(10), Max: ptr(5)},
+				YAxis:  ChartAxis{Min: new(float64(10)), Max: new(float64(5))},
 			},
 			want: "yAxis min",
 		},
@@ -151,5 +151,3 @@ func TestValidateCharts_WalksContainersAndTables(t *testing.T) {
 		t.Fatal("expected ValidateCharts to fail on bad chart inside table cell")
 	}
 }
-
-func ptr(v float64) *float64 { return &v }

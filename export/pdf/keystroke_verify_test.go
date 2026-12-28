@@ -29,7 +29,7 @@ func TestKeystrokeVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	etag := resp.Header.Get("ETag")
 	req, _ := http.NewRequest("GET", base+"/static/editor.js", nil)
 	req.Header.Set("If-None-Match", etag)
@@ -37,7 +37,7 @@ func TestKeystrokeVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if etag == "" || resp.StatusCode != http.StatusNotModified {
 		t.Fatalf("static revalidation: etag %q, status %d", etag, resp.StatusCode)
 	}
@@ -55,9 +55,10 @@ func TestKeystrokeVerify(t *testing.T) {
 	if _, err := b.cdp.call(ctx, sessionID, "Page.enable", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+	_, err = b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `try { localStorage.setItem('slides.email', 'verify@example.com'); } catch {}`,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.cdp.call(ctx, sessionID, "Page.navigate", map[string]any{"url": base + "/editor"}); err != nil {
@@ -81,7 +82,7 @@ func TestKeystrokeVerify(t *testing.T) {
 
 	// A text element, a mermaid diagram, a container with a text child and a
 	// table on the current slide; select the text, open its inspector.
-	if _, err := cdpEval(ctx, b, sessionID, `(() => {
+	_, err = cdpEval(ctx, b, sessionID, `(() => {
 		const geo = () => ({ transform: {scale: {x: 1, y: 1}, rotate: 0, skew: {x: 0, y: 0}}, align: {h: 'left', v: 'top'} });
 		state.currentSlide.elements.push(
 			Object.assign({ id: 'kv1', type: 'text', position: {x: 100, y: 100}, size: {w: 600, h: 200}, z: 99, content: {markdown: 'start'} }, geo()),
@@ -93,7 +94,8 @@ func TestKeystrokeVerify(t *testing.T) {
 				columns: [{width: 200}, {width: 200}], rows: [0, 1].map(() => ({ height: 100, cells: [{markdown: 'a'}, {markdown: 'b'}] })) } }, geo()));
 		selectOnly('kv1'); renderCanvas(); renderInspector();
 		return true;
-	})()`); err != nil {
+	})()`)
+	if err != nil {
 		t.Fatal(err)
 	}
 	waitFor("text inspector", `!!document.getElementById('c-md')`)

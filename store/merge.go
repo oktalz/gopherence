@@ -45,7 +45,7 @@ func (c ConflictReport) HasConflicts() bool {
 func (s *Store) MergeSlide(incoming model.Slide, baseVersion int64) (model.Slide, ConflictReport, error) {
 	var report ConflictReport
 	if !validID(incoming.ID) {
-		return incoming, report, fmt.Errorf("invalid id")
+		return incoming, report, errors.New("invalid id")
 	}
 	if err := model.ValidateSlide(incoming); err != nil {
 		return incoming, report, fmt.Errorf("invalid slide: %w", err)
@@ -108,6 +108,8 @@ func (s *Store) readSlideUnlocked(id string) (model.Slide, error) {
 // mergeSlideValues is the pure-function core of MergeSlide. Exposed for tests.
 // haveBase=false signals the snapshot was pruned; we degrade to a two-way
 // conflict-on-overlap merge.
+//
+//revive:disable-next-line:function-length
 func mergeSlideValues(incoming, current, base model.Slide, haveBase bool) (model.Slide, ConflictReport) {
 	var report ConflictReport
 	out := model.Slide{ID: current.ID}
@@ -418,9 +420,7 @@ func mergeSlidesList(incoming, current, base []string, haveBase bool) ([]string,
 			if !curSet[id] && inSet[id] {
 				serverDeleted[id] = true
 			}
-			if !inSet[id] && !curSet[id] {
-				// Both agree it's gone.
-			}
+			// In neither: both agree it's gone.
 		}
 	}
 

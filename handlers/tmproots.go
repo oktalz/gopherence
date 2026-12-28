@@ -21,9 +21,9 @@ import (
 // ENOENT the entry is dropped and the read retried against a fresh open,
 // which reports exactly what the uncached code would have.
 type tmpRootCache struct {
-	mu    sync.RWMutex
 	roots map[string]*os.Root
 	order []string // FIFO of keys for cap eviction
+	mu    sync.RWMutex
 }
 
 const tmpRootCacheCap = 8
@@ -31,7 +31,7 @@ const tmpRootCacheCap = 8
 // readFile reads name (a pre-validated root-relative path) inside dir,
 // reusing a cached open root when one exists.
 func (c *tmpRootCache) readFile(dir, name string) ([]byte, error) {
-	if b, err, ok := c.readCached(dir, name); ok {
+	if b, ok, err := c.readCached(dir, name); ok {
 		return b, err
 	}
 	root, err := os.OpenRoot(dir)
@@ -46,12 +46,12 @@ func (c *tmpRootCache) readFile(dir, name string) ([]byte, error) {
 // readCached attempts the read through a cached root. ok=false means the
 // caller should retry with a fresh open (no entry, or the entry was dropped
 // because its directory may be gone).
-func (c *tmpRootCache) readCached(dir, name string) (b []byte, err error, ok bool) {
+func (c *tmpRootCache) readCached(dir, name string) (b []byte, ok bool, err error) {
 	c.mu.RLock()
 	r := c.roots[dir]
 	if r == nil {
 		c.mu.RUnlock()
-		return nil, nil, false
+		return nil, false, nil
 	}
 	// Read while holding RLock so eviction (which closes roots under the
 	// write lock) can't close this handle mid-read.
@@ -59,9 +59,9 @@ func (c *tmpRootCache) readCached(dir, name string) (b []byte, err error, ok boo
 	c.mu.RUnlock()
 	if err != nil && errors.Is(err, fs.ErrNotExist) {
 		c.drop(dir)
-		return nil, nil, false
+		return nil, false, nil
 	}
-	return b, err, true
+	return b, true, err
 }
 
 func (c *tmpRootCache) insert(dir string, r *os.Root) {

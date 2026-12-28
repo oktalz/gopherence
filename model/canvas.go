@@ -112,13 +112,7 @@ func rescaleElement(el *Element, sx, sy float64) {
 					c.Rows[ri].Height = &h
 				}
 				for ci := range c.Rows[ri].Cells {
-					cell := &c.Rows[ri].Cells[ci]
-					cell.FontSize = scalePxString(cell.FontSize, sx)
-					if cell.IsContainerCell() {
-						for ei := range cell.Elements {
-							rescaleElement(&cell.Elements[ei], sx, sy)
-						}
-					}
+					rescaleCell(&c.Rows[ri].Cells[ci], sx, sy)
 				}
 			}
 			for ci := range c.Columns {
@@ -129,6 +123,16 @@ func rescaleElement(el *Element, sx, sy float64) {
 			}
 			el.Content = remarshal(c, el.Content)
 		}
+	}
+}
+
+func rescaleCell(cell *TableCell, sx, sy float64) {
+	cell.FontSize = scalePxString(cell.FontSize, sx)
+	if !cell.IsContainerCell() {
+		return
+	}
+	for ei := range cell.Elements {
+		rescaleElement(&cell.Elements[ei], sx, sy)
 	}
 }
 

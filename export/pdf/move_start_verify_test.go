@@ -40,9 +40,10 @@ func TestMoveStartVerify(t *testing.T) {
 	if _, err := b.cdp.call(ctx, sessionID, "Page.enable", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+	_, err = b.cdp.call(ctx, sessionID, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `try { localStorage.setItem('slides.email', 'verify@example.com'); } catch {}`,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	eval := func(expr string) string {

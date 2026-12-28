@@ -36,7 +36,7 @@ func parseSlideRange(spec string, n int) []int {
 			out = append(out, i)
 		}
 	}
-	for _, tok := range strings.Split(spec, ",") {
+	for tok := range strings.SplitSeq(spec, ",") {
 		tok = strings.TrimSpace(tok)
 		if tok == "" {
 			continue
@@ -257,6 +257,8 @@ const compactJPEGQuality = 80
 // selectable text. Honours ?range=; ?quality= (1–100, default 80) tunes JPEG
 // quality and ?scale= (0.25–2, default 1) multiplies the capture resolution
 // relative to the canvas.
+//
+//revive:disable-next-line:function-length
 func (d *deps) exportPDFCompact(w http.ResponseWriter, r *http.Request) {
 	deck, err := d.st.ReadDeck()
 	if err != nil {
@@ -331,6 +333,7 @@ func (d *deps) exportPDFCompact(w http.ResponseWriter, r *http.Request) {
 	jobs := make([]pdf.ScreenshotJob, len(sel))
 	for i, n := range sel {
 		jobs[i] = pdf.ScreenshotJob{
+			//revive:disable-next-line:unsecure-url-scheme // loopback request to this server
 			URL:     fmt.Sprintf("http://%s/print?for=png&range=%d&export_token=%s", base, n, tok),
 			Width:   capW,
 			Height:  capH,

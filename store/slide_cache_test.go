@@ -31,7 +31,7 @@ func TestSlideCache_BasicLRU(t *testing.T) {
 	c.get("a")
 	put("d")
 	if _, ok := c.get("b"); ok {
-		t.Errorf("expected b to be evicted")
+		t.Error("expected b to be evicted")
 	}
 	for _, id := range []string{"a", "c", "d"} {
 		if _, ok := c.get(id); !ok {
@@ -42,7 +42,7 @@ func TestSlideCache_BasicLRU(t *testing.T) {
 	// invalidate removes a specific slot.
 	c.invalidate("c")
 	if _, ok := c.get("c"); ok {
-		t.Errorf("expected c to be invalidated")
+		t.Error("expected c to be invalidated")
 	}
 }
 
@@ -168,4 +168,3 @@ func mkSlide(id, title string) model.Slide {
 		}},
 	}
 }
-
