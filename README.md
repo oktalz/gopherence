@@ -208,12 +208,21 @@ Every flag has an environment variable `GOPHERENCE_<NAME>` (the older
 
 `--dir`, `--git` and `--archive` are mutually exclusive.
 
+A flag replaces the value of its environment variable, except `--bwrap-ro` and
+`--bwrap-rw`: these can be repeated, and their paths are added to the ones in
+`GOPHERENCE_BWRAP_RO` / `GOPHERENCE_BWRAP_RW`.
+
+Settings can also live in env files, read at startup in this order, with
+later files overriding earlier ones (and the process environment):
+`./slides.env`, `./gopherence.env`, `./.env`, `~/.slides/slides.env`,
+`~/.gopherence/gopherence.env`.
+
 ### Sandboxing terminal commands (experimental)
 
 > **Experimental:** `--bwrap` limits accidents, but it is not a security
-> boundary yet: it is new, has had little outside testing, and sets no CPU,
-> memory or disk limits. Don't rely on it to run code you don't trust. Flags
-> and behaviour may change.
+> boundary yet: it is new, has had little outside testing, and has the
+> [known limitations](#known-sandbox-limitations) below. Don't rely on it to
+> run code you don't trust. Flags and behaviour may change.
 
 With `--bwrap=isolate` every external terminal command runs in a bubblewrap
 sandbox confined to the run root, with no external network. `--bwrap=net`
@@ -225,7 +234,7 @@ Only programs in the system directories (`/usr`, `/bin`, `/sbin`, `/lib`,
 tool installed anywhere else, such as Bun or Deno under your home directory or
 a Python virtualenv, must be allowed with `--bwrap-ro`, including the files it
 needs around it. These paths must not lie inside the deck or inside a
-`--bwrap-rw` path: a slide could swap them for a link to another host path. Repeated `--bwrap-ro` / `--bwrap-rw` flags add up.
+`--bwrap-rw` path: a slide could swap them for a link to another host path.
 
 Go toolchains inside the sandbox need their caches mounted explicitly,
 because the sandbox gets a fresh tmpfs as `$HOME`. Use a cache directory
@@ -243,19 +252,36 @@ gopherence --bwrap=isolate \
 ```
 
 The module cache is mounted read-only and resolves already-downloaded
-dependencies offline. If Go is installed outside the system directories
-(a version manager, or `/usr/local/go`), mount its GOROOT too:
-`--bwrap-ro "$(go env GOROOT)"`.
+dependencies offline.
+
+Go in `/usr/local/go` needs no mount of its own, because all of `/usr` is
+mounted. If Go is installed elsewhere, for example by a version manager, mount
+its GOROOT and put its `bin` directory first in `PATH`, so that `go` is not
+found through a link outside the sandbox:
+
+```sh
+export PATH="$(go env GOROOT)/bin:$PATH"
+gopherence --bwrap=isolate \
+  --bwrap-rw "$GOCACHE" \
+  --bwrap-ro "$GOMODCACHE" \
+  --bwrap-ro "$(go env GOROOT)"
+```
+
+If `go` then reports that it cannot find GOROOT, export `GOROOT` and add it to
+`GOPHERENCE_BWRAP_PASS_ENV`.
 
 Scripts with a `#!` shebang resolve their interpreter inside the sandbox,
 so an interpreter installed by a version manager (nvm, pyenv) is not found
 through `#!/usr/bin/env node`. Call the interpreter explicitly
 (`node script.js`), or mount it with `--bwrap-ro`.
 
-Settings can also live in env files, read at startup in this order, with
-later files overriding earlier ones (and the process environment):
-`./slides.env`, `./gopherence.env`, `./.env`, `~/.slides/slides.env`,
-`~/.gopherence/gopherence.env`.
+#### Known sandbox limitations
+
+- **No resource limits:** the sandbox does not limit CPU, memory or disk use.
+- **No process substitution:** commands such as `cat <(echo hi)` fail, because
+  each command gets its own `/tmp`. Use a pipe instead: `echo hi | cat`.
+- **Not in the release Docker image:** the image does not include `bwrap`, so
+  Gopherence refuses to start there with `--bwrap=isolate` or `--bwrap=net`.
 
 ### Reverse-HTTP tunnel
 
