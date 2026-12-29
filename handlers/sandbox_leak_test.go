@@ -386,3 +386,38 @@ func TestSandboxRefusesMountInsideRoot(t *testing.T) {
 	r := newSandboxTestRunner(t, root, &stdout, &stderr, false, sub)
 	requireExitStatus(t, runSandboxScript(t, r, "id"), 127)
 }
+
+// TestCheckBwrapTriesRealOptions verifies startup fails when bwrap runs but an
+// option the real commands use is blocked: every command would fail later.
+func TestCheckBwrapTriesRealOptions(t *testing.T) {
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Skip("bwrap not installed")
+	}
+	for _, tc := range []struct {
+		option, mode string
+		wantErr      bool
+	}{
+		{"--no-such-option", "isolate", false},
+		{"--unshare-pid", "isolate", true},
+		{"--proc", "net", true},
+		{"--unshare-net", "isolate", true},
+		{"--unshare-net", "net", false}, // not used in this mode
+	} {
+		dir := t.TempDir()
+		script := "#!/bin/sh\nfor a in \"$@\"; do\n[ \"$a\" = " + tc.option + " ] && { echo blocked >&2; exit 1; }\ndone\nexec " + bwrap + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "bwrap"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Run(tc.mode+tc.option, func(t *testing.T) {
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			err := CheckBwrap(tc.mode, "", "")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error: %v", err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "blocked") {
+				t.Errorf("bwrap's own message is missing: %v", err)
+			}
+		})
+	}
+}

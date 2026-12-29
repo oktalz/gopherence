@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -428,16 +429,36 @@ func CheckBwrap(mode, ro, rw string) error {
 	if err := checkNestedMounts("", splitPaths(ro), splitPaths(rw)); err != nil {
 		return fmt.Errorf("--bwrap: %w", err)
 	}
-	// Trial run: bwrap can be installed but blocked, for example by
-	// container seccomp or AppArmor rules on user namespaces.
-	if truePath, err := exec.LookPath("true"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "bwrap", "--ro-bind", "/", "/", "--", truePath)
-		cmd.Env = []string{}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("--bwrap=%s: bwrap cannot start a sandbox: %v: %s", mode, err, strings.TrimSpace(string(out)))
-		}
+	if err := trialSandbox(mode == "net", splitPaths(ro), splitPaths(rw)); err != nil {
+		return fmt.Errorf("--bwrap=%s: bwrap cannot start a sandbox: %w", mode, err)
+	}
+	return nil
+}
+
+// trialSandbox runs `true` the way a terminal command runs, with the same
+// options and mounts. bwrap can be installed but blocked, for example by
+// container seccomp or AppArmor rules, and such rules may block only some of
+// the options.
+func trialSandbox(allowNet bool, extraRO, extraRW []string) error {
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		return err
+	}
+	root, err := os.MkdirTemp("", "slides-bwrap-check-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+	var out bytes.Buffer
+	hc := interp.HandlerContext{Env: bwrapRunnerEnv(), Dir: root, Stdout: &out, Stderr: &out}
+	path, err := sandboxLookPath(root, hc.Env, "true", slices.Concat(sandboxSystemDirs, extraRO, extraRW))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := runSandboxed(ctx, hc, bwrap, root, path, []string{"true"}, allowNet, extraRO, extraRW); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(out.String()))
 	}
 	return nil
 }
