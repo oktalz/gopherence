@@ -84,7 +84,7 @@ func Get() Config {
 	flag.StringVar(&c.DeckPath, "git-path", c.DeckPath, "alias for --deck-path")
 	flag.BoolVar(&c.Version, "version", false, "print version and exit")
 	flag.BoolVar(&c.NoAdmin, "no-admin", c.NoAdmin, "disable passcode auth (allow all edits)")
-	flag.StringVar(&c.Bwrap, "bwrap", c.Bwrap, "sandbox terminal commands in bubblewrap: off, isolate (no external network) or net (allow network) (Linux only; needs bwrap)")
+	flag.StringVar(&c.Bwrap, "bwrap", c.Bwrap, "EXPERIMENTAL, not a security boundary: run terminal commands in bubblewrap: off, isolate (no network) or net (allow network) (needs Linux, bwrap)")
 	// Repeated flags add up; each value is a path, and the combined list is
 	// comma-separated (the env var keeps the comma-separated form).
 	flag.Func("bwrap-ro", "extra host path mounted read-only into the sandbox (with --bwrap); repeat or comma-separate for several", func(s string) error {

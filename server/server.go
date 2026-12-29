@@ -192,6 +192,9 @@ func Start(cfg config.Config) error {
 	if cfg.NoAdmin {
 		log.Print("gopherence: --no-admin set, passcode checks DISABLED — anyone with network access can edit, write files, and run commands")
 	}
+	if cfg.Bwrap == "net" || cfg.Bwrap == "isolate" {
+		log.Print("gopherence: WARNING — --bwrap is experimental and not a security boundary; do not rely on it to run untrusted code")
+	}
 	if cfg.Bwrap == "net" {
 		log.Print("gopherence: --bwrap=net set, all terminal commands run in a bubblewrap sandbox with network access — " +
 			"the sandbox shares the host network, so slide code can reach 127.0.0.1 services (databases, dev servers, gopherence itself)")
