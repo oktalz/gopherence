@@ -41,8 +41,8 @@ var sandboxEtcPaths = []string{
 // The sandbox sees the run's root directory read-write at the same absolute
 // path (so the shell's cwd and relative paths keep working), a bare-minimum
 // set of system dirs and /etc entries read-only (see sandboxSystemDirs and
-// sandboxEtcPaths), and the executed binary itself read-only — the file only,
-// never its directory. A fresh tmpfs on /tmp, a minimal /dev and its own /proc live inside new PID,
+// sandboxEtcPaths). The mounts never depend on the command: a program outside
+// them does not run until its path is opted in. A fresh tmpfs on /tmp, a minimal /dev and its own /proc live inside new PID,
 // IPC and UTS namespaces. The network namespace is fresh too — external
 // networking is forbidden unless allowNet is set (--bwrap=net).
 // Anything beyond the bare minimum must be opted into with extraRO/extraRW
@@ -62,7 +62,11 @@ func sandboxExecMiddleware(root string, allowNet bool, extraRO, extraRW []string
 				fmt.Fprintf(hc.Stderr, "sandbox: bwrap not available: %v\n", bwrapErr)
 				return interp.ExitStatus(127)
 			}
-			path, err := interp.LookPathDir(hc.Dir, hc.Env, args[0])
+			if err := checkNestedMounts(root, extraRO, extraRW); err != nil {
+				fmt.Fprintf(hc.Stderr, "sandbox: %v\n", err)
+				return interp.ExitStatus(127)
+			}
+			path, err := sandboxLookPath(hc.Dir, hc.Env, args[0], slices.Concat(sandboxSystemDirs, []string{root}, extraRO, extraRW))
 			if err != nil {
 				fmt.Fprintln(hc.Stderr, err)
 				return interp.ExitStatus(127)
@@ -73,10 +77,6 @@ func sandboxExecMiddleware(root string, allowNet bool, extraRO, extraRW []string
 }
 
 func runSandboxed(ctx context.Context, hc interp.HandlerContext, bwrap, root, path string, args []string, allowNet bool, extraRO, extraRW []string) error {
-	realPath, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		realPath = path
-	}
 	argv := []string{
 		// New session: the command has no controlling terminal, so it
 		// cannot write to or inject input into the server's terminal.
@@ -97,7 +97,7 @@ func runSandboxed(ctx context.Context, hc interp.HandlerContext, bwrap, root, pa
 			return interp.ExitStatus(127)
 		}
 	}
-	for _, dir := range sandboxBindDirs(root, path, realPath, extraRO) {
+	for _, dir := range sandboxBindDirs(root, extraRO) {
 		argv = append(argv, "--ro-bind", dir, dir)
 	}
 	for _, p := range extraRW {
@@ -235,16 +235,101 @@ func sandboxEnvArgs(env expand.Environ) []string {
 	return out
 }
 
-// sandboxBindDirs lists the host paths to bind read-only for one executed
-// binary: the bare-minimum system dirs and /etc entries that exist, the
-// binary itself as resolved through PATH and after symlink resolution, and
-// any extra paths opted into with --bwrap-ro. The binary's directory is never
-// mounted: a slide can swap a symlink between this lookup and the start of
-// the command, and would then run its own code with that directory readable.
-// Tools that need neighbouring files, such as a Go toolchain (GOROOT) or a
-// virtualenv, must have them listed explicitly. No path that is $HOME itself or contains it is
-// ever mounted.
-func sandboxBindDirs(root, path, realPath string, extraRO []string) []string {
+// sandboxLookPath finds the program for name the way a shell would, but only
+// among the mounts: PATH entries that are not visible in the sandbox are
+// skipped, so /usr/bin/node is found behind a ~/.bun/bin/node. This gives
+// useful errors and picks the right program; it is not what confines the
+// command. A slide can change a symlink right after this check, but the
+// command is then resolved inside the sandbox, where only the mounts exist.
+func sandboxLookPath(cwd string, env expand.Environ, name string, mounts []string) (string, error) {
+	hidden := func(path string) error {
+		return fmt.Errorf("sandbox: %s is outside the sandbox; allow it with --bwrap-ro", path)
+	}
+	if strings.Contains(name, "/") {
+		path := name
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(cwd, path)
+		}
+		// Before touching the host: do not reveal what exists there.
+		if !withinAny(path, mounts) {
+			return "", hidden(name)
+		}
+		return interp.LookPathDir(cwd, env, name)
+	}
+	resolved := slices.Clone(mounts)
+	for _, m := range mounts {
+		if r, err := filepath.EvalSymlinks(m); err == nil {
+			resolved = append(resolved, r)
+		}
+	}
+	firstHidden := ""
+	for _, dir := range filepath.SplitList(env.Get("PATH").String()) {
+		path, err := interp.LookPathDir(cwd, expand.ListEnviron("PATH="+dir), name)
+		if err != nil {
+			continue
+		}
+		target, err := filepath.EvalSymlinks(path)
+		if err == nil && withinAny(path, mounts) && withinAny(target, resolved) {
+			return path, nil
+		}
+		if firstHidden == "" {
+			firstHidden = path
+		}
+	}
+	if firstHidden != "" {
+		return "", hidden(firstHidden)
+	}
+	return "", fmt.Errorf("%q: executable file not found in $PATH", name)
+}
+
+// isWithin reports whether path is dir or lies below it, by name only.
+func isWithin(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func withinAny(path string, dirs []string) bool {
+	return slices.ContainsFunc(dirs, func(dir string) bool { return isWithin(path, dir) })
+}
+
+// checkNestedMounts refuses a mount that lies inside a directory slides can
+// write to (root or a --bwrap-rw path). bwrap follows symlinks in mount
+// sources, so a slide could replace the nested path with a link and have any
+// host path mounted by the next command. root is empty at startup, when the
+// run root is not known yet.
+func checkNestedMounts(root string, extraRO, extraRW []string) error {
+	writable := slices.Clone(extraRW)
+	mounts := slices.Concat(extraRO, extraRW)
+	if root != "" {
+		writable = append(writable, root)
+		mounts = append(mounts, root)
+	}
+	for _, w := range writable {
+		for _, m := range mounts {
+			if filepath.Clean(m) == filepath.Clean(w) {
+				continue
+			}
+			nested := isWithin(m, w)
+			realM, errM := filepath.EvalSymlinks(m)
+			realW, errW := filepath.EvalSymlinks(w)
+			if errM == nil && errW == nil && realM != realW {
+				nested = nested || isWithin(realM, realW)
+			}
+			if nested {
+				return fmt.Errorf("refusing to mount %s: it is inside %s, which slides can write to", m, w)
+			}
+		}
+	}
+	return nil
+}
+
+// sandboxBindDirs lists the host paths to bind read-only: the bare-minimum
+// system dirs and /etc entries that exist, and any extra paths opted into
+// with --bwrap-ro. The list must not depend on the command. A slide controls
+// what a command name points to and can swap a symlink between a check and
+// the mount, which would expose any host file. No path that is $HOME itself
+// or contains it is ever mounted.
+func sandboxBindDirs(root string, extraRO []string) []string {
 	var dirs []string
 	seen := map[string]bool{root: true}
 	add := func(dir string) {
@@ -262,9 +347,6 @@ func sandboxBindDirs(root, path, realPath string, extraRO []string) []string {
 		add(dir)
 	}
 	for _, p := range sandboxEtcPaths {
-		add(p)
-	}
-	for _, p := range []string{path, realPath} {
 		add(p)
 	}
 	for _, p := range extraRO {
@@ -342,6 +424,9 @@ func CheckBwrap(mode, ro, rw string) error {
 		if _, err := os.Stat(p); err != nil {
 			return fmt.Errorf("--bwrap: extra mount path %q: %v", p, err)
 		}
+	}
+	if err := checkNestedMounts("", splitPaths(ro), splitPaths(rw)); err != nil {
+		return fmt.Errorf("--bwrap: %w", err)
 	}
 	// Trial run: bwrap can be installed but blocked, for example by
 	// container seccomp or AppArmor rules on user namespaces.

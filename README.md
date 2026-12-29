@@ -211,19 +211,21 @@ Every flag has an environment variable `GOPHERENCE_<NAME>` (the older
 ### Sandboxing terminal commands (experimental)
 
 > **Experimental:** `--bwrap` limits accidents, but it is not a security
-> boundary yet. It has known gaps that let a malicious slide read host files
-> outside the sandbox, and it sets no CPU, memory or disk limits. Don't rely
-> on it to run code you don't trust. Flags and behaviour may change.
+> boundary yet: it is new, has had little outside testing, and sets no CPU,
+> memory or disk limits. Don't rely on it to run code you don't trust. Flags
+> and behaviour may change.
 
 With `--bwrap=isolate` every external terminal command runs in a bubblewrap
 sandbox confined to the run root, with no external network. `--bwrap=net`
 additionally shares the host network — including 127.0.0.1, so slide code
 can reach local services and gopherence itself.
 
-Of the executed command only the binary itself is mounted, not the directory
-it is in. A tool outside the system directories that needs the files around
-it (a Python virtualenv, for example) must have them listed with
-`--bwrap-ro`. Repeated `--bwrap-ro` / `--bwrap-rw` flags add up.
+Only programs in the system directories (`/usr`, `/bin`, `/sbin`, `/lib`,
+`/lib64`), the run root and the `--bwrap-ro` / `--bwrap-rw` paths can run. A
+tool installed anywhere else, such as Bun or Deno under your home directory or
+a Python virtualenv, must be allowed with `--bwrap-ro`, including the files it
+needs around it. These paths must not lie inside the deck or inside a
+`--bwrap-rw` path: a slide could swap them for a link to another host path. Repeated `--bwrap-ro` / `--bwrap-rw` flags add up.
 
 Go toolchains inside the sandbox need their caches mounted explicitly,
 because the sandbox gets a fresh tmpfs as `$HOME`. Use a cache directory

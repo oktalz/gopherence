@@ -235,59 +235,20 @@ func TestSandboxExecNoHostEnvLeak(t *testing.T) {
 	}
 }
 
-// TestSandboxBindDirsNeverMountsHome verifies a binary inside bin/ does not
-// cause its parent — potentially all of $HOME — to be mounted read-only.
+// TestSandboxBindDirsNeverMountsHome verifies $HOME is not mounted, not even
+// when it is asked for.
 func TestSandboxBindDirsNeverMountsHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	if err := os.MkdirAll(filepath.Join(home, "bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	tool := filepath.Join(home, "bin", "mytool")
-	if err := os.WriteFile(tool, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	root := t.TempDir()
-	for _, dirs := range [][]string{
-		sandboxBindDirs(root, tool, tool, nil),
-		sandboxBindDirs(root, filepath.Join(home, "mytool"), filepath.Join(home, "mytool"), nil),
-		sandboxBindDirs(root, tool, tool, []string{home}), // explicit opt-in still refused
-	} {
-		for _, dir := range dirs {
-			if dir == home {
-				t.Fatalf("sandbox would mount $HOME itself: %v", dirs)
-			}
-		}
-	}
-	dirs := sandboxBindDirs(root, tool, tool, nil)
-	if slices.Contains(dirs, filepath.Join(home, "bin")) {
-		t.Fatal("binary's directory mounted; only the binary itself should be")
-	}
-	if !slices.Contains(dirs, tool) {
-		t.Fatal("binary itself not mounted")
+	if slices.Contains(sandboxBindDirs(t.TempDir(), []string{home}), home) {
+		t.Fatal("sandbox would mount $HOME itself")
 	}
 }
 
-// TestSandboxBindDirsNoGuessing verifies no parent directories are mounted
-// automatically: a toolchain root must be opted in explicitly.
-func TestSandboxBindDirsNoGuessing(t *testing.T) {
-	root := t.TempDir()
-	goroot := filepath.Join(t.TempDir(), "go")
-	for _, d := range []string{filepath.Join(goroot, "pkg", "tool"), filepath.Join(goroot, "bin")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	goBin := filepath.Join(goroot, "bin", "go")
-	if err := os.WriteFile(goBin, []byte("bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, dir := range sandboxBindDirs(root, goBin, goBin, nil) {
-		if dir == goroot {
-			t.Fatal("toolchain parent mounted without opt-in")
-		}
-	}
-	if !slices.Contains(sandboxBindDirs(root, goBin, goBin, []string{goroot}), goroot) {
+// TestSandboxBindDirsOptIn verifies a toolchain root is mounted once opted in.
+func TestSandboxBindDirsOptIn(t *testing.T) {
+	goroot := t.TempDir()
+	if !slices.Contains(sandboxBindDirs(t.TempDir(), []string{goroot}), goroot) {
 		t.Fatal("opted-in toolchain root not mounted")
 	}
 }
@@ -322,7 +283,7 @@ func TestSandboxExecToolchain(t *testing.T) {
 // short list of existing entries is bound.
 func TestSandboxEtcMinimal(t *testing.T) {
 	root := t.TempDir()
-	dirs := sandboxBindDirs(root, "/usr/bin/cat", "/usr/bin/cat", nil)
+	dirs := sandboxBindDirs(root, nil)
 	for _, dir := range dirs {
 		if dir == "/etc" {
 			t.Fatal("/etc mounted wholesale")

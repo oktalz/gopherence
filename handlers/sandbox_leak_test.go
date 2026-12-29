@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -190,7 +191,7 @@ func TestSandboxKeepsInvokedName(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	r := newSandboxTestRunner(t, t.TempDir(), &stdout, &stderr, false)
+	r := newSandboxTestRunner(t, t.TempDir(), &stdout, &stderr, false, dir)
 	if err := runSandboxScript(t, r, filepath.Join(dir, "applet")); err != nil {
 		t.Fatalf("run: %v (stderr: %s)", err, stderr.String())
 	}
@@ -212,6 +213,17 @@ func TestCheckBwrapRejectsUnusableConfig(t *testing.T) {
 	}
 	if CheckBwrap("isolate", "", ".") == nil {
 		t.Error("relative extra mount path accepted")
+	}
+	rw := t.TempDir()
+	nested := filepath.Join(rw, "sub")
+	if err := os.Mkdir(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if CheckBwrap("isolate", nested, rw) == nil {
+		t.Error("mount inside a slide-writable path accepted")
+	}
+	if err := CheckBwrap("isolate", t.TempDir(), rw); err != nil {
+		t.Errorf("separate extra mounts refused: %v", err)
 	}
 	t.Setenv("HOME", "")
 	if CheckBwrap("isolate", "", "") == nil {
@@ -268,11 +280,11 @@ func TestSandboxEmptyVariables(t *testing.T) {
 	}
 }
 
-// TestSandboxSymlinkSwapNeighbours verifies slide code cannot read a host
-// directory by pointing a symlink at an executable in it while the mounts are
-// chosen, then at its own script before the command starts. The swap loop
+// TestSandboxSymlinkSwap verifies slide code cannot read a host file by
+// pointing a symlink at it, or at an executable next to it, while the mounts
+// are chosen, then at its own script before the command starts. The swap loop
 // stands in for a second terminal run sharing the same root.
-func TestSandboxSymlinkSwapNeighbours(t *testing.T) {
+func TestSandboxSymlinkSwap(t *testing.T) {
 	host := t.TempDir()
 	tool := filepath.Join(host, "tool")
 	secret := filepath.Join(host, "secret")
@@ -295,7 +307,7 @@ func TestSandboxSymlinkSwapNeighbours(t *testing.T) {
 		defer close(done)
 		tmp := filepath.Join(root, "tmp")
 		for {
-			for _, target := range []string{tool, "reader"} {
+			for _, target := range []string{tool, "reader", secret, "reader"} {
 				select {
 				case <-stop:
 					return
@@ -314,7 +326,63 @@ func TestSandboxSymlinkSwapNeighbours(t *testing.T) {
 		r := newSandboxTestRunner(t, root, &stdout, &stderr, false)
 		_ = runSandboxScript(t, r, "./x "+secret)
 		if strings.Contains(stdout.String(), "host-secret") {
-			t.Fatal("slide code read a file next to an executable it does not control")
+			t.Fatal("slide code read a host file outside the sandbox")
 		}
 	}
+}
+
+// TestSandboxOutsideExecutable verifies a host program outside the mounts is
+// neither run nor shown: executing a text file would print its lines.
+func TestSandboxOutsideExecutable(t *testing.T) {
+	host := t.TempDir()
+	tool := filepath.Join(host, "tool")
+	if err := os.WriteFile(tool, []byte("HOST-CONTENT\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Symlink(tool, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{tool, "./link", "PATH=" + host + "; tool", "/proc/self/root" + tool} {
+		var stdout, stderr bytes.Buffer
+		r := newSandboxTestRunner(t, root, &stdout, &stderr, false)
+		if err := runSandboxScript(t, r, script); err == nil {
+			t.Errorf("%s: ran", script)
+		}
+		if strings.Contains(stdout.String()+stderr.String(), "HOST-CONTENT") {
+			t.Errorf("%s: content leaked: %s", script, stderr.String())
+		}
+	}
+}
+
+// TestSandboxLookPathSkipsHidden verifies a PATH entry outside the sandbox
+// does not hide a program that is available inside it.
+func TestSandboxLookPathSkipsHidden(t *testing.T) {
+	hidden, visible := t.TempDir(), t.TempDir()
+	for _, dir := range []string{hidden, visible} {
+		if err := os.WriteFile(filepath.Join(dir, "tool"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := expand.ListEnviron("PATH=" + hidden + ":" + visible)
+	got, err := sandboxLookPath("/", env, "tool", []string{visible})
+	if err != nil || got != filepath.Join(visible, "tool") {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if _, err := sandboxLookPath("/", env, "tool", nil); err == nil || !strings.Contains(err.Error(), "--bwrap-ro") {
+		t.Fatalf("err = %v, want a --bwrap-ro hint", err)
+	}
+}
+
+// TestSandboxRefusesMountInsideRoot verifies an extra mount below the run
+// root is refused: a slide could replace it with a link to any host path.
+func TestSandboxRefusesMountInsideRoot(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	r := newSandboxTestRunner(t, root, &stdout, &stderr, false, sub)
+	requireExitStatus(t, runSandboxScript(t, r, "id"), 127)
 }
