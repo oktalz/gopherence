@@ -214,8 +214,7 @@ A flag replaces the value of its environment variable, except `--bwrap-ro` and
 
 Settings can also live in env files, read at startup in this order, with
 later files overriding earlier ones (and the process environment):
-`./slides.env`, `./gopherence.env`, `./.env`, `~/.slides/slides.env`,
-`~/.gopherence/gopherence.env`.
+`./gopherence.env`, `./.env`, `~/.gopherence/gopherence.env`.
 
 ### Sandboxing terminal commands (experimental)
 

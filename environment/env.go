@@ -32,28 +32,22 @@ func Getenv(name string) string {
 // Load applies env files in this order, each overlay overwriting earlier
 // values:
 //
-//  1. ./slides.env                     — legacy per-project override
-//  2. ./gopherence.env                 — per-project override committed alongside the deck
-//  3. ./.env                           — generic per-project override
-//  4. ~/.slides/slides.env             — legacy user-global defaults
-//  5. ~/.gopherence/gopherence.env     — user-global defaults
+//  1. ./gopherence.env                 — per-project override committed alongside the deck
+//  2. ./.env                           — generic per-project override
+//  3. ~/.gopherence/gopherence.env     — user-global defaults
 //
 // Each file is optional. Parse errors on any one of them are logged and
 // startup continues — a broken env file shouldn't keep the server down.
 func Load() {
-	for _, p := range []string{"slides.env", "gopherence.env", ".env"} {
+	for _, p := range []string{"gopherence.env", ".env"} {
 		if err := LoadOne(p); err != nil {
 			log.Printf("env: skipping %s: %v", p, err)
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		for _, global := range []string{
-			filepath.Join(home, ".slides", "slides.env"),
-			filepath.Join(home, ".gopherence", "gopherence.env"),
-		} {
-			if err := LoadOne(global); err != nil {
-				log.Printf("env: skipping %s: %v", global, err)
-			}
+		global := filepath.Join(home, ".gopherence", "gopherence.env")
+		if err := LoadOne(global); err != nil {
+			log.Printf("env: skipping %s: %v", global, err)
 		}
 	} else {
 		log.Printf("env: cannot resolve home dir, skipping global gopherence.env: %v", err)
