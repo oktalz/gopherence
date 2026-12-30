@@ -213,7 +213,13 @@ type adminCacheEntry struct {
 	users []AdminUser // cloned on every read
 }
 
+// Open opens the deck directory root, creating what is missing. A relative
+// root is made absolute: terminal commands compare and mount paths below it.
 func Open(root string) (*Store, error) {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("deck directory: %w", err)
+	}
 	slidesAbs := filepath.Join(root, slidesDir)
 	if err := os.MkdirAll(slidesAbs, deckDPerm); err != nil {
 		return nil, fmt.Errorf("mkdir slides: %w", err)
