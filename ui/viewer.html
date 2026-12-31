@@ -1758,6 +1758,8 @@ function captureMediaPositions(root) {
     if (!id) return;
     const m = wrap.querySelector('audio, video');
     if (!m) return;
+    // Opted out: the track starts at 0 on every visit.
+    if (wrap.dataset.restart === '1') return;
     // currentTime can be 0 if the user never started it — still store it
     // so a one-frame seek doesn't surprise on return. playing drives whether
     // we resume playback on return; an ended track is not "playing".

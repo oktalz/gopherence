@@ -581,6 +581,8 @@ type AudioContent struct {
 	// Hidden is the legacy invisible flag; superseded by Display="invisible"
 	// but still honored when loading older decks.
 	Hidden bool `json:"hidden,omitempty"`
+	// Restart starts the track at 0 on every visit of its slide.
+	Restart bool `json:"restart,omitempty"`
 }
 
 // HiddenInView reports whether the slide is skipped by the viewer/presenter.

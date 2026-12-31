@@ -7377,6 +7377,7 @@ function contentEditorHTML(el) {
         <label><input type="checkbox" id="c-autoplay" ${c.autoplay ? 'checked' : ''}> Autoplay</label>
         <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
         <label><input type="checkbox" id="c-muted" ${c.muted ? 'checked' : ''}> Muted</label>
+        <label title="Start at the beginning on every visit of the slide, not where it was left"><input type="checkbox" id="c-restart" ${c.restart ? 'checked' : ''}> Restart on return</label>
       </div>
       <div id="c-autoplay-delay-row" style="margin-top:6px;${c.autoplay ? '' : 'display:none;'}">
         <label>Autoplay delay (ms) <input type="number" id="c-autoplay-delay" min="0" step="50" value="${c.autoplayDelay != null ? c.autoplayDelay : 500}" style="width:80px"></label>
@@ -9465,6 +9466,7 @@ function wireElementInspector(el) {
       };
       $('c-loop').onchange     = () => { el.content.loop     = $('c-loop').checked;     markDirty(); };
       $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
+      $('c-restart').onchange  = () => { el.content.restart  = $('c-restart').checked;  markDirty(); };
       break;
     case 'tts': {
       // Populate voices on first paint and re-populate when the browser

@@ -720,6 +720,9 @@ func audioDisplay(c model.AudioContent) string {
 func renderAudio(b io.Writer, el model.Element, c model.AudioContent) {
 	mode := audioDisplay(c)
 	_, _ = io.WriteString(b, `<div class="el el-audio"`)
+	if c.Restart {
+		_, _ = io.WriteString(b, ` data-restart="1"`)
+	}
 	writeAnimAttrs(b, el)
 	_, _ = io.WriteString(b, ` style="`)
 	writeElementStyle(b, el)
