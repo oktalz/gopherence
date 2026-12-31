@@ -6941,7 +6941,14 @@ function clickActionEditorHTML(el) {
       ${opt('menu', 'Open slide menu')}
       ${opt('goto', 'Go to slide…')}
       ${opt('ask',  'Ask for session variables...')}
+      ${opt('toggle', 'Switch a session variable on/off')}
     </select>
+    <div id="i-clickact-toggle-row" style="margin-top:6px;${kind === 'toggle' ? '' : 'display:none;'}">
+      <label style="font-size:11px;color:#888">Variable <input type="text" id="i-clickact-var" value="${escAttr(ca && ca.var || '')}" style="width:90px"></label>
+      <label style="font-size:11px;color:#888">Value when on <input type="text" id="i-clickact-value" value="${escAttr(ca && ca.value || '')}" placeholder="on" style="width:90px"></label>
+      <label><input type="checkbox" id="i-clickact-toggle-remember" ${ca && ca.remember ? 'checked' : ''}> Remember in the viewer's browser</label>
+      <div class="empty-msg">A click switches <code>{{session.name|fallback}}</code> between the value and empty. Audio can autoplay while it is set.</div>
+    </div>
     <div id="i-clickact-goto-row" style="margin-top:6px;${showGoto}">
       <label style="font-size:11px;color:#888">Target slide</label>
       <select id="i-clickact-target" style="width:100%">${targetOpts || '<option value="">(no slides)</option>'}</select>
@@ -7378,6 +7385,9 @@ function contentEditorHTML(el) {
         <label><input type="checkbox" id="c-loop" ${c.loop ? 'checked' : ''}> Loop</label>
         <label><input type="checkbox" id="c-muted" ${c.muted ? 'checked' : ''}> Muted</label>
         <label title="Start at the beginning on every visit of the slide, not where it was left"><input type="checkbox" id="c-restart" ${c.restart ? 'checked' : ''}> Restart on return</label>
+      </div>
+      <div style="margin-top:6px">
+        <label title="Plays on slide enter while the viewer's {{session.name}} is set, e.g. by a 'Switch a session variable' click action">Autoplay while session variable <input type="text" id="c-autoplay-var" value="${escAttr(c.autoplayVar || '')}" style="width:90px"></label>
       </div>
       <div id="c-autoplay-delay-row" style="margin-top:6px;${c.autoplay ? '' : 'display:none;'}">
         <label>Autoplay delay (ms) <input type="number" id="c-autoplay-delay" min="0" step="50" value="${c.autoplayDelay != null ? c.autoplayDelay : 500}" style="width:80px"></label>
@@ -9200,6 +9210,10 @@ function wireElementInspector(el) {
       } else if (kind === 'ask') {
         el.clickAction = { kind: 'ask', fields: parseAskFields(fieldsTa.value) };
         if (rememberCb.checked) el.clickAction.remember = true;
+      } else if (kind === 'toggle') {
+        el.clickAction = { kind: 'toggle', var: $('i-clickact-var').value.trim() };
+        if ($('i-clickact-value').value) el.clickAction.value = $('i-clickact-value').value;
+        if ($('i-clickact-toggle-remember').checked) el.clickAction.remember = true;
       } else {
         el.clickAction = { kind };
       }
@@ -9208,8 +9222,12 @@ function wireElementInspector(el) {
     kindSel.onchange = () => {
       if (gotoRow) gotoRow.style.display = (kindSel.value === 'goto') ? '' : 'none';
       if (askRow) askRow.style.display = (kindSel.value === 'ask') ? '' : 'none';
+      $('i-clickact-toggle-row').style.display = (kindSel.value === 'toggle') ? '' : 'none';
       writeClickAction();
     };
+    $('i-clickact-var').oninput = writeClickAction;
+    $('i-clickact-value').oninput = writeClickAction;
+    $('i-clickact-toggle-remember').onchange = writeClickAction;
     if (targetSel) targetSel.onchange = writeClickAction;
     if (fieldsTa) fieldsTa.oninput = writeClickAction;
     if (rememberCb) rememberCb.onchange = writeClickAction;
@@ -9467,6 +9485,11 @@ function wireElementInspector(el) {
       $('c-loop').onchange     = () => { el.content.loop     = $('c-loop').checked;     markDirty(); };
       $('c-muted').onchange    = () => { el.content.muted    = $('c-muted').checked;    markDirty(); };
       $('c-restart').onchange  = () => { el.content.restart  = $('c-restart').checked;  markDirty(); };
+      $('c-autoplay-var').oninput = () => {
+        const v = $('c-autoplay-var').value.trim();
+        if (v) el.content.autoplayVar = v; else delete el.content.autoplayVar;
+        markDirty();
+      };
       break;
     case 'tts': {
       // Populate voices on first paint and re-populate when the browser

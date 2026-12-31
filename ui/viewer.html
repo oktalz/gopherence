@@ -978,6 +978,14 @@ function wireClickActions(root) {
             .then(saved => { if (saved) SlidesVars.refill(); });
           break;
         }
+        case 'toggle': {
+          const name = el.getAttribute('data-click-var') || '';
+          const on = !SlidesVars.session()[name.toLowerCase()];
+          SlidesVars.set(name, on ? (el.getAttribute('data-click-value') || 'on') : '', el.getAttribute('data-click-remember') === '1');
+          SlidesVars.refill();
+          playVarAutoplay(activeScaler, !on);
+          break;
+        }
         case 'goto': {
           const id = el.getAttribute('data-click-slide-id') || '';
           let target = -1;
@@ -993,6 +1001,22 @@ function wireClickActions(root) {
         }
       }
     });
+  });
+}
+
+// playVarAutoplay plays the audio under root whose data-autoplay-var names a
+// set session variable: the viewer's own choice (see the "toggle" action).
+// With stop, it pauses that audio when the variable was just switched off.
+function playVarAutoplay(root, stop) {
+  if (!root) return;
+  const vars = SlidesVars.session();
+  root.querySelectorAll('audio[data-autoplay-var]').forEach(m => {
+    if (vars[m.getAttribute('data-autoplay-var').toLowerCase()]) {
+      const p = m.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } else if (stop) {
+      m.pause();
+    }
   });
 }
 
@@ -1925,6 +1949,7 @@ async function renderCurrent(opts = {}) {
   // hasn't granted the gesture yet — the consent click re-runs it against
   // activeScaler. Native-autoplay media is handled by the browser as usual.
   scheduleDelayedAutoplay(wrap);
+  playVarAutoplay(wrap);
   SlidesVars.fill(inactiveScaler); // before Prism: tokens may span tokens
   if (window.Prism) Prism.highlightAllUnder(inactiveScaler);
   if (window.SlidesPrismScoped) window.SlidesPrismScoped.applyScopedThemes(inactiveScaler);

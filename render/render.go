@@ -462,9 +462,16 @@ func writeAnimAttrs(w io.Writer, el model.Element) {
 		}
 		if ca.Kind == "ask" {
 			writeJSONAttr(w, "data-click-ask", ca.Fields)
-			if ca.Remember {
-				_, _ = io.WriteString(w, ` data-click-remember="1"`)
-			}
+		}
+		if ca.Kind == "toggle" {
+			_, _ = io.WriteString(w, ` data-click-var="`)
+			writeEsc(w, ca.Var)
+			_, _ = io.WriteString(w, `" data-click-value="`)
+			writeEsc(w, ca.Value)
+			_, _ = io.WriteString(w, `"`)
+		}
+		if ca.Remember && (ca.Kind == "ask" || ca.Kind == "toggle") {
+			_, _ = io.WriteString(w, ` data-click-remember="1"`)
 		}
 	}
 }
@@ -762,6 +769,11 @@ func renderAudio(b io.Writer, el model.Element, c model.AudioContent) {
 	}
 	if c.Muted {
 		_, _ = io.WriteString(b, ` muted`)
+	}
+	if c.AutoplayVar != "" {
+		_, _ = io.WriteString(b, ` data-autoplay-var="`)
+		writeEsc(b, c.AutoplayVar)
+		_, _ = io.WriteString(b, `"`)
 	}
 
 	if mode == "button" || mode == "icon" {

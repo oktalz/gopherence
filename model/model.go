@@ -423,6 +423,8 @@ type Element struct {
 //     {{session.<name>}} values in the viewer's browser
 //   - "goto":   jump to the slide whose ID is SlideID; falls back to the
 //     1-based index in SlideIndex when SlideID is empty.
+//   - "toggle": switch {{session.<Var>}} between Value and empty in the
+//     viewer's browser.
 //
 // An unknown Kind renders as no-op (cursor still becomes pointer in the
 // editor preview but the viewer ignores the click). New kinds can be added
@@ -434,9 +436,13 @@ type ClickAction struct {
 	// Fields are the inputs of the kind="ask" dialog; each answer becomes
 	// the {{session.<name>}} value in the viewer's own browser.
 	Fields []AskField `json:"fields,omitempty"`
-	// Remember keeps the answers in the browser's local storage (kind="ask").
-	// Off: they last as long as the browser tab.
+	// Remember keeps the answers in the browser's local storage (kind="ask",
+	// kind="toggle"). Off: they last as long as the browser tab.
 	Remember bool `json:"remember,omitempty"`
+	// Var and Value are the session variable of kind="toggle" and its "on"
+	// value ("on" when empty).
+	Var   string `json:"var,omitempty"`
+	Value string `json:"value,omitempty"`
 }
 
 // AskField is one input of an "ask" dialog.
@@ -583,6 +589,9 @@ type AudioContent struct {
 	Hidden bool `json:"hidden,omitempty"`
 	// Restart starts the track at 0 on every visit of its slide.
 	Restart bool `json:"restart,omitempty"`
+	// AutoplayVar: the track plays on slide enter while the viewer's
+	// {{session.<name>}} is set. The viewer decides, not the author.
+	AutoplayVar string `json:"autoplayVar,omitempty"`
 }
 
 // HiddenInView reports whether the slide is skipped by the viewer/presenter.
