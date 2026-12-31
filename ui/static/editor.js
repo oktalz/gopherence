@@ -2548,6 +2548,7 @@ function buildElementNode(el) {
     case 'embed':  fillEmbed(node, el);  break;
     case 'iframe': fillIframe(node, el); break;
     case 'url':    fillURL(node, el);    break;
+    case 'input':  fillInput(node, el);  break;
     case 'terminal': fillTerminal(node, el); break;
     case 'mermaid': fillMermaid(node, el); break;
     case 'math':    fillMath(node, el);    break;
@@ -3996,6 +3997,21 @@ function renderQRCodesIn(root) {
       margin: parseInt(node.dataset.margin || '4', 10),
     });
   });
+}
+
+// fillInput previews the field; typing happens in the viewer only.
+function fillInput(node, el) {
+  const c = el.content || {};
+  const inp = document.createElement('input');
+  inp.type = 'text';
+  inp.readOnly = true;
+  inp.value = c.value || '';
+  inp.placeholder = c.placeholder || '';
+  inp.style.cssText = 'width:100%;height:100%;box-sizing:border-box;padding:0 0.5em;border:1px solid currentColor;border-radius:6px;font-family:inherit;pointer-events:none;';
+  inp.style.fontSize = themeFontSize(c.fontSize);
+  inp.style.color = c.color || 'inherit';
+  inp.style.background = c.background || 'transparent';
+  node.appendChild(inp);
 }
 
 function fillQRCode(node, el) {
@@ -7150,6 +7166,8 @@ function targetSummary(el) {
     snippet = String(c.command).slice(0, 24);
   } else if (t === 'url' && c.text) {
     snippet = String(c.text).slice(0, 24);
+  } else if (t === 'input' && c.var) {
+    snippet = String(c.var).slice(0, 24);
   }
   const id = (el.id || '').slice(0, 6);
   return snippet ? `${t}: ${snippet} [${id}]` : `${t} [${id}]`;
@@ -7645,6 +7663,27 @@ function contentEditorHTML(el) {
             <button id="c-i" ${c.italic ? 'class=active' : ''}>I</button>
           </div>
         </div>
+      </div>
+    `;
+    case 'input': return `
+      <label>Session variable</label>
+      <input type="text" id="c-var" value="${escAttr(c.var || '')}" placeholder="name">
+      <div style="margin-top:4px;font-size:12px;color:#888">
+        Use it as <code>{{session.${escHTML(c.var || 'name')}}}</code> in text, code and terminals with placeholders on.
+      </div>
+      <label style="margin-top:6px">Initial value</label>
+      <input type="text" id="c-value" value="${escAttr(c.value || '')}">
+      <label style="margin-top:6px">Placeholder</label>
+      <input type="text" id="c-ph" value="${escAttr(c.placeholder || '')}">
+      <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-remember" ${c.remember ? 'checked' : ''}> Remember across browser restarts</label>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Font size</label>${fontSizeInputHTML('c-fs', c.fontSize, 'e.g. 32px')}</div>
+        <div><label>Color</label>${colorPickerHTML('c-col', c.color || '#222222')}</div>
+      </div>
+      <div class="grid-2" style="margin-top:6px">
+        <div><label>Background</label>${colorPickerHTML('c-bg', c.background || '#ffffff')}</div>
       </div>
     `;
     case 'terminal': return `
@@ -9711,6 +9750,15 @@ function wireElementInspector(el) {
       $('c-b').onclick = () => { el.content.bold = !el.content.bold; markDirty(); renderCanvas(); renderInspector(); };
       $('c-i').onclick = () => { el.content.italic = !el.content.italic; markDirty(); renderCanvas(); renderInspector(); };
       break;
+    case 'input':
+      $('c-var').oninput = () => { el.content.var = $('c-var').value.trim(); markDirty(); renderElementRAF(el); };
+      $('c-value').oninput = () => { el.content.value = $('c-value').value; markDirty(); renderElementRAF(el); };
+      $('c-ph').oninput = () => { el.content.placeholder = $('c-ph').value; markDirty(); renderElementRAF(el); };
+      $('c-remember').onchange = () => { el.content.remember = $('c-remember').checked; markDirty(); };
+      wireFontSizeInput('c-fs', v => { el.content.fontSize = v; markDirty(); renderCanvas(); });
+      wireColorPicker('c-col', val => { el.content.color = val; markDirty(); renderCanvas(); });
+      wireColorPicker('c-bg', val => { el.content.background = val; markDirty(); renderCanvas(); });
+      break;
     case 'terminal':
       $('c-cmd').oninput = () => { el.content.command = $('c-cmd').value; markDirty(); renderElementRAF(el); };
       $('c-prepare').oninput = () => { el.content.prepare = $('c-prepare').value; markDirty(); };
@@ -10224,6 +10272,7 @@ function addElement(type, opts) {
   let h = (type === 'shape' || type === 'qrcode') ? 320 : 200;
   if (type === 'image') { w = 512; h = 512; }                   // square placeholder
   if (type === 'container') { w = 800; h = 600; }
+  if (type === 'input') { w = 600; h = 80; }
   if (type === 'video' || type === 'gif') { w = 960; h = 540; } // 16:9
   if (type === 'take') { w = 1200; h = 720; }                   // 80x24 terminal + player bar
   if (type === 'audio') { w = 80;  h = 80; }                    // round play/pause button
@@ -10300,6 +10349,7 @@ function defaultContent(type) {
     case 'iframe': return { url: '', renderAs: 'iframe', allowFullscreen: true };
     case 'math':  return { latex: 'E = mc^2' };
     case 'url':   return { url: 'https://', text: 'Click here', color: '#0066cc' };
+    case 'input': return { var: 'name', placeholder: 'Type here' };
     case 'terminal': return {
       command: 'echo hello && date',
       cwd: '',

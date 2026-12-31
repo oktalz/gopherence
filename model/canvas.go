@@ -76,6 +76,12 @@ func rescaleElement(el *Element, sx, sy float64) {
 			c.FontSize = scalePxString(c.FontSize, sx)
 			el.Content = remarshal(c, el.Content)
 		}
+	case "input":
+		var c InputContent
+		if json.Unmarshal(el.Content, &c) == nil {
+			c.FontSize = scalePxString(c.FontSize, sx)
+			el.Content = remarshal(c, el.Content)
+		}
 	case "terminal":
 		var c TerminalContent
 		if json.Unmarshal(el.Content, &c) == nil {

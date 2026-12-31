@@ -124,7 +124,8 @@ The server writes a `.gitignore` that excludes the credential files.
 `shape` (incl. connector lines) · `code` (file-backed, editable live) ·
 `terminal` (runs on the server) · `take` (recorded terminal session) ·
 `mermaid` · `math` (KaTeX) · `chart` · `table` · `container` · `qrcode` ·
-`url` · `embed` · `iframe`
+`url` · `embed` · `iframe` ·
+`input` (text field; what the viewer types becomes `{{session.<name>}}`)
 
 Slides also support transitions, an animation timeline (on load, on click,
 after/with previous, optionally looping until the first click), hidden, view-only and print-only slides, template slides, speaker notes and deck-wide

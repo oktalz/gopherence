@@ -1006,6 +1006,21 @@ type URLContent struct {
 	Italic     bool   `json:"italic,omitempty"`
 }
 
+// InputContent is a text field on the slide. What the viewer types becomes
+// {{session.<Var>}} in their own browser, like an answer of the "ask" dialog.
+type InputContent struct {
+	Var         string `json:"var"`
+	Placeholder string `json:"placeholder,omitempty"`
+	// Value fills the field, and the variable, until the viewer types.
+	Value string `json:"value,omitempty"`
+	// Remember keeps the value in the browser's local storage. Off: it lasts
+	// as long as the browser tab.
+	Remember   bool   `json:"remember,omitempty"`
+	FontSize   string `json:"fontSize,omitempty"`
+	Color      string `json:"color,omitempty"`
+	Background string `json:"background,omitempty"`
+}
+
 type QRCodeContent struct {
 	Text            string `json:"text"`
 	ErrorCorrection string `json:"errorCorrection,omitempty"` // L | M | Q | H (default M)

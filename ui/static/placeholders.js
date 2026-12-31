@@ -16,7 +16,7 @@
 // what runs never depends on values the browser supplies.
 //
 // {{session.<name>}} values are the viewer's own: set here by an "ask" click
-// action or a terminal's captured result, kept in this browser (the tab, or
+// action, an input element or a terminal's captured result, kept in this browser (the tab, or
 // localStorage when remembered) and sent along with each run request.
 // Because they change after a slide is painted, fill() keeps each token's
 // original text so refill() can paint the new values in place.
@@ -171,6 +171,19 @@
   // keeps its original text (_tpl) and what was painted (_out) for refill().
   function fill(root, again) {
     if (!root) return;
+    // Input fields first: an initial value must be known before tokens are painted.
+    root.querySelectorAll('input.el-input-field[data-var]').forEach(inp => {
+      const name = inp.dataset.var;
+      if (!NAME_RE.test(name)) return;
+      const key = name.toLowerCase();
+      if (!inp._wired) {
+        inp._wired = true;
+        // The initial value counts until the viewer types; it is not stored.
+        if (local[key] === undefined && inp.value) local[key] = inp.value;
+        inp.addEventListener('input', () => { set(name, inp.value, inp.dataset.remember === '1'); refill(); });
+      }
+      if (inp !== document.activeElement && local[key] !== undefined) inp.value = local[key];
+    });
     const opted = Array.from(root.querySelectorAll(OPTED));
     if (root.matches && root.matches(OPTED)) opted.push(root);
     opted.filter(n => n.classList.contains('el-code')).forEach(node => {

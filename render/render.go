@@ -330,6 +330,10 @@ func prepareElement(el model.Element) decodedElement {
 		var c model.URLContent
 		_ = json.Unmarshal(el.Content, &c)
 		de.content = c
+	case "input":
+		var c model.InputContent
+		_ = json.Unmarshal(el.Content, &c)
+		de.content = c
 	case "terminal":
 		var c model.TerminalContent
 		_ = json.Unmarshal(el.Content, &c)
@@ -397,6 +401,8 @@ func renderElement(b io.Writer, d model.Deck, de decodedElement) {
 		renderMath(b, d, el, v)
 	case model.URLContent:
 		renderURL(b, d, el, v)
+	case model.InputContent:
+		renderInput(b, d, el, v)
 	case model.TerminalContent:
 		if v.Placeholders {
 			v.Command = model.ExpandDeckVars(v.Command, d.Vars)
@@ -1678,6 +1684,31 @@ func renderURL(b io.Writer, d model.Deck, el model.Element, c model.URLContent) 
 	_, _ = io.WriteString(b, `text-decoration:underline;">`)
 	_, _ = io.WriteString(b, renderInlineMarkdown(c.Text))
 	_, _ = io.WriteString(b, `</a></div>`)
+}
+
+// renderInput writes the field with its initial value: print and export show
+// that. The viewer swaps in the stored session value (placeholders.js).
+func renderInput(b io.Writer, d model.Deck, el model.Element, c model.InputContent) {
+	_, _ = io.WriteString(b, `<div class="el el-input"`)
+	writeAnimAttrs(b, el)
+	_, _ = io.WriteString(b, ` style="`)
+	writeElementStyle(b, el)
+	_, _ = io.WriteString(b, `"><input type="text" class="el-input-field" maxlength="4096" autocomplete="off" data-var="`)
+	writeEsc(b, c.Var)
+	if c.Remember {
+		_, _ = io.WriteString(b, `" data-remember="1`)
+	}
+	_, _ = io.WriteString(b, `" value="`)
+	writeEsc(b, c.Value)
+	_, _ = io.WriteString(b, `" placeholder="`)
+	writeEsc(b, c.Placeholder)
+	_, _ = io.WriteString(b, `" style="width:100%;height:100%;box-sizing:border-box;padding:0 0.5em;border:1px solid currentColor;border-radius:6px;font-family:inherit;font-size:`)
+	writeEsc(b, model.ThemeFontSize(d, c.FontSize))
+	_, _ = io.WriteString(b, `;color:`)
+	writeEsc(b, orDef(c.Color, "inherit"))
+	_, _ = io.WriteString(b, `;background:`)
+	writeEsc(b, orDef(c.Background, "transparent"))
+	_, _ = io.WriteString(b, `;"></div>`)
 }
 
 //revive:disable-next-line:function-length
