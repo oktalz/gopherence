@@ -360,6 +360,9 @@ type Slide struct {
 	// offline HTML bundle) but is printed. For handout-only material:
 	// references, appendices, dense detail you don't present.
 	HideInView bool `json:"hideInView,omitempty"`
+	// OnlyIf leaves the slide out unless a deck value matches: "name=value",
+	// "name!=value" or "name" (any value). See Slide.Excluded.
+	OnlyIf string `json:"onlyIf,omitempty"`
 
 	// Template: when true, this slide is offered as a starting point in the
 	// editor's "add slide" picker (the new slide is a copy of it). Editor-only

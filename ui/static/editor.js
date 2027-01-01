@@ -2005,6 +2005,24 @@ function slideVisOf(s) {
 function slideHiddenInView(id) { const v = state.slideVis[id]; return v === 'hidden' || v === 'printOnly'; }
 function slideHiddenInPrint(id) { const v = state.slideVis[id]; return v === 'hidden' || v === 'viewOnly'; }
 
+// setSlideOnlyIf asks for the slide's condition on a deck value. The editor
+// keeps showing the slide; viewer, print and exports leave it out.
+async function setSlideOnlyIf(id) {
+  let sl;
+  if (state.currentID === id && state.currentSlide) {
+    sl = state.currentSlide;
+  } else {
+    try { sl = await api.slide(id); }
+    catch (e) { console.warn('setSlideOnlyIf read', id, e); return; }
+  }
+  const v = prompt('Show this slide only when a deck value matches.\nForms: name=value, name!=value, name. Empty: always.', sl.onlyIf || '');
+  if (v === null) return;
+  if (v.trim()) sl.onlyIf = v.trim(); else delete sl.onlyIf;
+  try { await api.putSlide(sl); }
+  catch (e) { console.warn('setSlideOnlyIf write', id, e); return; }
+  if (state.currentID === id) state.currentSlide = sl;
+}
+
 async function setSlideVisibility(id, mode) {
   let sl;
   if (state.currentID === id && state.currentSlide) {
@@ -10992,6 +11010,7 @@ function slideThumbContextItems(id) {
   return [
     { label: 'Add slide after', action: () => addSlideAfter(id, null) },
     { label: 'Duplicate slide', action: () => duplicate(id) },
+    { label: 'Show only when…', action: () => setSlideOnlyIf(id) },
     { sep: true },
     { label: 'Export', submenu: [
       { label: 'PDF', action: () => exportSlidePDFById(id) },

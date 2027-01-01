@@ -197,6 +197,7 @@ Every flag has an environment variable `GOPHERENCE_<NAME>` (the older
 | `--address` | `ADDRESS` | `127.0.0.1` | Bind address |
 | `--port` | `PORT` | `8080` | HTTP port |
 | `--no-admin` | `NO_ADMIN` | `false` | Disable passcode checks |
+| `--var` | `VARS` | | `name=value` deck value set at start, for `{{deck.name}}` and for slides shown only when it matches (`onlyIf`). Wins over the deck's own value. Repeat the flag, or comma-separate in the variable |
 | `--set-header` | `SET_HEADERS` | | `Name=Value` request header set on every request. Runs a deck made for a proxy (one that sends the user name) on your own machine. Repeat the flag, or comma-separate in the variable |
 | `--bwrap` | `BWRAP` | `off` | **Experimental.** Sandbox terminal commands in bubblewrap: `off`, `isolate` (no external network) or `net` (allow network — shares the host network, so slide code can reach 127.0.0.1 services and gopherence itself). Checked at startup: refuses to run on Windows or without a working bwrap (Linux only) |
 | `--bwrap-ro` | `BWRAP_RO` | | Comma-separated extra host paths mounted read-only into the sandbox (e.g. a Go GOROOT or module cache) |

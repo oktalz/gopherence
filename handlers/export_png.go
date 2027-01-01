@@ -50,7 +50,7 @@ func (d *deps) exportPNG(w http.ResponseWriter, r *http.Request) {
 			log.Printf("export png: skip slide %s: %v", id, err)
 			continue
 		}
-		if sl.HiddenInPrint() {
+		if sl.HiddenInPrint() || sl.Excluded(deck.Vars) {
 			continue
 		}
 		visible++

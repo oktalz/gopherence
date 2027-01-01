@@ -265,7 +265,7 @@ async function refreshSlideList() {
   const hidden = new Set();
   slideTitles = {};
   for (const s of list) {
-    if (s && (s.hidden || s.hideInView)) hidden.add(s.id);
+    if (s && (s.hidden || s.hideInView || s.excluded)) hidden.add(s.id);
     if (s) slideTitles[s.id] = s.title || '';
   }
   slideIDs = ids.filter(id => !hidden.has(id));

@@ -29,6 +29,10 @@ type Config struct {
 	// every request, standing in for the proxy a deck was made for.
 	SetHeaders string
 
+	// Vars: comma-separated name=value deck values given at start. They win
+	// over the deck's own and drive the slides' onlyIf conditions.
+	Vars string
+
 	// Remote/packed sources. When GitURL or Archive is set the deck is
 	// cloned / unpacked into a temp dir at startup and served from there.
 	// Dir, GitURL and Archive are mutually exclusive.
@@ -66,6 +70,7 @@ func Get() Config {
 		BwrapRO:         envStr("BWRAP_RO", ""),
 		BwrapRW:         envStr("BWRAP_RW", ""),
 		SetHeaders:      envStr("SET_HEADERS", ""),
+		Vars:            envStr("VARS", ""),
 		GitURL:          envStr("GIT_URL", ""),
 		GitRef:          envStr("GIT_REF", ""),
 		Archive:         envStr("ARCHIVE", ""),
@@ -104,6 +109,13 @@ func Get() Config {
 			c.SetHeaders += ","
 		}
 		c.SetHeaders += s
+		return nil
+	})
+	flag.Func("var", "name=value deck value for {{deck.name}} and for slides shown only when it matches; wins over the deck's own; repeat or comma-separate for several", func(s string) error {
+		if c.Vars != "" {
+			c.Vars += ","
+		}
+		c.Vars += s
 		return nil
 	})
 	flag.Func("bwrap-rw", "extra host path mounted read-write into the sandbox (with --bwrap); repeat or comma-separate for several", func(s string) error {

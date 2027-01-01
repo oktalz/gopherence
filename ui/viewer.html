@@ -454,7 +454,7 @@ async function fetchVisibleSlideIDs(d) {
     const autoplay = new Set();
     for (const s of list) {
       if (!s) continue;
-      if (s.hidden || s.hideInView) hidden.add(s.id);
+      if (s.hidden || s.hideInView || s.excluded) hidden.add(s.id);
       if (s.hasAutoplay) autoplay.add(s.id);
     }
     const visible = ids.filter(id => !hidden.has(id));

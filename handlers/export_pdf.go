@@ -275,7 +275,7 @@ func (d *deps) exportPDFCompact(w http.ResponseWriter, r *http.Request) {
 			log.Printf("export pdf compact: skip slide %s: %v", id, err)
 			continue
 		}
-		if sl.HiddenInPrint() {
+		if sl.HiddenInPrint() || sl.Excluded(deck.Vars) {
 			continue
 		}
 		visible++

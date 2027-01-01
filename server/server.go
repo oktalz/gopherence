@@ -21,6 +21,7 @@ import (
 	"github.com/oktalz/gopherence/config"
 	"github.com/oktalz/gopherence/environment"
 	"github.com/oktalz/gopherence/handlers"
+	"github.com/oktalz/gopherence/model"
 	"github.com/oktalz/gopherence/store"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -166,6 +167,18 @@ func Start(cfg config.Config) error {
 	// the mux write through it. It compresses dynamic responses; static files and
 	// the JS/CSS bundles carry their own (cached / precomputed) gzip.
 	rootHandler := handlers.Gzip(handlers.SecurityHeaders(mux))
+	if cfg.Vars != "" {
+		vars := map[string]string{}
+		for _, p := range strings.Split(cfg.Vars, ",") {
+			name, value, ok := strings.Cut(p, "=")
+			if name = strings.TrimSpace(name); !ok || name == "" {
+				return fmt.Errorf("--var %q: want name=value", p)
+			}
+			vars[name] = strings.TrimSpace(value)
+		}
+		model.SetStartVars(vars)
+		log.Printf("gopherence: --var %s", cfg.Vars)
+	}
 	if cfg.SetHeaders != "" {
 		h, err := setHeaders(cfg.SetHeaders, rootHandler)
 		if err != nil {

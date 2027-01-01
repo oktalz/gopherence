@@ -27,7 +27,7 @@ func ExpandDeckVars(s string, vars map[string]string) string {
 		}
 		next := deckVarRe.ReplaceAllStringFunc(s, func(tok string) string {
 			m := deckVarRe.FindStringSubmatch(tok)
-			if v := vars[m[1]]; v != "" {
+			if v := deckValue(m[1], vars); v != "" {
 				return v
 			}
 			return strings.TrimSpace(m[2])
@@ -39,4 +39,37 @@ func ExpandDeckVars(s string, vars map[string]string) string {
 	}
 	// Leftover circular tokens are dropped, not shown raw.
 	return deckVarRe.ReplaceAllString(s, "")
+}
+
+// startVars are the values given at server start (--var). They win over
+// Deck.Vars of the same name and are never written to the deck.
+var startVars map[string]string
+
+// SetStartVars sets the start values; call it once, before serving.
+func SetStartVars(vars map[string]string) { startVars = vars }
+
+// deckValue returns the value of one deck variable: start value first.
+func deckValue(name string, vars map[string]string) string {
+	if v, ok := startVars[name]; ok {
+		return v
+	}
+	return vars[name]
+}
+
+// Excluded reports whether the slide's OnlyIf condition fails for the deck
+// values vars. The forms are "name=value" and "name!=value"; a bare "name"
+// asks for any non-empty value. An excluded slide is left out of the viewer,
+// the presenter, print and exports; the editor still shows it.
+func (s *Slide) Excluded(vars map[string]string) bool {
+	cond := strings.TrimSpace(s.OnlyIf)
+	if cond == "" {
+		return false
+	}
+	if name, want, ok := strings.Cut(cond, "!="); ok {
+		return deckValue(strings.TrimSpace(name), vars) == strings.TrimSpace(want)
+	}
+	if name, want, ok := strings.Cut(cond, "="); ok {
+		return deckValue(strings.TrimSpace(name), vars) != strings.TrimSpace(want)
+	}
+	return deckValue(cond, vars) == ""
 }
