@@ -25,6 +25,10 @@ type Config struct {
 	BwrapRO string
 	BwrapRW string
 
+	// SetHeaders: comma-separated Name=Value request headers stamped on
+	// every request, standing in for the proxy a deck was made for.
+	SetHeaders string
+
 	// Remote/packed sources. When GitURL or Archive is set the deck is
 	// cloned / unpacked into a temp dir at startup and served from there.
 	// Dir, GitURL and Archive are mutually exclusive.
@@ -61,6 +65,7 @@ func Get() Config {
 		Bwrap:           envStr("BWRAP", "off"),
 		BwrapRO:         envStr("BWRAP_RO", ""),
 		BwrapRW:         envStr("BWRAP_RW", ""),
+		SetHeaders:      envStr("SET_HEADERS", ""),
 		GitURL:          envStr("GIT_URL", ""),
 		GitRef:          envStr("GIT_REF", ""),
 		Archive:         envStr("ARCHIVE", ""),
@@ -92,6 +97,13 @@ func Get() Config {
 			c.BwrapRO += ","
 		}
 		c.BwrapRO += s
+		return nil
+	})
+	flag.Func("set-header", "Name=Value request header set on every request, in place of the proxy a deck expects (local use); repeat or comma-separate for several", func(s string) error {
+		if c.SetHeaders != "" {
+			c.SetHeaders += ","
+		}
+		c.SetHeaders += s
 		return nil
 	})
 	flag.Func("bwrap-rw", "extra host path mounted read-write into the sandbox (with --bwrap); repeat or comma-separate for several", func(s string) error {

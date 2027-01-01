@@ -1,6 +1,8 @@
 package server
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -85,5 +87,25 @@ func TestDefaultUsername_NotEmpty(t *testing.T) {
 	// Windows DOMAIN\user prefix must be stripped.
 	if strings.ContainsAny(got, `\/`) {
 		t.Fatalf("defaultUsername returned a domain-prefixed value: %q", got)
+	}
+}
+
+func TestSetHeaders(t *testing.T) {
+	var got string
+	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-User-Email") + "|" + r.Header.Get("X-Team")
+	})
+	h, err := setHeaders("X-User-Email=me@example.com, x-team = docs", next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-User-Email", "other@example.com")
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	if got != "me@example.com|docs" {
+		t.Errorf("headers = %q", got)
+	}
+	if _, err := setHeaders("no-value", next); err == nil {
+		t.Error("a pair without = was accepted")
 	}
 }

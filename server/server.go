@@ -166,6 +166,14 @@ func Start(cfg config.Config) error {
 	// the mux write through it. It compresses dynamic responses; static files and
 	// the JS/CSS bundles carry their own (cached / precomputed) gzip.
 	rootHandler := handlers.Gzip(handlers.SecurityHeaders(mux))
+	if cfg.SetHeaders != "" {
+		h, err := setHeaders(cfg.SetHeaders, rootHandler)
+		if err != nil {
+			return err
+		}
+		rootHandler = h
+		log.Printf("gopherence: --set-header %s: every request carries these headers, so every caller is the same user", cfg.SetHeaders)
+	}
 
 	// Optional pprof listener; set GOPHERENCE_PPROF_ADDR to enable.
 	if pprofAddr := environment.Getenv("PPROF_ADDR"); pprofAddr != "" {
@@ -261,4 +269,24 @@ func Start(cfg config.Config) error {
 	}
 	<-idle
 	return nil
+}
+
+// setHeaders stamps fixed request headers on every request. It stands in for
+// the proxy a deck was made for (one that sends the user's name, say).
+func setHeaders(pairs string, next http.Handler) (http.Handler, error) {
+	set := map[string]string{}
+	for _, p := range strings.Split(pairs, ",") {
+		name, value, ok := strings.Cut(p, "=")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			return nil, fmt.Errorf("--set-header %q: want Name=Value", p)
+		}
+		set[name] = strings.TrimSpace(value)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for name, value := range set {
+			r.Header.Set(name, value)
+		}
+		next.ServeHTTP(w, r)
+	}), nil
 }
