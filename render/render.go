@@ -371,6 +371,7 @@ func prepareElement(el model.Element) decodedElement {
 
 func renderElement(b io.Writer, d model.Deck, de decodedElement) {
 	el := de.el
+	el.ClickAction = el.ClickAction.Resolve(d.Vars)
 	switch v := de.content.(type) {
 	case model.TextContent:
 		if v.Placeholders {

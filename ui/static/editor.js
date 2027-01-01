@@ -6961,6 +6961,12 @@ function clickActionEditorHTML(el) {
       ${opt('ask',  'Ask for session variables...')}
       ${opt('toggle', 'Switch a session variable on/off')}
     </select>
+    <div id="i-clickact-cond-row" style="margin-top:6px;${kind ? '' : 'display:none;'}">
+      <label style="font-size:11px;color:#888">Only when <input type="text" id="i-clickact-onlyif" value="${escAttr(ca && ca.onlyIf || '')}" placeholder="name=value" style="width:120px"></label>
+      <label for="i-clickact-else" style="font-size:11px;color:#888">Otherwise, this action (JSON)</label>
+      <textarea id="i-clickact-else" rows="2" style="width:100%" placeholder='{"kind":"goto","slideId":"other"}'>${escHTML(ca && ca.else ? JSON.stringify(ca.else) : '')}</textarea>
+      <div class="empty-msg">The condition reads a deck value or <code>--var</code>: <code>name=value</code>, <code>name!=value</code> or <code>name</code>.</div>
+    </div>
     <div id="i-clickact-toggle-row" style="margin-top:6px;${kind === 'toggle' ? '' : 'display:none;'}">
       <label style="font-size:11px;color:#888">Variable <input type="text" id="i-clickact-var" value="${escAttr(ca && ca.var || '')}" style="width:90px"></label>
       <label style="font-size:11px;color:#888">Value when on <input type="text" id="i-clickact-value" value="${escAttr(ca && ca.value || '')}" placeholder="on" style="width:90px"></label>
@@ -9219,6 +9225,7 @@ function wireElementInspector(el) {
     const rememberCb = $('i-clickact-remember');
     const writeClickAction = () => {
       const kind = kindSel.value;
+      const prevElse = el.clickAction && el.clickAction.else;
       if (!kind) {
         delete el.clickAction;
       } else if (kind === 'goto') {
@@ -9235,14 +9242,24 @@ function wireElementInspector(el) {
       } else {
         el.clickAction = { kind };
       }
+      if (el.clickAction) {
+        const cond = $('i-clickact-onlyif').value.trim();
+        if (cond) el.clickAction.onlyIf = cond;
+        // An unfinished JSON text keeps the stored action.
+        const other = $('i-clickact-else').value.trim();
+        if (other) { try { el.clickAction.else = JSON.parse(other); } catch { if (prevElse) el.clickAction.else = prevElse; } }
+      }
       markDirty(); renderCanvas();
     };
     kindSel.onchange = () => {
       if (gotoRow) gotoRow.style.display = (kindSel.value === 'goto') ? '' : 'none';
       if (askRow) askRow.style.display = (kindSel.value === 'ask') ? '' : 'none';
       $('i-clickact-toggle-row').style.display = (kindSel.value === 'toggle') ? '' : 'none';
+      $('i-clickact-cond-row').style.display = kindSel.value ? '' : 'none';
       writeClickAction();
     };
+    $('i-clickact-onlyif').oninput = writeClickAction;
+    $('i-clickact-else').oninput = writeClickAction;
     $('i-clickact-var').oninput = writeClickAction;
     $('i-clickact-value').oninput = writeClickAction;
     $('i-clickact-toggle-remember').onchange = writeClickAction;

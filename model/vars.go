@@ -61,15 +61,33 @@ func deckValue(name string, vars map[string]string) string {
 // asks for any non-empty value. An excluded slide is left out of the viewer,
 // the presenter, print and exports; the editor still shows it.
 func (s *Slide) Excluded(vars map[string]string) bool {
-	cond := strings.TrimSpace(s.OnlyIf)
+	return !condHolds(s.OnlyIf, vars)
+}
+
+// condHolds evaluates an OnlyIf condition; an empty one always holds.
+func condHolds(cond string, vars map[string]string) bool {
+	cond = strings.TrimSpace(cond)
 	if cond == "" {
-		return false
+		return true
 	}
 	if name, want, ok := strings.Cut(cond, "!="); ok {
-		return deckValue(strings.TrimSpace(name), vars) == strings.TrimSpace(want)
-	}
-	if name, want, ok := strings.Cut(cond, "="); ok {
 		return deckValue(strings.TrimSpace(name), vars) != strings.TrimSpace(want)
 	}
-	return deckValue(cond, vars) == ""
+	if name, want, ok := strings.Cut(cond, "="); ok {
+		return deckValue(strings.TrimSpace(name), vars) == strings.TrimSpace(want)
+	}
+	return deckValue(cond, vars) != ""
+}
+
+// Resolve returns the action in force for the deck values vars: the first
+// one along the Else chain whose OnlyIf holds, or nil when none does.
+func (c *ClickAction) Resolve(vars map[string]string) *ClickAction {
+	// The bound stops a chain that a hand-edited file made too long.
+	for range 16 {
+		if c == nil || condHolds(c.OnlyIf, vars) {
+			return c
+		}
+		c = c.Else
+	}
+	return nil
 }

@@ -436,6 +436,11 @@ type ClickAction struct {
 	Kind       string `json:"kind"`
 	SlideID    string `json:"slideId,omitempty"`    // for kind="goto"
 	SlideIndex int    `json:"slideIndex,omitempty"` // 1-based fallback for kind="goto" when SlideID is empty
+	// OnlyIf makes the action apply only when a deck value matches (the
+	// forms of Slide.OnlyIf); otherwise Else applies, which may carry its
+	// own OnlyIf. The server decides, so every viewer gets the same action.
+	OnlyIf string       `json:"onlyIf,omitempty"`
+	Else   *ClickAction `json:"else,omitempty"`
 	// Fields are the inputs of the kind="ask" dialog; each answer becomes
 	// the {{session.<name>}} value in the viewer's own browser.
 	Fields []AskField `json:"fields,omitempty"`
