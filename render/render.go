@@ -1795,6 +1795,9 @@ func renderTerminal(b io.Writer, d model.Deck, el model.Element, c model.Termina
 	if c.ShowExitCode {
 		_, _ = io.WriteString(b, ` data-show-exit="1"`)
 	}
+	if c.HideRunButton {
+		_, _ = io.WriteString(b, ` data-hide-run="1"`)
+	}
 	if c.UseTmp {
 		_, _ = io.WriteString(b, ` data-use-tmp="1"`)
 	}

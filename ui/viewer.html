@@ -1494,6 +1494,8 @@ function wireTerminals(root) {
       'background:#2a4a2a;border:1px solid #3a6a3a;color:#fff;padding:4px 10px;border-radius:3px;cursor:pointer;opacity:.9;';
     if (box.dataset.runFontFamily) btn.style.fontFamily = box.dataset.runFontFamily;
     if (box.dataset.runFontSize)   btn.style.fontSize   = box.dataset.runFontSize;
+    // Hidden, not left out: the run and stop code below still drives it.
+    if (box.dataset.hideRun === '1') btn.style.display = 'none';
     // On a code element with a Copy button, top-right is taken: the two go
     // in one row there, Copy where it always is and Run to its left.
     const copyBtn = (elWrap !== box && box.dataset.runV !== 'bottom' && runH === 'right')

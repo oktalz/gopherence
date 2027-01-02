@@ -1249,6 +1249,9 @@ type TerminalContent struct {
 	// prompt line is suppressed — the linked code element already shows it.
 	CommandFromCodeID string `json:"commandFromCodeId,omitempty"`
 	ShowExitCode      bool   `json:"showExitCode,omitempty"`
+	// HideRunButton keeps the Run button out of sight, for a terminal that
+	// runs on open. The run itself and its output are unchanged.
+	HideRunButton bool `json:"hideRunButton,omitempty"`
 	// HideScrollbarX / HideScrollbarY hide the horizontal / vertical scrollbar
 	// chrome of the terminal box while keeping it scrollable. Same behavior and
 	// browser support as the identically-named CodeContent fields.

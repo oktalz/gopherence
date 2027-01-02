@@ -4126,6 +4126,7 @@ function fillTerminal(node, el) {
 // hostEl: the terminal itself, or the code element that holds its command.
 function drawRunButton(node, termEl, hostEl) {
   const c = termEl.content || {};
+  if (c.hideRunButton) return;
   const el = hostEl;
   const runH = c.runButtonH || 'right';
   const btn = document.createElement('div');
@@ -7737,6 +7738,9 @@ function contentEditorHTML(el) {
         <label><input type="checkbox" id="c-auto" ${c.autoRun ? 'checked' : ''}> Auto-run on viewer</label>
       </div>
       <div style="margin-top:6px">
+        <label><input type="checkbox" id="c-hide-run" ${c.hideRunButton ? 'checked' : ''}> Hide Run button (for a terminal that runs by itself)</label>
+      </div>
+      <div style="margin-top:6px">
         <label><input type="checkbox" id="c-hide" ${c.hideCommand ? 'checked' : ''}> Hide command (show output only)</label>
       </div>
       <div style="margin-top:6px">
@@ -9826,6 +9830,10 @@ function wireElementInspector(el) {
       $('c-cwd').oninput = () => { el.content.cwd = $('c-cwd').value; markDirty(); renderElementRAF(el); };
       $('c-prompt').oninput = () => { el.content.prompt = $('c-prompt').value; markDirty(); renderElementRAF(el); };
       $('c-auto').onchange = () => { el.content.autoRun = $('c-auto').checked; markDirty(); };
+      $('c-hide-run').onchange = () => {
+        if ($('c-hide-run').checked) el.content.hideRunButton = true; else delete el.content.hideRunButton;
+        markDirty(); renderCanvas();
+      };
       $('c-hide').onchange = () => { el.content.hideCommand = $('c-hide').checked; markDirty(); renderCanvas(); };
       $('c-show-exit').onchange = () => { el.content.showExitCode = $('c-show-exit').checked; markDirty(); };
       $('c-hide-scroll-y').onchange = () => { el.content.hideScrollbarY = $('c-hide-scroll-y').checked; markDirty(); renderCanvas(); };
