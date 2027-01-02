@@ -1221,12 +1221,37 @@ function wireEditableCodes(root) {
       ta.style.display = 'none';
       pre.style.display = '';
     };
-    const showTA = () => {
+    // Where in the text a click on the <pre> landed, -1 when unknown. Read
+    // before the <pre> is hidden: a hidden box has no caret positions.
+    const clickOffset = (e) => {
+      if (!e) return -1;
+      let n = null, o = 0;
+      if (document.caretPositionFromPoint) {
+        const pos = document.caretPositionFromPoint(e.clientX, e.clientY);
+        if (pos) { n = pos.offsetNode; o = pos.offset; }
+      } else if (document.caretRangeFromPoint) {
+        const range = document.caretRangeFromPoint(e.clientX, e.clientY);
+        if (range) { n = range.startContainer; o = range.startOffset; }
+      }
+      if (!n || !codeEl.contains(n)) return -1;
+      const r = document.createRange();
+      r.selectNodeContents(codeEl);
+      r.setEnd(n, o);
+      return r.toString().length;
+    };
+    const showTA = (e) => {
+      const at = clickOffset(e);
+      const top = pre.scrollTop, left = pre.scrollLeft;
       ta.value = codeEl.textContent;
       mirrorTextareaFromPre();
       pre.style.display = 'none';
       ta.style.display = '';
       ta.focus();
+      // Without this the caret lands at an end of the text, or where it was
+      // left last time, and not where the reader clicked.
+      if (at >= 0) ta.setSelectionRange(at, at);
+      ta.scrollTop = top;
+      ta.scrollLeft = left;
     };
 
     pre.addEventListener('click', showTA);
