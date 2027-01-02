@@ -80,11 +80,14 @@ html, body {
 
 /* Per-axis "hide scrollbar" options for code/terminal boxes. The box stays
  * scrollable (overflow:auto) — only the scrollbar chrome is hidden. Chrome and
- * the headless PDF/PNG export honor the per-axis WebKit pseudo; Firefox's
+ * the headless PDF/PNG export hide one axis by its WebKit scrollbar size (the
+ * other axis then draws as a thin custom bar); Firefox's
  * scrollbar-width is all-or-nothing, so a single axis only fully hides there
  * when both are set (acceptable — export is Chrome). */
-.hide-scroll-x::-webkit-scrollbar:horizontal { display: none; }
-.hide-scroll-y::-webkit-scrollbar:vertical { display: none; }
+.hide-scroll-x::-webkit-scrollbar, .hide-scroll-y::-webkit-scrollbar { width: 10px; height: 10px; }
+.hide-scroll-x::-webkit-scrollbar-thumb, .hide-scroll-y::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, .5); border-radius: 5px; }
+.hide-scroll-x::-webkit-scrollbar { height: 0; }
+.hide-scroll-y::-webkit-scrollbar { width: 0; }
 .hide-scroll-x.hide-scroll-y::-webkit-scrollbar { display: none; }
 .hide-scroll-x.hide-scroll-y { scrollbar-width: none; }
 
